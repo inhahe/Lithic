@@ -769,6 +769,32 @@ await runner.Run("multisession-append-restores-both-sessions", async ws =>
     ws.Assert(r.Restored == all.Count, $"restored {r.Restored}/{all.Count} files");
 });
 
+await runner.Run("staging-paths-stay-inside-and-apart", ws =>
+{
+    // A network path's rest begins with a separator: combined as it was, it
+    // stood for the drive's root, outside the staging folder, and two shares
+    // with the same rest met.
+    var stagingPath = typeof(BackupOrchestrator).GetMethod("GetRelativeStagingPath",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    string Staged(string source) => (string)stagingPath.Invoke(null, [source])!;
+    var sources = new[]
+    {
+        @"C:\Users\foo\file.txt",
+        @"D:\Users\foo\file.txt",
+        @"\\server\share\dir\file.txt",
+        @"\\other\share\dir\file.txt",
+        @"\\server\docs\dir\file.txt",
+    };
+    var staged = sources.Select(Staged).ToList();
+    foreach (var (source, path) in sources.Zip(staged))
+        ws.Assert(!Path.IsPathRooted(path), $"{source} stages at a relative path (got {path})");
+    ws.Assert(staged.Distinct(StringComparer.OrdinalIgnoreCase).Count() == sources.Length,
+        $"no two sources share a staging path (got {string.Join(", ", staged)})");
+    ws.Assert(staged[0] == @"C\Users\foo\file.txt" && staged[2] == @"_\server\share\dir\file.txt",
+        $"a drive path keeps its letter, a network path its server and share (got {staged[0]}, {staged[2]})");
+    return Task.CompletedTask;
+});
+
 await runner.Run("changed-file-reburn-gets-distinct-disc-path", async ws =>
 {
     // A file that CHANGES between two backup runs to the same set is re-staged as

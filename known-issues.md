@@ -22,15 +22,20 @@ the same version or the next; the same choice applies there. Consolidation
 also copies each file at its live size with no check against the disc's plan,
 so a file grown since its backup can overflow the disc and fail the burn.
 
-## OPEN: two UNC sources can share one disc staging path (seen 2026-11-22)
+## FIXED: a network source was staged outside the staging folder (seen and fixed 2026-11-22)
 
-**What.** `BackupOrchestrator.GetRelativeStagingPath` maps a path to
-`<drive letter>\<rest>`, and every UNC path to `_\<rest>`, the server and share
-dropped. `\\a\s\x.doc` and `\\b\s\x.doc` both stage as `_\s\x.doc`: the second
-copy overwrites the first, whose record then describes bytes the disc doesn't
-hold, and both claim one disc path. **Fix:** keep the server and share in the
-path (`_\a\s\x.doc`); disc paths are recorded per file, so earlier discs are
-unaffected.
+**Fixed.** `BackupOrchestrator.GetRelativeStagingPath` keeps a network path's
+server and share (`\\a\s\x.doc` → `_\a\s\x.doc`) and always returns a relative
+path; `disc_test_harness`'s `staging-paths-stay-inside-and-apart` checks it,
+and fails on the old mapping. Disc paths are recorded per file, so discs burned
+before keep theirs.
+
+**What it was.** A network path's rest after its root (`\\a\s`) begins with a
+separator, so `Path.Combine("_", rest)` returned the rest itself, rooted:
+`\\a\s\dir\x.doc` staged at `\dir\x.doc`, the current drive's root, outside the
+staging folder (refused there without rights, or left behind by its clean-up),
+and was burned at that path. Two shares with the same rest also met. Found
+while reviewing `CopySourceAsync`, which deletes a refused copy.
 
 ## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.20.1)
 

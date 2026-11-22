@@ -1668,20 +1668,23 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     /// <summary>
-    /// Create a relative path for staging by stripping the drive letter/root
-    /// and preserving directory structure.
+    /// The path a source file is staged at, under the staging folder, and burned
+    /// at on the disc: its directory structure under its drive letter
+    /// (<c>C:\Users\foo\file.txt</c> → <c>C\Users\foo\file.txt</c>), or for a
+    /// network path under <c>_</c>, its server and share
+    /// (<c>\\server\share\dir\file.txt</c> → <c>_\server\share\dir\file.txt</c>),
+    /// so that no two sources meet. Always relative: the rest of a network path
+    /// begins with a separator, and combined as it was, it stood for the drive's
+    /// root, outside the staging folder.
     /// </summary>
     private static string GetRelativeStagingPath(string fullPath)
     {
-        // "C:\Users\foo\file.txt" -> "Users\foo\file.txt"
         string root = Path.GetPathRoot(fullPath) ?? "";
-        string relative = fullPath[root.Length..];
-
-        // Prefix with the drive letter to avoid collisions between drives.
-        char driveLetter = fullPath.Length >= 2 && fullPath[1] == ':'
-            ? fullPath[0]
-            : '_';
-        return Path.Combine(driveLetter.ToString(), relative);
+        string relative = fullPath[root.Length..].TrimStart('\\', '/');
+        string under = fullPath.Length >= 2 && fullPath[1] == ':'
+            ? fullPath[0].ToString()
+            : Path.Combine("_", root.Trim('\\', '/'));
+        return Path.Combine(under, relative);
     }
 
     /// <summary>
