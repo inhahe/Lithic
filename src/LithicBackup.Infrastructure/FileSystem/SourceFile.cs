@@ -41,16 +41,16 @@ public static class SourceFile
     public const int MaxStartsOver = 3;
 
     /// <summary>
-    /// How long to wait before starting a read over for the
-    /// <paramref name="startedOver"/>-th time (from 0): 100 ms, then 300, then
-    /// 900. Opened again at once, the file would be held again before the
+    /// How long to wait before starting a read over when it has been started over
+    /// <paramref name="startedOver"/> times already (0 to <see cref="MaxStartsOver"/>
+    /// - 1): 100 ms, then 300, then 900. Opened again at once, the file would be held again before the
     /// operation it was let go for had run: a rename over it, resumed when the
     /// handle closed, could meet the new handle before its oplock, and fail; and
     /// a program that saves in steps (renames the file away, then a new one into
     /// place) would be caught between them, the file looking gone.
     /// </summary>
     public static TimeSpan StartOverDelay(int startedOver) =>
-        TimeSpan.FromMilliseconds(100 * Math.Pow(3, Math.Min(startedOver, MaxStartsOver)));
+        TimeSpan.FromMilliseconds(100 * Math.Pow(3, startedOver));
 
     /// <summary>
     /// The last-write time of the file <paramref name="stream"/>, from
@@ -287,7 +287,8 @@ internal sealed class ReadOplock
     // byte-range lock within the file), or writes keep breaking it.
     private volatile bool _askAgain;
     private long _nextTryMs;
-    private long _lastWriteBreakMs = long.MinValue / 2;   // under _gate
+    // When the oplock was last taken again after a write, or is due to be: under _gate.
+    private long _writeRetakeMs = long.MinValue / 2;
 
     private ReadOplock(SafeFileHandle handle, Action onWanted)
     {
@@ -324,7 +325,12 @@ internal sealed class ReadOplock
 
     private enum Outcome { Held, Refused, Unsupported }
 
-    /// <summary>Request the oplock. Under <see cref="_gate"/>.</summary>
+    /// <summary>
+    /// Request the oplock; not granted, ask again later. Under <see cref="_gate"/>.
+    /// Returns <see cref="Outcome.Unsupported"/> for a refusal other than
+    /// ERROR_OPLOCK_NOT_GRANTED, which on a first request means the file system
+    /// grants none (<see cref="TryTake"/>); later, the read goes on asking.
+    /// </summary>
     private Outcome Request()
     {
         var call = Call.Issue(_handle, LevelCacheRead | LevelCacheHandle, FlagRequest, OnRequestEnded);
@@ -333,14 +339,9 @@ internal sealed class ReadOplock
             _askAgain = false;
             return Outcome.Held;
         }
-        // Refused for now, or (not seen) over at once: ask again later.
-        if (call.Error is ErrorOplockNotGranted or 0)
-        {
-            AskAgainIn(TakeAgainEveryMs);
-            return Outcome.Refused;
-        }
-        _askAgain = false;
-        return Outcome.Unsupported;
+        AskAgainIn(TakeAgainEveryMs);
+        // Refused for now, or (not seen) over at once.
+        return call.Error is ErrorOplockNotGranted or 0 ? Outcome.Refused : Outcome.Unsupported;
     }
 
     private void AskAgainIn(long ms)
@@ -373,17 +374,22 @@ internal sealed class ReadOplock
             // A write: it didn't wait, and the read carries on. Acknowledge the
             // break, or everything that would break the oplock further waits for
             // the read to end, and take a new one: at once after a write now and
-            // then, but where writes keep coming (a download, a busy log), only
-            // every TakeAgainEveryMs, as each would break it again.
+            // then, but where writes keep coming (a download, a busy log), each of
+            // which would break it again, no more than every TakeAgainEveryMs.
             if ((call.Flags & FlagAckRequired) != 0)
                 Call.Issue(_handle, 0, FlagAck, onEnded: null);
             long now = Environment.TickCount64;
-            bool writesKeepComing = now - _lastWriteBreakMs < TakeAgainEveryMs;
-            _lastWriteBreakMs = now;
-            if (writesKeepComing)
-                AskAgainIn(TakeAgainEveryMs);
+            long wait = _writeRetakeMs + TakeAgainEveryMs - now;
+            if (wait > 0)
+            {
+                AskAgainIn(wait);
+                _writeRetakeMs = now + wait;
+            }
             else
+            {
+                _writeRetakeMs = now;
                 Request();
+            }
         }
     }
 
@@ -497,52 +503,72 @@ internal sealed class ReadOplock
     }
 
     /// <summary>
-    /// The thread every request is issued on. Windows cancels a pending request
-    /// when the thread that issued it exits, though the handle is bound to .NET's
+    /// The threads requests are issued on. Windows cancels a pending request when
+    /// the thread that issued it exits, though the handle is bound to .NET's
     /// completion port, since its completion is kept off the port (measured: it
     /// ends with STATUS_CANCELLED, and a rename over the file then fails); and a
-    /// thread-pool thread exits once it has been idle a while, which can be in the
-    /// middle of a long read. This thread lives as long as the process, and does
-    /// nothing that waits: a caller waits for it only while it issues one call.
+    /// thread-pool thread exits once it has been idle a while, which can be in
+    /// the middle of a long read. These threads live as long as the process. One
+    /// issues one call at a time, and its caller waits for it; a call the file
+    /// system takes its time over (a contended file) holds up only its own
+    /// reader, as the next caller finding every thread busy starts another.
     /// </summary>
     private static class IssuingThread
     {
-        private static readonly BlockingCollection<Action> Work = new();
-        private static readonly Thread Issuer = StartThread();
+        private static readonly ConcurrentBag<Issuer> Idle = new();
 
-        private static Thread StartThread()
-        {
-            var thread = new Thread(() =>
-            {
-                foreach (var work in Work.GetConsumingEnumerable())
-                    work();
-            })
-            {
-                IsBackground = true,
-                Name = "Lithic oplock requests",
-            };
-            thread.Start();
-            return thread;
-        }
-
-        /// <summary>Run <paramref name="issue"/> on the thread, and return once it has.</summary>
+        /// <summary>Run <paramref name="issue"/> on an issuing thread, and return once it has.</summary>
         public static void Run(Action issue)
         {
-            if (Thread.CurrentThread == Issuer)
+            if (!Idle.TryTake(out var issuer))
+                issuer = new Issuer();
+            try
             {
-                issue();
-                return;
+                issuer.Run(issue);
             }
-            using var done = new ManualResetEventSlim();
-            ExceptionDispatchInfo? failed = null;
-            Work.Add(() =>
+            finally
             {
-                try { issue(); }
-                catch (Exception ex) { failed = ExceptionDispatchInfo.Capture(ex); }
-                finally { done.Set(); }
-            });
-            done.Wait();
-            failed?.Throw();
+                Idle.Add(issuer);
+            }
+        }
+
+        /// <summary>One issuing thread, used by one caller at a time.</summary>
+        private sealed class Issuer
+        {
+            private readonly AutoResetEvent _work = new(false);
+            private readonly ManualResetEventSlim _done = new(false);
+            private Action? _issue;
+            private ExceptionDispatchInfo? _failed;
+
+            public Issuer()
+            {
+                new Thread(Loop) { IsBackground = true, Name = "Lithic oplock requests" }.Start();
+            }
+
+            public void Run(Action issue)
+            {
+                _issue = issue;
+                _failed = null;
+                _done.Reset();
+                _work.Set();
+                _done.Wait();
+                _failed?.Throw();
+            }
+
+            private void Loop()
+            {
+                while (true)
+                {
+                    _work.WaitOne();
+                    try { _issue!(); }
+                    catch (Exception ex) { _failed = ExceptionDispatchInfo.Capture(ex); }
+                    finally
+                    {
+                        _issue = null;
+                        _done.Set();
+                    }
+                }
+            }
         }
     }
 

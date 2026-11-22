@@ -558,12 +558,18 @@ public class DirectoryBackupService
             }
         }
 
+        // Sizes files started over came back with (see startedOverWhenWanted): the
+        // counts and the stored-size lookup above never saw them, so any file of
+        // one may be a duplicate.
+        var sizesSinceScan = new HashSet<long>();
+
         // True when a file could possibly be a whole-file duplicate (so it must be
         // hashed before its storage format is decided). False guarantees the file
         // is unique content and can take the single-pass hash-while-copy path.
         bool CouldBeWholeFileDuplicate(ScannedFile f) =>
             candidateSizeCounts.GetValueOrDefault(f.SizeBytes) >= 2
-            || existingPlainSizes.Contains(f.SizeBytes);
+            || existingPlainSizes.Contains(f.SizeBytes)
+            || sizesSinceScan.Contains(f.SizeBytes);
 
         // Progressive prefix-hash index (roadmap item 5): maps a byte size to the
         // set of prefix hashes of every plain copy of that size stored SO FAR this
@@ -842,6 +848,7 @@ public class DirectoryBackupService
             Func<Task>? waitMidFile = pauseEvent is null ? null : WaitMidFileAsync;
             bool restartFile = false;
             bool letGo = false;   // gone since it was let go to its program: nothing to back up
+            bool letGoInPrePassLongAgo = false;
 
             bool fileRetrying = true;
             while (fileRetrying)
@@ -851,7 +858,10 @@ public class DirectoryBackupService
             try
             {
                 if (letGoInPrePass.Remove(file.FullPath))
+                {
+                    letGoInPrePassLongAgo = true;
                     throw new SourceFileWantedException(file.FullPath);
+                }
 
                 // Compute hash up front — needed for file-level dedup checks
                 // and the catalog record regardless.
@@ -888,10 +898,8 @@ public class DirectoryBackupService
                 //     so it can't produce a hash as a side effect.
                 bool mightBeUnchanged = hasExistingInfo
                     && !string.IsNullOrEmpty(existingInfo.Hash);
-                // (A file started over may have a size the scan's counts never saw.)
                 bool definitelyPlain = !blockDedupEnabled
-                    && (!job.EnableFileDeduplication
-                        || (!CouldBeWholeFileDuplicate(file) && !startedOverWhenWanted.ContainsKey(file.FullPath)));
+                    && (!job.EnableFileDeduplication || !CouldBeWholeFileDuplicate(file));
                 bool deferHashToCopy = definitelyPlain
                     && !mightBeUnchanged
                     && !StubPlainContentForTesting;
@@ -902,13 +910,17 @@ public class DirectoryBackupService
                 // progress panel went on showing the previous file for the whole
                 // read - one sat on a small .py for minutes while a large file
                 // behind it was being hashed. Report the read as its own activity.
-                Action<long>? hashProgress = null;
-                if (!deferHashToCopy && file.SizeBytes >= PerFileProgressThreshold && progress is not null)
+                // A new one for each read, so that a second read (the fallback
+                // below) reports from its own start.
+                long hashedFromBytesProcessed = bytesProcessed;
+                Action<long>? HashProgress()
                 {
-                    long capturedBytesProcessed = bytesProcessed;
-                    hashProgress = EveryReportInterval(file.SizeBytes, bytesRead =>
+                    if (deferHashToCopy || file.SizeBytes < PerFileProgressThreshold || progress is not { } reporter)
+                        return null;
+                    long capturedBytesProcessed = hashedFromBytesProcessed;
+                    return EveryReportInterval(file.SizeBytes, bytesRead =>
                     {
-                        progress.Report(new BackupProgress
+                        reporter.Report(new BackupProgress
                         {
                             CurrentDisc = 1,
                             TotalDiscs = 1,
@@ -959,7 +971,7 @@ public class DirectoryBackupService
                             // buffer is dropped when this iteration ends.
                             try
                             {
-                                contentBuffer = await ReadAllBytesSharedAsync(file.FullPath, ct, hashProgress);
+                                contentBuffer = await ReadAllBytesSharedAsync(file.FullPath, ct, HashProgress());
                                 contentSize = contentBuffer.Length;
                                 hash = ComputeHashOfBuffer(contentBuffer);
                             }
@@ -969,7 +981,7 @@ public class DirectoryBackupService
                                 // from a fresh look at it, below; read now, its new
                                 // content would be recorded against the old scan.)
                                 contentBuffer = null;
-                                (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, hashProgress);
+                                (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, HashProgress());
                             }
                         }
                         else if (!blockDedupEnabled
@@ -993,7 +1005,7 @@ public class DirectoryBackupService
                         }
                         else
                         {
-                            (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, hashProgress);
+                            (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, HashProgress());
                         }
                     }
                 }
@@ -1127,10 +1139,10 @@ public class DirectoryBackupService
                     else if (HasDuplicateBlocks(blockRecipe))
                     {
                         // (2) The file has at least one duplicate block — store it
-                        // as a .dedup manifest. Reuse the pre-pass recipe; the
-                        // store may have grown since, but WriteNewBlocksAsync
-                        // re-checks each block before writing and the manifest
-                        // stores only block hashes (not IsExisting flags).
+                        // as a .dedup manifest. The pre-pass's recipe decides that;
+                        // what the manifest lists is the read that stores the
+                        // blocks: the pre-pass's own buffer, if it kept one, or
+                        // else WriteNewBlocksAsync's read, which replaces it below.
                         recipe = blockRecipe;
                         isDeduped = true;
                     }
@@ -1648,9 +1660,12 @@ public class DirectoryBackupService
                 // went - it was no failure.
                 int startedOver = startedOverWhenWanted.GetValueOrDefault(file.FullPath);
                 startedOverWhenWanted[file.FullPath] = startedOver + 1;
-                await Task.Delay(SourceFile.StartOverDelay(startedOver), ct);
+                if (!letGoInPrePassLongAgo)
+                    await Task.Delay(SourceFile.StartOverDelay(startedOver), ct);
                 if (StatCandidate(file.FullPath) is { } now)
                 {
+                    if (now.SizeBytes != file.SizeBytes)
+                        sizesSinceScan.Add(now.SizeBytes);
                     filesToBackup[i] = now;
                     restartFile = true;
                 }
@@ -3493,7 +3508,9 @@ public class DirectoryBackupService
             onBlock: async (hash, data, existing) =>
             {
                 string blockPath = Path.Combine(blockStoreDir, hash + ".blk");
-                if (BlockNeedsWriting(existing, blockPath, suspect) && stored.Add(hash))
+                // (The engine has just looked for it in the store: no need to again.)
+                bool needed = !existing || suspect.Contains(blockPath);
+                if (needed && stored.Add(hash))
                     await StoreBlockAsync(blockPath, data, ct);
             });
     }

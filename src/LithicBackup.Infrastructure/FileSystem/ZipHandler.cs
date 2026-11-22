@@ -37,7 +37,7 @@ public class ZipHandler : IZipHandler
         }
         catch
         {
-            try { File.Delete(zipPath); } catch { /* best effort */ }
+            OwnFiles.TryDelete(zipPath);
             throw;
         }
     }

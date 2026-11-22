@@ -37,10 +37,10 @@ public class BurnProgressViewModel : ViewModelBase
 
     /// <summary>
     /// The newest data report (or phase report of a big file's read) the
-    /// throttle held back, applied when the interval is up (<see cref="_flushTimer"/>). The throttle used to DROP such a report,
-    /// and the one dropped could be the report that names a new file: a big file
-    /// starting within the interval after a small one left the panel on the small
-    /// file's name for as long as the big one took - minutes on a .py, once.
+    /// throttle held back, applied when the interval is up (<see cref="_flushTimer"/>).
+    /// Held, not dropped: the one dropped could be the report that names a new
+    /// file, and a big file starting within the interval after a small one would
+    /// leave the panel on the small file's name for as long as the big one takes.
     /// </summary>
     private BackupProgress? _heldBack;
     private DispatcherTimer? _flushTimer;

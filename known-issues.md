@@ -18,7 +18,19 @@ recorded; needs the discs inserted), or from live sources only where the live
 content still hashes to the recorded one, leaving the rest on their old discs
 (not superseded) and to the next incremental. The disc-replacement and repair
 paths (`StageFilesForReburnAsync`) re-burn live sources too, and record them as
-the same version or the next; the same choice applies there.
+the same version or the next; the same choice applies there. Consolidation
+also copies each file at its live size with no check against the disc's plan,
+so a file grown since its backup can overflow the disc and fail the burn.
+
+## OPEN: two UNC sources can share one disc staging path (seen 2026-11-22)
+
+**What.** `BackupOrchestrator.GetRelativeStagingPath` maps a path to
+`<drive letter>\<rest>`, and every UNC path to `_\<rest>`, the server and share
+dropped. `\\a\s\x.doc` and `\\b\s\x.doc` both stage as `_\s\x.doc`: the second
+copy overwrites the first, whose record then describes bytes the disc doesn't
+hold, and both claim one disc path. **Fix:** keep the server and share in the
+path (`_\a\s\x.doc`); disc paths are recorded per file, so earlier discs are
+unaffected.
 
 ## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.20.1)
 

@@ -632,11 +632,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 // Without this, a file that grew after the pre-copy
                                 // check would be copied at its larger size but counted
                                 // at the planned size, and could overflow the disc.
-                                var copy = await CopySourceAsync(file.FullPath, destPath, ct,
-                                    accept: (size, lastWrite) => size == file.SizeBytes
-                                        && lastWrite == file.LastWriteUtc
-                                        && size <= remainingSpace);
-                                if (copy.Hash is null)
+                                var (copy, held) = await TryCopySourceAsync(file.FullPath, destPath, ct,
+                                    accept: h => h.Size == file.SizeBytes
+                                        && h.LastWriteUtc == file.LastWriteUtc
+                                        && h.Size <= remainingSpace);
+                                if (copy is not { } staged)
                                 {
                                     // Changed since planning (replaced, perhaps, while
                                     // it was being read), or grew past the space left
@@ -646,8 +646,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     pendingQueue.Enqueue(new ScannedFile
                                     {
                                         FullPath = file.FullPath,
-                                        SizeBytes = copy.Size,
-                                        LastWriteUtc = copy.LastWriteUtc,
+                                        SizeBytes = held.Size,
+                                        LastWriteUtc = held.LastWriteUtc,
                                     });
                                     TryFillGapFromPending(
                                         filesToProcess, pendingQueue, remainingSpace);
@@ -660,10 +660,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     StagedPath = relativePath,
                                     IsZipped = false,
                                     IsSplit = false,
-                                    StagedSizeBytes = copy.Size,
+                                    StagedSizeBytes = staged.Size,
                                     Version = fileVersion,
-                                    Hash = copy.Hash,
-                                    ContentSize = copy.Size,
+                                    Hash = staged.Hash,
+                                    ContentSize = staged.Size,
                                 });
                             }
                         }
@@ -1251,7 +1251,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
             try
             {
-                var stagedFiles = new List<(ScannedFile Source, string StagedPath, string Hash, long Size)>();
+                var stagedFiles = new List<(ScannedFile Source, string StagedPath, SourceCopy Copy)>();
                 foreach (var file in allocation.Files)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -1263,8 +1263,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                         Directory.CreateDirectory(destDir);
 
                     // Hashed as it is copied: its record describes what is burned.
-                    var copy = await CopySourceAsync(file.FullPath, destPath, ct);
-                    stagedFiles.Add((file, relativePath, copy.Hash!, copy.Size));
+                    stagedFiles.Add((file, relativePath, await CopySourceAsync(file.FullPath, destPath, ct)));
                 }
 
                 if (stagedFiles.Count == 0)
@@ -1322,16 +1321,16 @@ public class BackupOrchestrator : IBackupOrchestrator
                     LastWrittenUtc = DateTime.UtcNow,
                 }, ct);
 
-                foreach (var (source, stagedPath, hash, size) in stagedFiles)
+                foreach (var (source, stagedPath, copy) in stagedFiles)
                 {
                     await _catalog.CreateFileRecordAsync(new FileRecord
                     {
                         DiscId = newDisc.Id,
                         SourcePath = source.FullPath,
                         DiscPath = stagedPath,
-                        SizeBytes = size,
-                        Hash = hash,
-                        SourceLastWriteUtc = source.LastWriteUtc,
+                        SizeBytes = copy.Size,
+                        Hash = copy.Hash,
+                        SourceLastWriteUtc = copy.LastWriteUtc,
                         BackedUpUtc = DateTime.UtcNow,
                     }, ct);
                 }
@@ -1564,7 +1563,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 {
                     continue; // Gone since the check above.
                 }
-                staged.Add((fileRecord, relativePath, copy.Size, copy.Hash!, copy.LastWriteUtc));
+                staged.Add((fileRecord, relativePath, copy.Size, copy.Hash, copy.LastWriteUtc));
 
                 progress?.Report(new BackupProgress
                 {
@@ -1730,54 +1729,60 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <paramref name="destPath"/> for a disc, hashing what is copied. Read as
     /// <see cref="SourceFileSharing.Unchanging"/>, so the file can't change
     /// meanwhile; a read let go to its program is started again
-    /// (<see cref="SourceFile.ReadAsync"/>). <paramref name="accept"/>, given the
-    /// size and last-write time of the file as it is held, may refuse it before
-    /// anything is copied. A copy that fails or is refused is deleted (an attempt
-    /// let go may have written some), since some callers burn a staging folder
-    /// whole.
+    /// (<see cref="SourceFile.ReadAsync"/>). A copy that fails is deleted, since
+    /// some callers burn a staging folder whole.
     /// </summary>
     private static async Task<SourceCopy> CopySourceAsync(
-        string sourcePath, string destPath, CancellationToken ct,
-        Func<long, DateTime, bool>? accept = null)
+        string sourcePath, string destPath, CancellationToken ct) =>
+        (await TryCopySourceAsync(sourcePath, destPath, ct, accept: _ => true)).Copy!.Value;
+
+    /// <summary>
+    /// <see cref="CopySourceAsync"/>, unless <paramref name="accept"/>, given the
+    /// file as it is held, refuses it before anything is copied. Returns the copy,
+    /// null when refused, and the file as it was held. A copy refused or failed
+    /// is deleted if an attempt wrote it (one let go may have), never otherwise:
+    /// the path may be another file's.
+    /// </summary>
+    private static async Task<(SourceCopy? Copy, HeldFile Held)> TryCopySourceAsync(
+        string sourcePath, string destPath, CancellationToken ct, Func<HeldFile, bool> accept)
     {
-        SourceCopy copy;
+        bool wrote = false;
         try
         {
-            copy = await SourceFile.ReadAsync(sourcePath, SourceFileSharing.Unchanging, async src =>
+            var result = await SourceFile.ReadAsync(sourcePath, SourceFileSharing.Unchanging, async src =>
             {
-                long size = src.Length;
-                // From the handle: the file being read, whatever is at its path.
-                DateTime lastWrite = SourceFile.LastWriteTimeUtc(src);
-                if (accept is not null && !accept(size, lastWrite))
-                    return new SourceCopy(null, size, lastWrite);
+                // Its time from the handle: of the file being read, whatever is at its path.
+                var held = new HeldFile(src.Length, SourceFile.LastWriteTimeUtc(src));
+                if (!accept(held))
+                    return ((SourceCopy?)null, held);
+                wrote = true;
                 await using var dst = new FileStream(
                     destPath, FileMode.Create, FileAccess.Write, FileShare.None,
                     bufferSize: 81920, useAsync: true);
                 var (hash, copied) = await HashingCopy.CopyAsync(src, dst, ct);
-                return new SourceCopy(hash, copied, lastWrite);
+                return (new SourceCopy(hash, copied, held.LastWriteUtc), held);
             }, ct);
+            if (result.Item1 is null && wrote)
+                OwnFiles.TryDelete(destPath);
+            return result;
         }
         catch
         {
-            TryDeleteFile(destPath);
+            if (wrote)
+                OwnFiles.TryDelete(destPath);
             throw;
         }
-        if (copy.Hash is null)
-            TryDeleteFile(destPath);
-        return copy;
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try { File.Delete(path); } catch { /* best effort */ }
     }
 
     /// <summary>
     /// A source file copied for a disc (<see cref="CopySourceAsync"/>): the
-    /// lowercase-hex SHA-256 of the copy (null when it was refused), and the size
-    /// and last-write time of the file as it was held.
+    /// lowercase-hex SHA-256 and size of the copy, and the source's last-write
+    /// time as it was held.
     /// </summary>
-    private readonly record struct SourceCopy(string? Hash, long Size, DateTime LastWriteUtc);
+    private readonly record struct SourceCopy(string Hash, long Size, DateTime LastWriteUtc);
+
+    /// <summary>A source file's size and last-write time as a read held it.</summary>
+    private readonly record struct HeldFile(long Size, DateTime LastWriteUtc);
 
     private static BackupResult Fail(string message) => new()
     {
@@ -1882,9 +1887,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         spillDirs.Add(spillDir);
 
         string spillPath = Path.Combine(spillDir, "data");
-        var copy = await CopySourceAsync(file.FullPath, spillPath, ct);
-        string hash = copy.Hash!;
-        long size = copy.Size;
+        var (hash, size, _) = await CopySourceAsync(file.FullPath, spillPath, ct);
 
         return new SplitCarry
         {

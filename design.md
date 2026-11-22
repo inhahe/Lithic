@@ -2487,8 +2487,9 @@ Measured (probes, 2026-11-22):
 - A pending request is cancelled when the thread that issued it exits, the
   handle's binding to .NET's completion port notwithstanding (its completion is
   kept off the port), and thread-pool threads exit when idle, in the middle of
-  a long read. Every request is issued on one thread that lives as long as the
-  process (`ReadOplock.IssuingThread`).
+  a long read. Every request is issued on a thread that lives as long as the
+  process (`ReadOplock.IssuingThread`); another is started when all are busy,
+  so a request the file system takes its time over holds up only its own read.
 - Between opening the handle and the request being granted (microseconds), a
   rename over the file or an exclusive open is refused. `FILE_FLAG_OPEN_REQUIRING_OPLOCK`
   doesn't close that window: with it, such an operation is refused just the

@@ -3,6 +3,7 @@ using System.Text.Json;
 using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
+using LithicBackup.Infrastructure.FileSystem;
 
 namespace LithicBackup.Services;
 
@@ -122,9 +123,9 @@ public static class BackupSetTransfer
         }
         finally
         {
-            TryDelete(partial);
+            OwnFiles.TryDelete(partial);
             if (historyDb is not null)
-                TryDelete(historyDb);
+                OwnFiles.TryDelete(historyDb);
         }
     }
 
@@ -283,10 +284,10 @@ public static class BackupSetTransfer
         {
             if (historyDb is not null)
             {
-                TryDelete(historyDb);
-                TryDelete(historyDb + "-journal");
-                TryDelete(historyDb + "-wal");
-                TryDelete(historyDb + "-shm");
+                OwnFiles.TryDelete(historyDb);
+                OwnFiles.TryDelete(historyDb + "-journal");
+                OwnFiles.TryDelete(historyDb + "-wal");
+                OwnFiles.TryDelete(historyDb + "-shm");
             }
         }
     }
@@ -350,15 +351,5 @@ public static class BackupSetTransfer
         Span<byte> head = stackalloc byte[4];
         using var fs = File.OpenRead(path);
         return fs.Read(head) == 4 && head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04;
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch { /* a temp file; best effort */ }
     }
 }
