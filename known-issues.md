@@ -1,5 +1,25 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## OPEN (needs a decision): consolidation re-burns live sources under their recorded versions (seen 2026-11-22)
+
+**What.** `BackupOrchestrator.ConsolidateAsync` re-burns "the latest version of
+each file" by copying each file's *live* source, not the content that version
+recorded, and writes the new record with that version's number and source
+time. A file changed since its last backup is thus burned with its new content
+under the old version, and the old content's only copies are on the discs the
+consolidation marks superseded. A source deleted since its last backup makes
+the whole consolidation throw (it did with `File.Copy`, and does with
+`CopySourceAsync`), so nothing is consolidated. Since 1.20.1 the record's hash
+and size at least describe the bytes burned (they described a re-read after
+the burn, and the old record's size).
+
+**Fix, once decided.** Either consolidate from the old discs (each version as
+recorded; needs the discs inserted), or from live sources only where the live
+content still hashes to the recorded one, leaving the rest on their old discs
+(not superseded) and to the next incremental. The disc-replacement and repair
+paths (`StageFilesForReburnAsync`) re-burn live sources too, and record them as
+the same version or the next; the same choice applies there.
+
 ## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.20.1)
 
 **Fixed.** Every read of a source file now shares delete access
@@ -16,6 +36,34 @@ See design.md, "Reading a file must not stand in its program's way";
 sharing and no oplock. The block-dedup pre-pass also read with
 `File.ReadAllBytesAsync`, which blocks writers as well: it uses the shared read
 now.
+
+An Opus review (max) of the first version found, and probes confirmed, that it
+was not yet enough, and these were fixed in the same release:
+
+- The oplock was held on a second handle, closed after the reading one; but a
+  `SafeHandle` closes only once no other thread is inside a call on it, so a
+  break during a read let the program through with the reading handle still
+  open, and its rename over the file failed. The oplock is on the reading handle
+  now.
+- A write's break was not acknowledged: every later rename, delete, rename over
+  the file or exclusive open then waited for the read to end. It is
+  acknowledged, and a new oplock taken.
+- No oplock was taken on paths over 260 characters (the second handle's
+  `CreateFileW` had no long-path prefix); there is no second handle now.
+- Under `Unchanging`, a writer's open breaks the oplock too, and none of those
+  callers read again: disc staging, zips, split snapshots, consolidation and
+  re-burns, the estimator now do (`SourceFile.ReadAsync`).
+- Disc backups hashed each file's live source after the burn, and a let-go there
+  rolled the burned disc's records back; they record the hash taken at staging.
+  Consolidation and re-burns copied with `File.Copy`, standing in the program's
+  way: they read through `SourceFile` too.
+- The block-dedup pre-pass swallowed a let-go, leaving the file's stale scan; the
+  main loop starts such a file again.
+- Older than this change, but in what it touched: the block writer stored each
+  block under the pre-pass's hash, and the plain copy recorded the hash an
+  earlier read took, though the file could be written in between: blocks with
+  the wrong bytes for their names, and copies anchoring duplicates whose content
+  they don't hold. Each now names and records what it read.
 
 The entry as first written follows.
 

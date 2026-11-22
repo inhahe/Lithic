@@ -175,17 +175,22 @@ public sealed class DedupSizeEstimator
                 // take the full hash and check the known pool (existing + this run).
                 var (hash, didRead) = await FullHashAsync(f, ct);
                 if (didRead) { filesRead++; bytesRead += size; }
-                if (!known.Contains(hash))
+                if (hash is null || !known.Contains(hash))
                 {
-                    stored += size;     // new content -> plain copy
-                    known.Add(hash);    // anchors later identical files -> .fileref
+                    stored += size;     // new content (or unreadable) -> plain copy
+                    if (hash is not null)
+                        known.Add(hash);    // anchors later identical files -> .fileref
                 }
                 // else: whole-file duplicate -> .fileref, writes nothing.
             }
+            else if (await ComputePrefixHashAsync(f.FullPath, ct) is not { } prefix)
+            {
+                // Unreadable: assume it would be stored in full (conservative).
+                stored += size;
+            }
             else
             {
-                // Intra-run-only collision: rule out by cheap prefix first.
-                string prefix = await ComputePrefixHashAsync(f.FullPath, ct);
+                // Intra-run-only collision: ruled out by its cheap prefix first.
                 bytesRead += Math.Min(PrefixHashBytes, size);
 
                 if (!prefixIndex.TryGetValue(size, out var byPrefix))
@@ -203,17 +208,20 @@ public sealed class DedupSizeEstimator
                     // Prefix collision -> escalate to full hashes to disambiguate.
                     if (grp.PendingAnchor is { } anchor)
                     {
+                        // (Counted as stored already; unreadable now, it anchors nothing.)
                         var (ah, aRead) = await FullHashAsync(anchor, ct);
                         if (aRead) { filesRead++; bytesRead += anchor.SizeBytes; }
-                        grp.Hashes.Add(ah);
+                        if (ah is not null)
+                            grp.Hashes.Add(ah);
                         grp.PendingAnchor = null;
                     }
                     var (hash, didRead) = await FullHashAsync(f, ct);
                     if (didRead) { filesRead++; bytesRead += size; }
-                    if (!grp.Hashes.Contains(hash))
+                    if (hash is null || !grp.Hashes.Contains(hash))
                     {
-                        stored += size;      // same size + prefix but different bytes
-                        grp.Hashes.Add(hash);
+                        stored += size;      // same size + prefix but different bytes (or unreadable)
+                        if (hash is not null)
+                            grp.Hashes.Add(hash);
                     }
                     // else: genuine duplicate -> .fileref, writes nothing.
                 }
@@ -260,8 +268,11 @@ public sealed class DedupSizeEstimator
             DeduplicationRecipe recipe;
             try
             {
-                recipe = await _dedup!.DeduplicateAsync(blockStore, f.FullPath, blockSize, ct);
+                // Started again if its program takes it meanwhile (SourceFile).
+                recipe = await SourceFile.StartingOverAsync(
+                    () => _dedup!.DeduplicateAsync(blockStore, f.FullPath, blockSize, ct));
             }
+            catch (OperationCanceledException) { throw; }
             catch
             {
                 // Unreadable file: assume it would be stored in full (conservative).
@@ -300,31 +311,48 @@ public sealed class DedupSizeEstimator
     // -------------------------------------------------------------------
 
     /// <summary>Full SHA-256 of a file, preferring the (path+size+mtime) hash cache
-    /// so unchanged files aren't re-read on repeat estimates. Returns whether the
-    /// file had to be read from disk.</summary>
-    private async Task<(string Hash, bool DidRead)> FullHashAsync(ScannedFile f, CancellationToken ct)
+    /// so unchanged files aren't re-read on repeat estimates; null when it can't be
+    /// read. Returns whether the file was read from disk.</summary>
+    private async Task<(string? Hash, bool DidRead)> FullHashAsync(ScannedFile f, CancellationToken ct)
     {
         string? cached = _hashCache?.TryGetHash(f.FullPath, f.SizeBytes, f.LastWriteUtc);
         if (cached is not null)
             return (cached, false);
 
-        await using var stream = SourceFile.OpenRead(f.FullPath, SourceFileSharing.Unchanging);
-        var hash = await SHA256.HashDataAsync(stream, ct);
-        return (Convert.ToHexString(hash).ToLowerInvariant(), true);
+        string? hash = await ReadOrNullAsync(f.FullPath, async stream =>
+            Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant());
+        return (hash, hash is not null);
     }
 
-    /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes.</summary>
-    private static async Task<string> ComputePrefixHashAsync(string path, CancellationToken ct)
-    {
-        await using var stream = SourceFile.OpenRead(path, SourceFileSharing.Unchanging);
-
-        var buf = new byte[PrefixHashBytes];
-        int total = 0, read;
-        while (total < buf.Length &&
-               (read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), ct)) > 0)
+    /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes; null when unreadable.</summary>
+    private static Task<string?> ComputePrefixHashAsync(string path, CancellationToken ct) =>
+        ReadOrNullAsync(path, async stream =>
         {
-            total += read;
+            var buf = new byte[PrefixHashBytes];
+            int total = 0, read;
+            while (total < buf.Length &&
+                   (read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), ct)) > 0)
+            {
+                total += read;
+            }
+            return Convert.ToHexString(SHA256.HashData(buf.AsSpan(0, total))).ToLowerInvariant();
+        });
+
+    /// <summary>
+    /// Read a source file through <paramref name="read"/>, started again if its
+    /// program takes it meanwhile (<see cref="SourceFile.ReadAsync"/>); null when it
+    /// can't be read (gone, locked, taken every time), which a caller counts as
+    /// stored in full, as the block-level estimate does.
+    /// </summary>
+    private static async Task<string?> ReadOrNullAsync(string path, Func<Stream, Task<string>> read)
+    {
+        try
+        {
+            return await SourceFile.ReadAsync(path, SourceFileSharing.Unchanging, read);
         }
-        return Convert.ToHexString(SHA256.HashData(buf.AsSpan(0, total))).ToLowerInvariant();
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 }

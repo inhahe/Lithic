@@ -2445,49 +2445,106 @@ Lithic reads the files it backs up while their programs go on using them, and
 the Worker reads a file moments after it changes, while its program may be busy
 with it still. A read must never make that program fail.
 
-**Every read of a source file goes through `SourceFile.OpenRead`
+**Every read of a source file goes through `SourceFile`
 (`Infrastructure\FileSystem\SourceFile.cs`)**, with one of two sharing modes
 (`Core\SourceFileSharing.cs`):
 
-- `WhileInUse` (`ReadWrite | Delete`) for backing up: the program may write,
-  rename and delete the file meanwhile. Copies, hashes, prefix hashes, block
-  dedup and the whole-file buffer all use it.
-- `Unchanging` (`Read | Delete`) where the bytes must not change under the read
-  (the GUI's and the estimator's hashes, kept against size and time; disc
-  staging, zipping, splitting): writers wait, renames and deletes don't.
+- `WhileInUse` (`ReadWrite | Delete`) for the directory backup: the program may
+  write, rename and delete the file meanwhile. Copies, hashes, prefix hashes,
+  block dedup and the whole-file buffer all use it.
+- `Unchanging` (`Read | Delete`) where the bytes must not change under the read:
+  disc staging (copies, zips, split snapshots, consolidation and re-burns), the
+  estimator's and the GUI's hashes. No writer can open the file meanwhile; one
+  that tries makes the read let go of it, as below.
+
+Copies and blocks Lithic stored are read with a plain `FileStream`: no program
+owns them, so there is no one to give way to.
 
 Sharing delete access lets a program rename or delete a file Lithic is reading.
 It does not let it rename another file over it, as editors save, nor open it
 exclusively: Windows refuses those while any handle is open (`Access is
-denied`). So `SourceFile` also holds a read-handle oplock on the file, through a
-second handle of its own, taken before the reading handle. Windows breaks it
-when another program renames, deletes or replaces the file or opens it
-exclusively, holding that program back until the oplock's handle closes; the
-read then closes both handles (the reading one first) and the program goes
-ahead at once. Measured (a probe, 2026-11-22): those four break the oplock to
-its read caching only, and wait; a write breaks it entirely and does not wait,
-so the read carries on, as it would with no oplock; an open to read doesn't
-break it. Neither doing nothing nor acknowledging the break is enough: doing
-nothing holds a plain rename back until the read ends, and acknowledging lets
-it through but still leaves a rename over the file failing. Where no oplock is
-granted (another program has the file open for writing, as KeyNote NF does its
-notes; a file system without oplocks), the read goes ahead without one.
+denied`). So the reading handle also holds a read-handle oplock. Windows breaks
+it when another program renames, deletes or replaces the file, opens it
+exclusively, or (under `Unchanging`) opens it to write, holding that program
+back until the handle closes; the read closes the handle at once and the
+program goes ahead. The oplock is on the reading handle itself, not on a second
+handle of its own: a `SafeHandle` closes only once no other thread is inside a
+call on it, so with two handles the oplock's could close first while a read was
+under way, and the program, let through, would find Lithic's reading handle
+still open (measured: the rename over the file then fails).
 
-A read let go throws `SourceFileWantedException`. The backup loop starts that
-file again from a fresh look at it (`StatCandidate`): a replaced file is backed
-up as it now is, its scan's size and time being the old file's, and a renamed
-or deleted one is left to the scan that finds it where it went, without
-counting as a failure. A file let go `MaxStartsOverWhenWanted` (3) times in one
-run fails like an unreadable one instead (the Worker keeps its change queued),
-so a big file its program saves every few seconds cannot hold a run for ever.
+Measured (probes, 2026-11-22):
+
+- Those operations break the oplock to its read caching only, and wait for the
+  close. An open to read doesn't break it.
+- A write breaks it to nothing and doesn't wait, so the read carries on, but the
+  break must be acknowledged at once: left unacknowledged, it holds back every
+  later rename, delete, rename over the file and exclusive open until the read
+  ends. `ReadOplock` acknowledges it and takes a new oplock, granted even while
+  the writer keeps the file open.
+- No oplock is granted while another program holds a byte-range lock within
+  the file, shared or exclusive (one past its end, or the file being open for
+  writing, doesn't prevent one); the read asks again every 250 ms as it goes. A file system without oplocks reads without one.
+- Neither doing nothing at a break nor acknowledging it is enough: doing nothing
+  holds a plain rename back until the read ends, and acknowledging lets that
+  through but still leaves a rename over the file failing.
+- The request's completion is kept off the completion port .NET binds the
+  handle to for its own reads (the low bit of the event in its `OVERLAPPED`),
+  whose callback would take that `OVERLAPPED` for one of its own.
+
+A read let go throws `SourceFileWantedException`, and is started again:
+
+- The directory backup loop starts that file again from a fresh look at it
+  (`StatCandidate`): a replaced file is backed up as it now is, its scan's size
+  and time being the old file's, and a renamed or deleted one is left to the
+  scan that finds it where it went, without counting as a failure. A file the
+  block-dedup pre-pass let go is started again the same way when the loop
+  reaches it.
+- One-shot reads (disc staging, zips, split snapshots, consolidation and
+  re-burn copies, the estimator) go through `SourceFile.ReadAsync` or
+  `StartingOverAsync`, which open the file afresh and run the read again.
+- The GUI's duplicate scan skips the file instead: its hash is cached under the
+  scan's size and time, which a file taken meanwhile no longer has.
+
+Each starts a file over `SourceFile.MaxStartsOver` (3) times at most; after that
+the let-go is a failure like an unreadable file's, so a big file its program
+saves every few seconds cannot hold a run for ever. The Worker drops such a
+file: its next change, or else the next whole-tree scan, backs it up. A let-go
+costs a restart even when the program will be refused anyway by another
+program's handle; Lithic can't tell.
+
 Only the burn-in-place lock (`BackupOrchestrator`) still keeps a file from
 being renamed or deleted: the burner opens it again by its path.
 
+**What is recorded is what was read.** `WhileInUse` lets a file change between
+two reads of it, and a source read after a burn may no longer be what was
+burned:
+
+- The plain copy is hashed as it is copied, and records that hash, not the one
+  an earlier read took to look for duplicates: it names this copy's content for
+  every later duplicate (`SetContentPath`) and for verification.
+- The block writer (`WriteNewBlocksAsync`) names each block by the hash of the
+  bytes it read, not the pre-pass's, and the manifest and the record describe
+  that read. A block stored under another's name would be restored for every
+  file that refers to that name, and never rewritten, the name being taken.
+- Disc backups record the hash and size taken as each file was staged (copied,
+  zipped, or for burn-in-place hashed through its lock), never a read of the
+  live source after the burn, which, let go, would also roll the burned disc's
+  records back.
+
 `tools\rename_while_read_test` renames, deletes, replaces and writes to files
 while the backup reads them, from the backup's own progress callback, on the
-copy path and the hash-first path, with a file held open for writing
-throughout. Without the oplock the replace fails; without delete sharing the
-rename and the delete fail too, as `git gc` did on a backed-up repository.
+copy path, the hash-first path and the block-dedup pre-pass; writes to a file
+and then renames another over it within one read; renames a file no oplock can
+be taken on (another program holds a byte-range lock on it); changes files
+between the dedup pre-pass and the main loop's read; and has
+`SourceFile.ReadAsync` start an `Unchanging` read again for a writer and for a
+rename over the file. Mutation runs, each of which makes it fail: no oplock
+(the replace is refused); no delete sharing (the file with no oplock can't be
+renamed, as `git gc` found); no acknowledgment of a write's break (the rename
+over the written file waits for the read); blocks named by the pre-pass's
+hashes; the plain copy recording the earlier read's hash; the pre-pass
+swallowing a let-go.
 
 ## Threading rules that bite
 

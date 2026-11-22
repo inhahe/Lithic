@@ -427,6 +427,10 @@ public class DirectoryBackupService
             StringComparer.OrdinalIgnoreCase);
         var wholeFileCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var blockOccur = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        // Files the pre-pass let go to their programs (SourceFileWantedException):
+        // the main loop starts each again from a fresh look, as it does one let go
+        // there, since its scan describes the file as it was.
+        var letGoInPrePass = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (blockDedupEnabled)
         {
             var analyzing = PhaseProgress.Begin(
@@ -439,6 +443,7 @@ public class DirectoryBackupService
                 // Named before it is read: the whole file is read, so a big one
                 // takes a while, and the panel should say which file it is.
                 analyzing.Advance(i, file.FullPath);
+                var readProgress = analyzing.FileReadProgress(i, file.FullPath, file.SizeBytes);
                 try
                 {
                     DeduplicationRecipe r;
@@ -448,7 +453,7 @@ public class DirectoryBackupService
                     // streaming analysis (the main loop re-reads).
                     if (MemoryBudget.CanBuffer(CurrentPolicy(), file.SizeBytes))
                     {
-                        byte[] content = await ReadAllBytesSharedAsync(file.FullPath, ct);
+                        byte[] content = await ReadAllBytesSharedAsync(file.FullPath, ct, readProgress);
                         r = _dedup!.DeduplicateBytes(
                             blockStoreDir, file.FullPath, content, job.DeduplicationBlockSize);
                         bufferedContent[file.FullPath] = content;
@@ -456,7 +461,7 @@ public class DirectoryBackupService
                     else
                     {
                         r = await _dedup!.DeduplicateAsync(
-                            blockStoreDir, file.FullPath, job.DeduplicationBlockSize, ct);
+                            blockStoreDir, file.FullPath, job.DeduplicationBlockSize, ct, readProgress);
 
                         // Refusing to buffer because the process is over budget (e.g.
                         // the user just lowered the limit) means the buffers already
@@ -474,6 +479,10 @@ public class DirectoryBackupService
                     preRecipes[file.FullPath] = r;
                     wholeFileCount[r.OriginalHash] =
                         wholeFileCount.GetValueOrDefault(r.OriginalHash) + 1;
+                }
+                catch (SourceFileWantedException)
+                {
+                    letGoInPrePass.Add(file.FullPath);
                 }
                 catch
                 {
@@ -700,24 +709,17 @@ public class DirectoryBackupService
             await ReacquireLockAsync();
         }
 
-        // Per-file progress: only report intermediate progress for files >= 1 MB,
-        // and throttle reports to every ~1 MB to avoid flooding the UI thread.
-        const long PerFileProgressThreshold = 1024 * 1024;      // 1 MB
-        const long PerFileReportInterval    = 1024 * 1024;      // 1 MB
-
         // Free-space monitoring: check every FreeSpaceCheckInterval files
         // and warn once when space drops below the remaining data to copy.
         const int FreeSpaceCheckInterval = 100;
         bool lowSpaceWarned = false;
         string? targetRoot = Path.GetPathRoot(targetDirectory);
 
-        // A file whose read was let go so that its program could rename,
-        // replace or delete it (SourceFileWantedException) is started again from
-        // a fresh look at it, this many times at most in one run: a big file
-        // its program saves every few seconds could otherwise be started over
-        // for ever. After that it fails like any unreadable file, and is retried
-        // the next time (the Worker keeps a failed file's change queued).
-        const int MaxStartsOverWhenWanted = 3;
+        // A file whose read was let go so that its program could have it
+        // (SourceFileWantedException) is started again from a fresh look at it,
+        // SourceFile.MaxStartsOver times at most in one run. After that it fails
+        // like any unreadable file: the Worker drops it, and it is backed up by
+        // the run its next change starts, or else by the next whole-tree scan.
         var startedOverWhenWanted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < filesToBackup.Count; i++)
@@ -848,6 +850,9 @@ public class DirectoryBackupService
 
             try
             {
+                if (letGoInPrePass.Remove(file.FullPath))
+                    throw new SourceFileWantedException(file.FullPath);
+
                 // Compute hash up front — needed for file-level dedup checks
                 // and the catalog record regardless.
                 // Check the pre-computed hash cache first (populated by dedup
@@ -1493,8 +1498,14 @@ public class DirectoryBackupService
                         await WriteNewBlocksFromBufferAsync(contentBuffer, recipe,
                             job.DeduplicationBlockSize, blockStoreDir, suspect, ct);
                     else
-                        await WriteNewBlocksAsync(file.FullPath, recipe,
+                    {
+                        // Read again, the file perhaps written since the pre-pass:
+                        // record what this read stored.
+                        recipe = await WriteNewBlocksAsync(file.FullPath, recipe,
                             job.DeduplicationBlockSize, blockStoreDir, suspect, ct);
+                        hash = recipe.OriginalHash;
+                        contentSize = recipe.OriginalSize;
+                    }
 
                     // Write the .dedup manifest (JSON recipe).
                     var manifest = new DedupManifest
@@ -1540,8 +1551,13 @@ public class DirectoryBackupService
                 }
                 else
                 {
-                    // Plain copy (hash already computed above; file not buffered).
-                    await CopyFileAsync(file.FullPath, currentPath, ct, fileProgress, waitMidFile, creations);
+                    // Plain copy, its file not buffered: read a second time, after
+                    // the read that hashed it, and perhaps written in between
+                    // (WhileInUse lets its program write). Record the hash of what
+                    // was copied: it names this copy's content for every later
+                    // duplicate (SetContentPath below) and for verification.
+                    (hash, contentSize) = await CopyFileWithHashAsync(
+                        file.FullPath, currentPath, ct, fileProgress, waitMidFile, creations);
                 }
 
                 // If this file was stored as a plain named copy, its content now
@@ -1567,7 +1583,7 @@ public class DirectoryBackupService
                 {
                     string prefix = contentBuffer is not null
                         ? ComputePrefixHashOfBuffer(contentBuffer)
-                        : await ComputePrefixHashAsync(currentPath, ct);
+                        : await ComputeStoredPrefixHashAsync(currentPath, ct);
                     if (!intraRunPlainPrefixes.TryGetValue(file.SizeBytes, out var prefixSet))
                         intraRunPlainPrefixes[file.SizeBytes] = prefixSet = new HashSet<string>();
                     prefixSet.Add(prefix);
@@ -1632,7 +1648,7 @@ public class DirectoryBackupService
                 restartFile = true;
             }
             catch (SourceFileWantedException)
-                when (startedOverWhenWanted.GetValueOrDefault(file.FullPath) < MaxStartsOverWhenWanted)
+                when (startedOverWhenWanted.GetValueOrDefault(file.FullPath) < SourceFile.MaxStartsOver)
             {
                 // Its program renamed, replaced or deleted it, or opened it for
                 // itself alone, while it was being read, and the read let go of it
@@ -2610,6 +2626,35 @@ public class DirectoryBackupService
             return started;
         }
 
+        /// <summary>
+        /// For reading the file at <paramref name="path"/>, of <paramref name="size"/>
+        /// bytes, with <paramref name="done"/> files finished: told the bytes read so
+        /// far, it reports them every <see cref="PerFileReportInterval"/>, so that a
+        /// big file shows how far its read has got. Null for a file below
+        /// <see cref="PerFileProgressThreshold"/>.
+        /// </summary>
+        public Action<long>? FileReadProgress(long done, string path, long size)
+        {
+            if (_progress is not { } progress || _total <= 0 || size < PerFileProgressThreshold)
+                return null;
+            long lastReportedAt = -PerFileReportInterval;
+            return bytesRead =>
+            {
+                if (bytesRead - lastReportedAt < PerFileReportInterval && bytesRead < size)
+                    return;
+                lastReportedAt = bytesRead;
+                progress.Report(new BackupProgress
+                {
+                    StatusMessage = _phase,
+                    CurrentFile = path,
+                    PhaseFilesDone = done,
+                    PhaseFilesTotal = _total,
+                    CurrentFileBytesWritten = bytesRead,
+                    CurrentFileTotalBytes = size,
+                });
+            };
+        }
+
         /// <summary>Report <paramref name="done"/> files finished, if one is due.</summary>
         /// <param name="currentPath">The file just finished or now under way, named on the panel; empty for none.</param>
         public void Advance(long done, string currentPath)
@@ -3135,7 +3180,14 @@ public class DirectoryBackupService
     // File I/O helpers
     // -------------------------------------------------------------------
 
-    /// <summary>Async file copy with large buffer and optional per-file progress.</summary>
+    /// <summary>
+    /// Copy a source file to <paramref name="destPath"/>, hashing the bytes as they
+    /// are copied, and return the lowercase-hex SHA-256 and the number of bytes
+    /// copied: what the copy holds, whatever an earlier read of the file found.
+    /// The copy is written to a sibling temp file and moved into place, so the
+    /// destination is only ever the complete file or absent - never a truncated
+    /// partial that the next run would promote to _prev as a bogus version.
+    /// </summary>
     /// <param name="onProgress">
     /// Called with bytes copied so far. Caller is responsible for throttling
     /// how often this translates to UI updates.
@@ -3145,75 +3197,6 @@ public class DirectoryBackupService
     /// for the other copy helpers.
     /// </param>
     /// <param name="creations">Told what creating the copy cost; see <see cref="SlowFileCreationMonitor"/>.</param>
-    private static async Task CopyFileAsync(
-        string sourcePath, string destPath, CancellationToken ct,
-        Action<long>? onProgress = null,
-        Func<Task>? waitIfPaused = null,
-        SlowFileCreationMonitor? creations = null)
-    {
-        string? destDir = Path.GetDirectoryName(destPath);
-        if (destDir is not null)
-            Directory.CreateDirectory(destDir);
-
-        // Write to a sibling temp file first, then atomically move it into
-        // place.  This guarantees the destination is only ever the complete
-        // file or absent — never a truncated/0-byte partial.  Without this,
-        // an interrupted copy (cancellation, I/O error, drive disconnect,
-        // crash) would leave a corrupt "current" file that the next backup
-        // run would promote to _prev as a bogus version.
-        string tempPath = destPath + ".lbtmp";
-        TimeSpan created = TimeSpan.Zero;
-
-        try
-        {
-            // Others may write, rename or delete it meanwhile (a note open in
-            // KeyNote NF; git renaming a pack), and the read lets it go if they
-            // want it gone: see SourceFileSharing and SourceFile.
-            await using (var srcStream = SourceFile.OpenRead(sourcePath, SourceFileSharing.WhileInUse))
-            await using (var dstStream = OpenTemp(tempPath, ref created))
-            {
-                if (onProgress is null && waitIfPaused is null)
-                {
-                    await srcStream.CopyToAsync(dstStream, ct);
-                }
-                else
-                {
-                    // Chunked copy with progress callback and pause support.
-                    var buffer = new byte[81920];
-                    long totalCopied = 0;
-                    int read;
-                    while ((read = await srcStream.ReadAsync(buffer, ct)) > 0)
-                    {
-                        if (waitIfPaused is not null)
-                            await waitIfPaused();
-                        await dstStream.WriteAsync(buffer.AsMemory(0, read), ct);
-                        totalCopied += read;
-                        onProgress?.Invoke(totalCopied);
-                    }
-                }
-            }
-
-            // Atomic promotion of the fully-written temp file.
-            Promote(tempPath, destPath, created, creations);
-        }
-        catch
-        {
-            // Clean up the partial temp file so it can't linger or be
-            // mistaken for real backup content.
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); }
-            catch { /* best effort — nothing more we can do here */ }
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Async file copy that computes the content's SHA-256 in the SAME streaming
-    /// pass, returning the lowercase-hex hash and the exact number of bytes
-    /// copied. Used for files proven to be plain (non-deduplicated, non-duplicate)
-    /// content so the source is read only once for both hashing and copying,
-    /// instead of once to hash and again to copy. Same atomic temp-file + move
-    /// semantics as <see cref="CopyFileAsync"/>.
-    /// </summary>
     private static async Task<(string Hash, long Size)> CopyFileWithHashAsync(
         string sourcePath, string destPath, CancellationToken ct,
         Action<long>? onProgress = null,
@@ -3232,7 +3215,9 @@ public class DirectoryBackupService
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long totalCopied = 0;
 
-            // As in CopyFileAsync.
+            // Others may write, rename or delete it meanwhile (a note open in
+            // KeyNote NF; git renaming a pack), and the read lets it go if they
+            // want it: see SourceFileSharing and SourceFile.
             await using (var srcStream = SourceFile.OpenRead(sourcePath, SourceFileSharing.WhileInUse))
             await using (var dstStream = OpenTemp(tempPath, ref created))
             {
@@ -3267,7 +3252,7 @@ public class DirectoryBackupService
     /// Write a plain copy from bytes already held in memory — used when the file
     /// was read into a buffer earlier (dedup analysis or a file-level dedup hash
     /// check) so it is not read from disk a second time to be copied. Same atomic
-    /// temp-file + move semantics as <see cref="CopyFileAsync"/>. The content is
+    /// temp-file + move semantics as <see cref="CopyFileWithHashAsync"/>. The content is
     /// written in chunks so per-file progress and pause still work.
     /// </summary>
     private static async Task WritePlainFromBufferAsync(
@@ -3360,6 +3345,11 @@ public class DirectoryBackupService
     /// <summary>Number of leading bytes hashed for the cheap prefix pre-check.</summary>
     private const int PrefixHashBytes = 64 * 1024;
 
+    // Per-file progress: only report intermediate progress for files >= 1 MB,
+    // and throttle reports to every ~1 MB to avoid flooding the UI thread.
+    private const long PerFileProgressThreshold = 1024 * 1024;
+    private const long PerFileReportInterval = 1024 * 1024;
+
     /// <summary>
     /// Returns true when <paramref name="path"/> can be ruled out as an
     /// intra-run duplicate purely from its prefix hash — i.e. no already-stored
@@ -3381,12 +3371,23 @@ public class DirectoryBackupService
         return !prefixes.Contains(prefix);
     }
 
-    /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes of a file.</summary>
+    /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes of a source file.</summary>
     private static async Task<string> ComputePrefixHashAsync(string path, CancellationToken ct)
     {
         // Others may write, rename or delete it meanwhile: see SourceFile.
         await using var stream = SourceFile.OpenRead(path, SourceFileSharing.WhileInUse);
+        return await PrefixHashAsync(stream, ct);
+    }
 
+    /// <summary>The same of a copy Lithic stored, which no program owns.</summary>
+    private static async Task<string> ComputeStoredPrefixHashAsync(string path, CancellationToken ct)
+    {
+        await using var stream = OpenStored(path);
+        return await PrefixHashAsync(stream, ct);
+    }
+
+    private static async Task<string> PrefixHashAsync(Stream stream, CancellationToken ct)
+    {
         var buf = new byte[PrefixHashBytes];
         int total = 0, n;
         while (total < buf.Length &&
@@ -3466,9 +3467,17 @@ public class DirectoryBackupService
     }
 
     /// <summary>
-    /// Write blocks that are new (not already in the store) to _blocks/{hash}.blk.
+    /// Read the source file at <paramref name="sourceFilePath"/> again and put
+    /// each of its blocks the store lacks into it, as _blocks/{hash}.blk.
+    /// <paramref name="recipe"/>, the pre-pass's analysis of an earlier read, only
+    /// says which blocks it found in the store: a block is named by the hash of
+    /// the bytes this read found, since the file's program may have written it
+    /// since (WhileInUse). Stored under the analysis's name, its bytes would be
+    /// restored for every file that refers to that name, and no later backup
+    /// would write the right ones, the name being taken. Returns the recipe of
+    /// this read, which the manifest and the record must describe.
     /// </summary>
-    private static async Task WriteNewBlocksAsync(
+    private static async Task<DeduplicationRecipe> WriteNewBlocksAsync(
         string sourceFilePath,
         DeduplicationRecipe recipe,
         int blockSize,
@@ -3476,20 +3485,47 @@ public class DirectoryBackupService
         SuspectWrites suspect,
         CancellationToken ct)
     {
+        // A block whose first appearance in the recipe was marked existing was
+        // in the store (later appearances are marked existing as repeats).
+        var inStore = new HashSet<string>();
+        var seen = new HashSet<string>();
+        foreach (var block in recipe.Blocks)
+            if (seen.Add(block.Hash) && block.IsExisting)
+                inStore.Add(block.Hash);
+
         // Others may write, rename or delete it meanwhile: see SourceFile.
         await using var src = SourceFile.OpenRead(sourceFilePath, SourceFileSharing.WhileInUse);
 
+        using var fileHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var buffer = new byte[blockSize];
-
-        foreach (var block in recipe.Blocks)
+        var blocks = new List<BlockReference>(recipe.Blocks.Count);
+        var storedThisRead = new HashSet<string>();
+        long size = 0, bytesSaved = 0;
+        int bytesRead;
+        while ((bytesRead = await ReadFullBlockAsync(src, buffer, ct)) > 0)
         {
-            int bytesRead = await ReadFullBlockAsync(src, buffer, ct);
-            if (bytesRead == 0) break;
-
-            string blockPath = Path.Combine(blockStoreDir, block.Hash + ".blk");
-            if (BlockNeedsWriting(block.IsExisting, blockPath, suspect))
-                await StoreBlockAsync(blockPath, buffer.AsMemory(0, bytesRead), ct);
+            var data = buffer.AsMemory(0, bytesRead);
+            fileHasher.AppendData(data.Span);
+            string hash = Convert.ToHexString(SHA256.HashData(data.Span)).ToLowerInvariant();
+            bool known = inStore.Contains(hash);
+            bool first = storedThisRead.Add(hash);
+            string blockPath = Path.Combine(blockStoreDir, hash + ".blk");
+            if (first && BlockNeedsWriting(known, blockPath, suspect))
+                await StoreBlockAsync(blockPath, data, ct);
+            if (known || !first)
+                bytesSaved += bytesRead;
+            blocks.Add(new BlockReference { Hash = hash, IsExisting = known || !first });
+            size += bytesRead;
         }
+
+        return new DeduplicationRecipe
+        {
+            OriginalPath = sourceFilePath,
+            OriginalSize = size,
+            OriginalHash = Convert.ToHexString(fileHasher.GetHashAndReset()).ToLowerInvariant(),
+            Blocks = blocks,
+            BytesSaved = bytesSaved,
+        };
     }
 
     /// <summary>
@@ -4408,8 +4444,20 @@ public class DirectoryBackupService
         }
     }
 
+    /// <summary>Lowercase-hex SHA-256 of a copy or block Lithic stored.</summary>
     private static async Task<string> ComputeFileHashAsync(string filePath, CancellationToken ct)
-        => (await ComputeFileHashAndSizeAsync(filePath, ct)).Hash;
+    {
+        await using var file = OpenStored(filePath);
+        return Convert.ToHexString(await SHA256.HashDataAsync(file, ct)).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Open a file Lithic stored (a copy, a block) to read it. Not through
+    /// <see cref="SourceFile"/>: no program owns it, so there is no one to give
+    /// way to. ReadWrite sharing, as Lithic's own writes are never concurrent.
+    /// </summary>
+    private static FileStream OpenStored(string path) => new(
+        path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 81920, useAsync: true);
 
     /// <summary>
     /// Read an entire source file into memory, sharing it as
@@ -4490,9 +4538,8 @@ public class DirectoryBackupService
     private static async Task<(string Hash, long Size)> ComputeFileHashAndSizeAsync(
         string filePath, CancellationToken ct, Action<long>? onProgress = null)
     {
-        // A source file may be written, renamed or deleted meanwhile: see
-        // SourceFile. Safe for destination callers too: they never write
-        // concurrently.
+        // A source file: it may be written, renamed or deleted meanwhile, see
+        // SourceFile.
         await using var file = SourceFile.OpenRead(filePath, SourceFileSharing.WhileInUse);
         Stream stream = onProgress is null ? file : new ProgressReadStream(file, onProgress);
 

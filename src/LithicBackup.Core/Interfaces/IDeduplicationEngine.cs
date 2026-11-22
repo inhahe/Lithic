@@ -24,11 +24,13 @@ public interface IDeduplicationEngine
     /// The destination's <c>_blocks</c> directory (content-addressed store of
     /// <c>{hash}.blk</c> files).  Need not exist yet.
     /// </param>
+    /// <param name="onProgress">Told the bytes read so far, after each block.</param>
     Task<DeduplicationRecipe> DeduplicateAsync(
         string blockStoreDir,
         string filePath,
         int blockSize,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Action<long>? onProgress = null);
 
     /// <summary>
     /// In-memory variant of <see cref="DeduplicateAsync"/>: build the recipe

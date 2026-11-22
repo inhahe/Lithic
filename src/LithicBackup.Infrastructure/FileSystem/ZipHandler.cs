@@ -13,7 +13,7 @@ namespace LithicBackup.Infrastructure.FileSystem;
 /// </summary>
 public class ZipHandler : IZipHandler
 {
-    public async Task<string> ZipFileAsync(
+    public async Task<ZippedFile> ZipFileAsync(
         string sourceFilePath,
         string outputDirectory,
         CancellationToken ct = default)
@@ -21,58 +21,25 @@ public class ZipHandler : IZipHandler
         string zipName = GenerateZipFilename(sourceFilePath, outputDirectory);
         string zipPath = Path.Combine(outputDirectory, zipName);
 
-        using var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-        var entry = archive.CreateEntry(Path.GetFileName(sourceFilePath), CompressionLevel.Optimal);
-
-        await using var entryStream = entry.Open();
-        await using var sourceStream = SourceFile.OpenRead(sourceFilePath, SourceFileSharing.Unchanging);
-
-        await sourceStream.CopyToAsync(entryStream, ct);
-
-        return zipPath;
-    }
-
-    public async Task<string> ZipFilesAsync(
-        IReadOnlyList<string> sourceFilePaths,
-        string outputDirectory,
-        CancellationToken ct = default)
-    {
-        string zipName = $"discburn-batch-{DateTime.UtcNow:yyyyMMddHHmmss}.zip";
-        zipName = EnsureUniqueFilename(zipName, outputDirectory);
-        string zipPath = Path.Combine(outputDirectory, zipName);
-
-        using var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-
-        // Track entry names to avoid duplicates within the zip.
-        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var filePath in sourceFilePaths)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            string entryName = Path.GetFileName(filePath);
-            if (!usedNames.Add(entryName))
+            // Begun afresh each time the read is let go (SourceFile.ReadAsync).
+            var (hash, size) = await SourceFile.ReadAsync(sourceFilePath, SourceFileSharing.Unchanging, async source =>
             {
-                // Duplicate filename — prepend a counter.
-                int counter = 2;
-                string baseName = Path.GetFileNameWithoutExtension(filePath);
-                string ext = Path.GetExtension(filePath);
-                do
-                {
-                    entryName = $"{baseName}_{counter}{ext}";
-                    counter++;
-                } while (!usedNames.Add(entryName));
-            }
-
-            var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
-
-            await using var entryStream = entry.Open();
-            await using var sourceStream = SourceFile.OpenRead(filePath, SourceFileSharing.Unchanging);
-
-            await sourceStream.CopyToAsync(entryStream, ct);
+                await using var zipStream = new FileStream(
+                    zipPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 81920, useAsync: true);
+                using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create);
+                var entry = archive.CreateEntry(Path.GetFileName(sourceFilePath), CompressionLevel.Optimal);
+                await using var entryStream = entry.Open();
+                return await HashingCopy.CopyAsync(source, entryStream, ct);
+            });
+            return new ZippedFile(zipPath, hash, size);
         }
-
-        return zipPath;
+        catch
+        {
+            try { File.Delete(zipPath); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     public bool IsPathCompatible(string filePath, FilesystemType filesystemType)

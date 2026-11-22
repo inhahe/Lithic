@@ -532,9 +532,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                             if (shouldZip)
                             {
                                 // Zip the file into staging directory.
-                                string zipPath = await _zipHandler.ZipFileAsync(
+                                var zipped = await _zipHandler.ZipFileAsync(
                                     file.FullPath, stagingDir, ct);
-                                string zipRelative = Path.GetFileName(zipPath);
+                                string zipRelative = Path.GetFileName(zipped.ZipPath);
 
                                 stagedFiles.Add(new StagedFileInfo
                                 {
@@ -542,8 +542,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     StagedPath = zipRelative,
                                     IsZipped = true,
                                     IsSplit = false,
-                                    StagedSizeBytes = new FileInfo(zipPath).Length,
+                                    StagedSizeBytes = new FileInfo(zipped.ZipPath).Length,
                                     Version = fileVersion,
+                                    Hash = zipped.ContentHash,
+                                    ContentSize = zipped.ContentSize,
                                 });
                             }
                             else if (plan.Job.StagingMode == DiscStagingMode.InPlace)
@@ -579,6 +581,21 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     break;
                                 }
 
+                                // Hashed through the lock itself: the bytes the
+                                // burner will read, which nothing can change while
+                                // it is held.
+                                string lockedHash;
+                                try
+                                {
+                                    lockedHash = Convert.ToHexString(
+                                        await SHA256.HashDataAsync(lockStream, ct)).ToLowerInvariant();
+                                }
+                                catch
+                                {
+                                    lockStream.Dispose();
+                                    throw;
+                                }
+
                                 heldLocks.Add(lockStream);
                                 stagedFiles.Add(new StagedFileInfo
                                 {
@@ -589,6 +606,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     StagedSizeBytes = lockedSize,
                                     HeldLock = lockStream,
                                     Version = fileVersion,
+                                    Hash = lockedHash,
+                                    ContentSize = lockedSize,
                                 });
                             }
                             else
@@ -601,53 +620,62 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     Directory.CreateDirectory(destDir);
 
                                 // Open FIRST, sharing it as SourceFileSharing.Unchanging
-                                // (a read lock that blocks writers, though its program
-                                // may still rename, replace or delete it, which ends
-                                // this read: see SourceFile), THEN re-check the size
-                                // while holding it. This closes the window between the
-                                // pre-copy metadata check above and the copy itself:
-                                // once the lock is held the file can no longer grow, so
-                                // the bytes we stage — and the capacity accounting below
-                                // — are guaranteed to match what actually lands on the
-                                // disc. Without this, a file that grew after the pre-copy
-                                // check would be copied at its larger size but counted at
-                                // the planned size, and could overflow the disc.
-                                await using (var srcStream = SourceFile.OpenRead(
-                                    file.FullPath, SourceFileSharing.Unchanging))
-                                {
-                                    long lockedSize = srcStream.Length;
-                                    if (lockedSize != file.SizeBytes || lockedSize > remainingSpace)
+                                // (no writer can open it meanwhile; its program may
+                                // still take it, which lets this read go and starts it
+                                // again: see SourceFile), THEN re-check its size and
+                                // time while holding it. This closes the window between
+                                // the pre-copy metadata check above and the copy
+                                // itself: once the file is held it can no longer
+                                // change, so the bytes we stage — and the capacity
+                                // accounting below — are guaranteed to match what
+                                // actually lands on the disc, and their hash, taken as
+                                // they are copied, is what the record says it holds.
+                                // Without this, a file that grew after the pre-copy
+                                // check would be copied at its larger size but counted
+                                // at the planned size, and could overflow the disc.
+                                var copy = await SourceFile.ReadAsync(
+                                    file.FullPath, SourceFileSharing.Unchanging, async srcStream =>
                                     {
-                                        // Changed since planning, or grew past the space
-                                        // left on this disc. Don't stage a stale/oversized
-                                        // copy — re-queue at the true (locked) size for a
-                                        // later disc and try to fill the gap it leaves.
-                                        pendingQueue.Enqueue(new ScannedFile
-                                        {
-                                            FullPath = file.FullPath,
-                                            SizeBytes = lockedSize,
-                                            LastWriteUtc = File.GetLastWriteTimeUtc(file.FullPath),
-                                        });
-                                        TryFillGapFromPending(
-                                            filesToProcess, pendingQueue, remainingSpace);
-                                        break;
-                                    }
-
-                                    await using var dstStream = new FileStream(
-                                        destPath, FileMode.Create, FileAccess.Write,
-                                        FileShare.None, bufferSize: 81920, useAsync: true);
-                                    await srcStream.CopyToAsync(dstStream, ct);
-
-                                    stagedFiles.Add(new StagedFileInfo
-                                    {
-                                        Source = file,
-                                        StagedPath = relativePath,
-                                        IsZipped = false,
-                                        IsSplit = false,
-                                        StagedSizeBytes = lockedSize,
-                                        Version = fileVersion,
+                                        long lockedSize = srcStream.Length;
+                                        if (lockedSize != file.SizeBytes
+                                            || File.GetLastWriteTimeUtc(file.FullPath) != file.LastWriteUtc
+                                            || lockedSize > remainingSpace)
+                                            return (Staged: false, Size: lockedSize, Hash: "");
+                                        await using var dstStream = new FileStream(
+                                            destPath, FileMode.Create, FileAccess.Write,
+                                            FileShare.None, bufferSize: 81920, useAsync: true);
+                                        var (hash, size) = await HashingCopy.CopyAsync(srcStream, dstStream, ct);
+                                        return (Staged: true, Size: size, Hash: hash);
                                     });
+                                if (!copy.Staged)
+                                {
+                                    // Changed since planning (replaced, perhaps, while
+                                    // it was being read), or grew past the space left
+                                    // on this disc. Don't stage a stale/oversized copy
+                                    // — re-queue it as it now is for a later disc and
+                                    // try to fill the gap it leaves.
+                                    pendingQueue.Enqueue(new ScannedFile
+                                    {
+                                        FullPath = file.FullPath,
+                                        SizeBytes = copy.Size,
+                                        LastWriteUtc = File.GetLastWriteTimeUtc(file.FullPath),
+                                    });
+                                    TryFillGapFromPending(
+                                        filesToProcess, pendingQueue, remainingSpace);
+                                    break;
                                 }
+
+                                stagedFiles.Add(new StagedFileInfo
+                                {
+                                    Source = file,
+                                    StagedPath = relativePath,
+                                    IsZipped = false,
+                                    IsSplit = false,
+                                    StagedSizeBytes = copy.Size,
+                                    Version = fileVersion,
+                                    Hash = copy.Hash,
+                                    ContentSize = copy.Size,
+                                });
                             }
                         }
                         catch (Exception ex)
@@ -718,9 +746,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 case BurnFailureAction.ZipAllForDisc:
                                     try
                                     {
-                                        string zipPath = await _zipHandler.ZipFileAsync(
+                                        var zipped = await _zipHandler.ZipFileAsync(
                                             file.FullPath, stagingDir, ct);
-                                        string zipRelative = Path.GetFileName(zipPath);
+                                        string zipRelative = Path.GetFileName(zipped.ZipPath);
 
                                         stagedFiles.Add(new StagedFileInfo
                                         {
@@ -728,8 +756,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                                             StagedPath = zipRelative,
                                             IsZipped = true,
                                             IsSplit = false,
-                                            StagedSizeBytes = new FileInfo(zipPath).Length,
+                                            StagedSizeBytes = new FileInfo(zipped.ZipPath).Length,
                                             Version = fileVersion,
+                                            Hash = zipped.ContentHash,
+                                            ContentSize = zipped.ContentSize,
                                         });
                                     }
                                     catch (Exception zipEx)
@@ -1072,7 +1102,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                         continue;
                     }
 
-                    string hash = await ComputeFileHashAsync(staged.Source.FullPath, ct);
+                    // Taken as it was staged: what the disc holds, which the live
+                    // source, read now, may no longer be.
+                    string hash = staged.Hash!;
 
                     // The version was fixed at staging time (see fileVersion) so the
                     // recorded DiscPath matches the versioned path actually burned.
@@ -1080,14 +1112,14 @@ public class BackupOrchestrator : IBackupOrchestrator
                     // Update the lookup so subsequent files in this same run get
                     // the correct version (shouldn't happen, but be safe).
                     versionInfo[staged.Source.FullPath] = new FileVersionInfo(
-                        version, staged.Source.SizeBytes, staged.Source.LastWriteUtc, false, false, hash);
+                        version, staged.ContentSize, staged.Source.LastWriteUtc, false, false, hash);
 
                     await _catalog.CreateFileRecordAsync(new FileRecord
                     {
                         DiscId = discRecord.Id,
                         SourcePath = staged.Source.FullPath,
                         DiscPath = VersionedDiscPath(staged.StagedPath, staged.Version),
-                        SizeBytes = staged.Source.SizeBytes,
+                        SizeBytes = staged.ContentSize,
                         Hash = hash,
                         IsZipped = staged.IsZipped,
                         IsSplit = staged.IsSplit,
@@ -1230,7 +1262,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
             try
             {
-                var stagedFiles = new List<(ScannedFile Source, string StagedPath)>();
+                var stagedFiles = new List<(ScannedFile Source, string StagedPath, string Hash, long Size)>();
                 foreach (var file in allocation.Files)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -1241,8 +1273,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                     if (destDir is not null)
                         Directory.CreateDirectory(destDir);
 
-                    File.Copy(file.FullPath, destPath, overwrite: true);
-                    stagedFiles.Add((file, relativePath));
+                    // Hashed as it is copied: its record describes what is burned.
+                    var (hash, size, _) = await CopySourceAsync(file.FullPath, destPath, ct);
+                    stagedFiles.Add((file, relativePath, hash, size));
                 }
 
                 if (stagedFiles.Count == 0)
@@ -1300,16 +1333,14 @@ public class BackupOrchestrator : IBackupOrchestrator
                     LastWrittenUtc = DateTime.UtcNow,
                 }, ct);
 
-                foreach (var (source, stagedPath) in stagedFiles)
+                foreach (var (source, stagedPath, hash, size) in stagedFiles)
                 {
-                    string hash = await ComputeFileHashAsync(source.FullPath, ct);
-
                     await _catalog.CreateFileRecordAsync(new FileRecord
                     {
                         DiscId = newDisc.Id,
                         SourcePath = source.FullPath,
                         DiscPath = stagedPath,
-                        SizeBytes = source.SizeBytes,
+                        SizeBytes = size,
                         Hash = hash,
                         SourceLastWriteUtc = source.LastWriteUtc,
                         BackedUpUtc = DateTime.UtcNow,
@@ -1395,49 +1426,25 @@ public class BackupOrchestrator : IBackupOrchestrator
             LastWrittenUtc = DateTime.UtcNow,
         }, ct);
 
-        foreach (var (original, stagedPath, stagedSize) in staged)
+        // Each record describes the copy staged and burned, not the original's:
+        // the file may have changed since it was first backed up.
+        foreach (var (original, stagedPath, stagedSize, hash, sourceMtime) in staged)
         {
-            string hash = await ComputeFileHashAsync(original.SourcePath, ct);
-
-            // Re-read the live source's size/mtime: the file may have grown or
-            // shrunk since it was first backed up, so recording the original's
-            // stale size would leave the new record inconsistent with the bytes
-            // actually on the replacement disc (and fail later size checks).
-            var (freshSize, freshMtime) = FreshSourceMetadata(original, stagedSize);
-
             await _catalog.CreateFileRecordAsync(new FileRecord
             {
                 DiscId = newDisc.Id,
                 SourcePath = original.SourcePath,
                 DiscPath = stagedPath,
-                SizeBytes = freshSize,
+                SizeBytes = stagedSize,
                 Hash = hash,
                 Version = original.Version,
-                SourceLastWriteUtc = freshMtime,
+                SourceLastWriteUtc = sourceMtime,
                 BackedUpUtc = DateTime.UtcNow,
             }, ct);
         }
 
         tx.Complete();
         tx.Dispose();
-    }
-
-    /// <summary>
-    /// Current size and last-write time of a re-staged source file, falling back
-    /// to the record's stored values (and the staged byte count) if the live file
-    /// can't be inspected. Used by the disc-replacement paths so a file that grew
-    /// or shrank since its first backup is recorded with its true current size.
-    /// </summary>
-    private static (long Size, DateTime Mtime) FreshSourceMetadata(FileRecord original, long stagedSize)
-    {
-        try
-        {
-            var fi = new FileInfo(original.SourcePath);
-            if (fi.Exists)
-                return (fi.Length, fi.LastWriteTimeUtc);
-        }
-        catch { /* fall through to staged/stored values */ }
-        return (stagedSize, original.SourceLastWriteUtc);
     }
 
     // -------------------------------------------------------------------
@@ -1492,24 +1499,18 @@ public class BackupOrchestrator : IBackupOrchestrator
             LastWrittenUtc = DateTime.UtcNow,
         }, ct);
 
-        foreach (var (original, stagedPath, stagedSize) in staged)
+        // Each record describes the copy staged and burned (see ReplaceDiscAsync).
+        foreach (var (original, stagedPath, stagedSize, hash, sourceMtime) in staged)
         {
-            string hash = await ComputeFileHashAsync(original.SourcePath, ct);
-
-            // Record the live source's current size/mtime (it may have grown or
-            // shrunk since the first backup) so the repair disc's record matches
-            // the bytes actually written.
-            var (freshSize, freshMtime) = FreshSourceMetadata(original, stagedSize);
-
             await _catalog.CreateFileRecordAsync(new FileRecord
             {
                 DiscId = newDisc.Id,
                 SourcePath = original.SourcePath,
                 DiscPath = stagedPath,
-                SizeBytes = freshSize,
+                SizeBytes = stagedSize,
                 Hash = hash,
                 Version = original.Version + 1,
-                SourceLastWriteUtc = freshMtime,
+                SourceLastWriteUtc = sourceMtime,
                 BackedUpUtc = DateTime.UtcNow,
             }, ct);
 
@@ -1529,12 +1530,11 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// into a temp folder and burn them to a fresh single-session disc via
     /// <paramref name="recorderId"/> (with post-burn verification). Files whose
     /// source no longer exists on disk are skipped. Returns the staged
-    /// (original record, disc-relative path, staged byte size) tuples, or
-    /// <c>null</c> if nothing could be staged. The staging folder is always
-    /// cleaned up; callers compute catalog hashes from the live source, not the
-    /// staged copy, so the folder is safe to delete before records are written.
+    /// (original record, disc-relative path, and the staged copy's size, hash and
+    /// source last-write time) tuples, or <c>null</c> if nothing could be staged.
+    /// The staging folder is always cleaned up: the records are written from these.
     /// </summary>
-    private async Task<List<(FileRecord Original, string StagedPath, long StagedSize)>?>
+    private async Task<List<(FileRecord Original, string StagedPath, long StagedSize, string Hash, DateTime SourceLastWriteUtc)>?>
         StageFilesForReburnAsync(
             IReadOnlyList<FileRecord> files,
             int backupSetId,
@@ -1550,7 +1550,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         try
         {
-            var staged = new List<(FileRecord Original, string StagedPath, long StagedSize)>();
+            var staged = new List<(FileRecord Original, string StagedPath, long StagedSize, string Hash, DateTime SourceLastWriteUtc)>();
             int idx = 0;
             foreach (var fileRecord in files)
             {
@@ -1566,8 +1566,16 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (destDir is not null)
                     Directory.CreateDirectory(destDir);
 
-                File.Copy(fileRecord.SourcePath, destPath, overwrite: true);
-                staged.Add((fileRecord, relativePath, new FileInfo(destPath).Length));
+                (string Hash, long Size, DateTime LastWriteUtc) copy;
+                try
+                {
+                    copy = await CopySourceAsync(fileRecord.SourcePath, destPath, ct);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    continue; // Gone since the check above.
+                }
+                staged.Add((fileRecord, relativePath, copy.Size, copy.Hash, copy.LastWriteUtc));
 
                 progress?.Report(new BackupProgress
                 {
@@ -1624,14 +1632,12 @@ public class BackupOrchestrator : IBackupOrchestrator
 
     /// <summary>
     /// Recursively delete a directory, clearing the read-only attribute on every
-    /// file first. <see cref="File.Copy(string,string,bool)"/> preserves the
-    /// source's read-only flag, and a large fraction of backed-up content is
-    /// read-only (git object/pack files, anything copied from read-only media), so
-    /// the staged copies are read-only too. A plain <see cref="Directory.Delete(string,bool)"/>
-    /// throws <see cref="UnauthorizedAccessException"/> on those, which both leaks
-    /// the staging temp folder forever (post-burn cleanup is best-effort) and, worse,
-    /// aborts the next disc burn when the unguarded pre-clean hits a leftover
-    /// read-only file. Clearing the attribute first makes cleanup reliable.
+    /// file first. A plain <see cref="Directory.Delete(string,bool)"/> throws
+    /// <see cref="UnauthorizedAccessException"/> on a read-only file, which both
+    /// leaks the staging temp folder forever (post-burn cleanup is best-effort)
+    /// and, worse, aborts the next disc burn when the unguarded pre-clean hits a
+    /// leftover one. <see cref="File.Copy(string,string,bool)"/>, which stages
+    /// Lithic's own software, keeps a source's read-only flag.
     /// </summary>
     private static void ForceDeleteDirectory(string path)
     {
@@ -1730,12 +1736,36 @@ public class BackupOrchestrator : IBackupOrchestrator
         }
     }
 
-    private static async Task<string> ComputeFileHashAsync(string filePath, CancellationToken ct)
+    /// <summary>
+    /// Copy the source file at <paramref name="sourcePath"/> to
+    /// <paramref name="destPath"/> for a disc, hashing what is copied, and return
+    /// the copy's lowercase-hex SHA-256 and size and the source's last-write time.
+    /// Read as <see cref="SourceFileSharing.Unchanging"/>, so the file can't change
+    /// meanwhile; a read let go to its program is started again
+    /// (<see cref="SourceFile.ReadAsync"/>). A copy that fails is deleted, since
+    /// some callers burn a staging folder whole.
+    /// </summary>
+    private static async Task<(string Hash, long Size, DateTime LastWriteUtc)> CopySourceAsync(
+        string sourcePath, string destPath, CancellationToken ct)
     {
-        await using var stream = SourceFile.OpenRead(filePath, SourceFileSharing.Unchanging);
-
-        var hash = await SHA256.HashDataAsync(stream, ct);
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        try
+        {
+            return await SourceFile.ReadAsync(sourcePath, SourceFileSharing.Unchanging, async src =>
+            {
+                // Read while the file is held, so it is this content's time.
+                DateTime lastWrite = File.GetLastWriteTimeUtc(sourcePath);
+                await using var dst = new FileStream(
+                    destPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                    bufferSize: 81920, useAsync: true);
+                var (hash, size) = await HashingCopy.CopyAsync(src, dst, ct);
+                return (hash, size, lastWrite);
+            });
+        }
+        catch
+        {
+            try { File.Delete(destPath); } catch { /* best effort */ }
+            throw;
+        }
     }
 
     private static BackupResult Fail(string message) => new()
@@ -1762,6 +1792,14 @@ public class BackupOrchestrator : IBackupOrchestrator
         public SplitContext? Split { get; init; }
         public FileChunk? Chunk { get; init; }
         public long StagedSizeBytes { get; init; }
+
+        /// <summary>
+        /// The lowercase-hex SHA-256 and the size of the file's content as it was
+        /// staged: copied, zipped, or (in place) hashed through its lock. Null and
+        /// 0 for a chunk of a split, whose file's are in <see cref="Split"/>.
+        /// </summary>
+        public string? Hash { get; init; }
+        public long ContentSize { get; init; }
 
         /// <summary>
         /// The version number of this file within the backup set (1 for the first
@@ -1833,16 +1871,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         spillDirs.Add(spillDir);
 
         string spillPath = Path.Combine(spillDir, "data");
-        await using (var src = SourceFile.OpenRead(file.FullPath, SourceFileSharing.Unchanging))
-        await using (var dst = new FileStream(
-            spillPath, FileMode.Create, FileAccess.Write, FileShare.None,
-            bufferSize: 81920, useAsync: true))
-        {
-            await src.CopyToAsync(dst, ct);
-        }
-
-        long size = new FileInfo(spillPath).Length;
-        string hash = await ComputeFileHashAsync(spillPath, ct);
+        var (hash, size, _) = await CopySourceAsync(file.FullPath, spillPath, ct);
 
         return new SplitCarry
         {

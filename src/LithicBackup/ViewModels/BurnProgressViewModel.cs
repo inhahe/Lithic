@@ -388,18 +388,7 @@ public class BurnProgressViewModel : ViewModelBase
         }
         StatsText = Stats(BytesText(progress), _copyRemaining);
 
-        // Per-file progress (updated during large file copies).
-        if (progress.CurrentFileTotalBytes > 0)
-        {
-            CurrentFilePercentage = (double)progress.CurrentFileBytesWritten
-                / progress.CurrentFileTotalBytes * 100;
-            CurrentFileSizeText = $"{FormatBytes(progress.CurrentFileBytesWritten)} / {FormatBytes(progress.CurrentFileTotalBytes)}";
-        }
-        else
-        {
-            CurrentFilePercentage = 0;
-            CurrentFileSizeText = "";
-        }
+        ShowCurrentFileProgress(progress);
 
         // If the burn layer has its own per-disc progress, use it for disc percentage.
         if (progress.DiscBurnProgress is not null)
@@ -412,6 +401,25 @@ public class BurnProgressViewModel : ViewModelBase
         ShowStatus(string.IsNullOrEmpty(progress.CurrentFileActivity)
             ? "Copying files..."
             : progress.CurrentFileActivity + "...");
+    }
+
+    /// <summary>
+    /// The bar under the file's name: how far the read or copy of a large file has
+    /// got, or empty for a report that doesn't say.
+    /// </summary>
+    private void ShowCurrentFileProgress(BackupProgress progress)
+    {
+        if (progress.CurrentFileTotalBytes > 0)
+        {
+            CurrentFilePercentage = (double)progress.CurrentFileBytesWritten
+                / progress.CurrentFileTotalBytes * 100;
+            CurrentFileSizeText = $"{FormatBytes(progress.CurrentFileBytesWritten)} / {FormatBytes(progress.CurrentFileTotalBytes)}";
+        }
+        else
+        {
+            CurrentFilePercentage = 0;
+            CurrentFileSizeText = "";
+        }
     }
 
     /// <summary>
@@ -439,8 +447,7 @@ public class BurnProgressViewModel : ViewModelBase
         ShowStatus($"{progress.StatusMessage} ({done:N0} of {total:N0})...");
         CurrentFile = progress.CurrentFile;
         OverallPercentage = (double)done / total * 100;
-        CurrentFilePercentage = 0;
-        CurrentFileSizeText = "";
+        ShowCurrentFileProgress(progress);
 
         // A rate says what a percentage cannot: 3,000 files/s against millions
         // is minutes, 20 is days. Measured over this phase alone, and not before

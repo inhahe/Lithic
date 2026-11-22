@@ -31,7 +31,8 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
         string blockStoreDir,
         string filePath,
         int blockSize,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Action<long>? onProgress = null)
     {
         if (blockSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(blockSize), "Block size must be positive.");
@@ -39,9 +40,11 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
         // Others may write, rename or delete it meanwhile: see SourceFile.
         await using var fileStream = SourceFile.OpenRead(filePath, SourceFileSharing.WhileInUse, blockSize);
 
-        var fileInfo = new FileInfo(filePath);
         var blocks = new List<BlockReference>();
         long bytesSaved = 0;
+        // Counted from the bytes hashed: the file at the path, measured after the
+        // read, may be another (renamed over it meanwhile) or none.
+        long size = 0;
         var buffer = new byte[blockSize];
 
         // Blocks emitted as "new" earlier in THIS recipe: a hash that repeats
@@ -59,6 +62,8 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
             int bytesRead = await ReadFullBlockAsync(fileStream, buffer, ct);
             if (bytesRead == 0)
                 break;
+            size += bytesRead;
+            onProgress?.Invoke(size);
 
             // Hash this block.
             fileHasher.TransformBlock(buffer, 0, bytesRead, null, 0);
@@ -89,7 +94,7 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
         return new DeduplicationRecipe
         {
             OriginalPath = filePath,
-            OriginalSize = fileInfo.Length,
+            OriginalSize = size,
             OriginalHash = fileHash,
             Blocks = blocks,
             BytesSaved = bytesSaved,
