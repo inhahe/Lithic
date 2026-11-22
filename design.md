@@ -2481,7 +2481,18 @@ Measured (probes, 2026-11-22):
   break must be acknowledged at once: left unacknowledged, it holds back every
   later rename, delete, rename over the file and exclusive open until the read
   ends. `ReadOplock` acknowledges it and takes a new oplock, granted even while
-  the writer keeps the file open.
+  the writer keeps the file open: at once after an occasional write, but only
+  every 250 ms while writes keep coming (a download, a busy log), since each
+  would break it again. In between, a rename over the file is refused.
+- A pending request is cancelled when the thread that issued it exits, the
+  handle's binding to .NET's completion port notwithstanding (its completion is
+  kept off the port), and thread-pool threads exit when idle, in the middle of
+  a long read. Every request is issued on one thread that lives as long as the
+  process (`ReadOplock.IssuingThread`).
+- Between opening the handle and the request being granted (microseconds), a
+  rename over the file or an exclusive open is refused. `FILE_FLAG_OPEN_REQUIRING_OPLOCK`
+  doesn't close that window: with it, such an operation is refused just the
+  same.
 - No oplock is granted while another program holds a byte-range lock within
   the file, shared or exclusive (one past its end, or the file being open for
   writing, doesn't prevent one); the read asks again every 250 ms as it goes. A file system without oplocks reads without one.
@@ -2506,7 +2517,12 @@ A read let go throws `SourceFileWantedException`, and is started again:
 - The GUI's duplicate scan skips the file instead: its hash is cached under the
   scan's size and time, which a file taken meanwhile no longer has.
 
-Each starts a file over `SourceFile.MaxStartsOver` (3) times at most; after that
+Each waits before starting over (`SourceFile.StartOverDelay`: 100 ms, 300, 900),
+so that the operation the file was let go for has run: opened again at once,
+the file would be held again before a rename over it, resumed by the close,
+had run, and a program saving in steps (the file renamed away, a new one renamed
+into place) would be caught between them, the file looking gone. Each starts a
+file over `SourceFile.MaxStartsOver` (3) times at most; after that
 the let-go is a failure like an unreadable file's, so a big file its program
 saves every few seconds cannot hold a run for ever. The Worker drops such a
 file: its next change, or else the next whole-tree scan, backs it up. A let-go
@@ -2523,9 +2539,9 @@ burned:
 - The plain copy is hashed as it is copied, and records that hash, not the one
   an earlier read took to look for duplicates: it names this copy's content for
   every later duplicate (`SetContentPath`) and for verification.
-- The block writer (`WriteNewBlocksAsync`) names each block by the hash of the
-  bytes it read, not the pre-pass's, and the manifest and the record describe
-  that read. A block stored under another's name would be restored for every
+- The block writer (`WriteNewBlocksAsync`, the engine's own read with a sink
+  that stores each block) names each block by the hash of the bytes it read,
+  not the pre-pass's, and the manifest and the record describe that read. A block stored under another's name would be restored for every
   file that refers to that name, and never rewritten, the name being taken.
 - Disc backups record the hash and size taken as each file was staged (copied,
   zipped, or for burn-in-place hashed through its lock), never a read of the
@@ -2537,14 +2553,16 @@ while the backup reads them, from the backup's own progress callback, on the
 copy path, the hash-first path and the block-dedup pre-pass; writes to a file
 and then renames another over it within one read; renames a file no oplock can
 be taken on (another program holds a byte-range lock on it); changes files
-between the dedup pre-pass and the main loop's read; and has
-`SourceFile.ReadAsync` start an `Unchanging` read again for a writer and for a
-rename over the file. Mutation runs, each of which makes it fail: no oplock
+between the dedup pre-pass and the main loop's read; has `SourceFile.ReadAsync`
+start an `Unchanging` read again for a writer and for a rename over the file;
+and renames over a file whose read was opened, and later written to, on
+threads that have exited. Mutation runs, each of which makes it fail: no oplock
 (the replace is refused); no delete sharing (the file with no oplock can't be
 renamed, as `git gc` found); no acknowledgment of a write's break (the rename
-over the written file waits for the read); blocks named by the pre-pass's
-hashes; the plain copy recording the earlier read's hash; the pre-pass
-swallowing a let-go.
+over the written file waits for the read); no new oplock after it; requests
+issued on the calling thread; the manifest describing the pre-pass's read; the
+plain copy recording the earlier read's hash; the pre-pass swallowing a
+let-go.
 
 ## Threading rules that bite
 

@@ -25,12 +25,14 @@ public interface IDeduplicationEngine
     /// <c>{hash}.blk</c> files).  Need not exist yet.
     /// </param>
     /// <param name="onProgress">Told the bytes read so far, after each block.</param>
+    /// <param name="onBlock">Given each block as it is read, before the next is.</param>
     Task<DeduplicationRecipe> DeduplicateAsync(
         string blockStoreDir,
         string filePath,
         int blockSize,
         CancellationToken ct = default,
-        Action<long>? onProgress = null);
+        Action<long>? onProgress = null,
+        BlockSink? onBlock = null);
 
     /// <summary>
     /// In-memory variant of <see cref="DeduplicateAsync"/>: build the recipe
@@ -64,6 +66,14 @@ public class DeduplicationRecipe
     /// <summary>Bytes saved by deduplication (blocks that already existed).</summary>
     public long BytesSaved { get; init; }
 }
+
+/// <summary>
+/// A block of a file as <see cref="IDeduplicationEngine.DeduplicateAsync"/> reads
+/// it: its lowercase-hex SHA-256 (its name in the store), its bytes, valid only
+/// until the returned task completes, and whether it is existing (see
+/// <see cref="BlockReference.IsExisting"/>).
+/// </summary>
+public delegate Task BlockSink(string hash, ReadOnlyMemory<byte> data, bool existing);
 
 /// <summary>Reference to a single block in a deduplicated file.</summary>
 public class BlockReference

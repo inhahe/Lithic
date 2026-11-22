@@ -6,12 +6,10 @@ namespace LithicBackup.Core;
 /// saving, renaming and deleting it.
 /// </summary>
 /// <remarks>
-/// Both modes include <see cref="FileShare.Delete"/>. Without it, no other
-/// process can rename or delete the file while it is read wherever no oplock lets
-/// the read go first (see SourceFile, in Infrastructure): git, which renames each
-/// pack file into place the moment it is written, failed (known-issues.md,
-/// 2026-11-22). Renaming or deleting the file doesn't change what is read: the
-/// open handle keeps reading the same file.
+/// Both modes include <see cref="FileShare.Delete"/>: without it, no other
+/// process can rename or delete the file while it is read, wherever the read
+/// holds no oplock that lets the file go (SourceFile). Renaming or deleting the
+/// file doesn't change what is read: the open handle keeps reading the same file.
 /// </remarks>
 public static class SourceFileSharing
 {

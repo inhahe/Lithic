@@ -32,7 +32,7 @@ public class ZipHandler : IZipHandler
                 var entry = archive.CreateEntry(Path.GetFileName(sourceFilePath), CompressionLevel.Optimal);
                 await using var entryStream = entry.Open();
                 return await HashingCopy.CopyAsync(source, entryStream, ct);
-            });
+            }, ct);
             return new ZippedFile(zipPath, hash, size);
         }
         catch

@@ -32,7 +32,8 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
         string filePath,
         int blockSize,
         CancellationToken ct = default,
-        Action<long>? onProgress = null)
+        Action<long>? onProgress = null,
+        BlockSink? onBlock = null)
     {
         if (blockSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(blockSize), "Block size must be positive.");
@@ -74,6 +75,8 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
             // already on disk, or it was already emitted as new in this recipe.
             string blockPath = Path.Combine(blockStoreDir, blockHashHex + ".blk");
             bool existing = seenThisRecipe.Contains(blockHashHex) || File.Exists(blockPath);
+            if (onBlock is not null)
+                await onBlock(blockHashHex, buffer.AsMemory(0, bytesRead), existing);
 
             if (existing)
             {

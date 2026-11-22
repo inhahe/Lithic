@@ -888,8 +888,10 @@ public class DirectoryBackupService
                 //     so it can't produce a hash as a side effect.
                 bool mightBeUnchanged = hasExistingInfo
                     && !string.IsNullOrEmpty(existingInfo.Hash);
+                // (A file started over may have a size the scan's counts never saw.)
                 bool definitelyPlain = !blockDedupEnabled
-                    && (!job.EnableFileDeduplication || !CouldBeWholeFileDuplicate(file));
+                    && (!job.EnableFileDeduplication
+                        || (!CouldBeWholeFileDuplicate(file) && !startedOverWhenWanted.ContainsKey(file.FullPath)));
                 bool deferHashToCopy = definitelyPlain
                     && !mightBeUnchanged
                     && !StubPlainContentForTesting;
@@ -904,12 +906,8 @@ public class DirectoryBackupService
                 if (!deferHashToCopy && file.SizeBytes >= PerFileProgressThreshold && progress is not null)
                 {
                     long capturedBytesProcessed = bytesProcessed;
-                    long lastReportedAt = -PerFileReportInterval;
-                    hashProgress = bytesRead =>
+                    hashProgress = EveryReportInterval(file.SizeBytes, bytesRead =>
                     {
-                        if (bytesRead - lastReportedAt < PerFileReportInterval && bytesRead < file.SizeBytes)
-                            return;
-                        lastReportedAt = bytesRead;
                         progress.Report(new BackupProgress
                         {
                             CurrentDisc = 1,
@@ -924,7 +922,7 @@ public class DirectoryBackupService
                             CurrentFileTotalBytes = file.SizeBytes,
                             CurrentFileActivity = "Checking for duplicates",
                         });
-                    };
+                    });
                 }
 
                 if (!deferHashToCopy)
@@ -1064,28 +1062,20 @@ public class DirectoryBackupService
                 if (file.SizeBytes >= PerFileProgressThreshold && progress is not null)
                 {
                     long capturedBytesProcessed = bytesProcessed;
-                    long lastReportedAt = 0;
-                    fileProgress = bytesCopied =>
-                    {
-                        if (bytesCopied - lastReportedAt >= PerFileReportInterval
-                            || bytesCopied >= file.SizeBytes)
+                    fileProgress = EveryReportInterval(file.SizeBytes, bytesCopied =>
+                        progress.Report(new BackupProgress
                         {
-                            lastReportedAt = bytesCopied;
-                            progress.Report(new BackupProgress
-                            {
-                                CurrentDisc = 1,
-                                TotalDiscs = 1,
-                                CurrentFile = file.FullPath,
-                                BytesWrittenTotal = capturedBytesProcessed + bytesCopied,
-                                BytesTotalAll = totalBytes,
-                                OverallPercentage = totalBytes > 0
-                                    ? (double)(capturedBytesProcessed + bytesCopied) / totalBytes * 100
-                                    : 0,
-                                CurrentFileBytesWritten = bytesCopied,
-                                CurrentFileTotalBytes = file.SizeBytes,
-                            });
-                        }
-                    };
+                            CurrentDisc = 1,
+                            TotalDiscs = 1,
+                            CurrentFile = file.FullPath,
+                            BytesWrittenTotal = capturedBytesProcessed + bytesCopied,
+                            BytesTotalAll = totalBytes,
+                            OverallPercentage = totalBytes > 0
+                                ? (double)(capturedBytesProcessed + bytesCopied) / totalBytes * 100
+                                : 0,
+                            CurrentFileBytesWritten = bytesCopied,
+                            CurrentFileTotalBytes = file.SizeBytes,
+                        }));
                 }
 
                 // Storage-format decision. Priority:
@@ -1501,7 +1491,7 @@ public class DirectoryBackupService
                     {
                         // Read again, the file perhaps written since the pre-pass:
                         // record what this read stored.
-                        recipe = await WriteNewBlocksAsync(file.FullPath, recipe,
+                        recipe = await WriteNewBlocksAsync(file.FullPath,
                             job.DeduplicationBlockSize, blockStoreDir, suspect, ct);
                         hash = recipe.OriginalHash;
                         contentSize = recipe.OriginalSize;
@@ -1656,7 +1646,9 @@ public class DirectoryBackupService
                 // again from a fresh look (its scan's size and time were the old
                 // file's), or, gone, leave it to the scan that finds it where it
                 // went - it was no failure.
-                startedOverWhenWanted[file.FullPath] = startedOverWhenWanted.GetValueOrDefault(file.FullPath) + 1;
+                int startedOver = startedOverWhenWanted.GetValueOrDefault(file.FullPath);
+                startedOverWhenWanted[file.FullPath] = startedOver + 1;
+                await Task.Delay(SourceFile.StartOverDelay(startedOver), ct);
                 if (StatCandidate(file.FullPath) is { } now)
                 {
                     filesToBackup[i] = now;
@@ -2637,22 +2629,15 @@ public class DirectoryBackupService
         {
             if (_progress is not { } progress || _total <= 0 || size < PerFileProgressThreshold)
                 return null;
-            long lastReportedAt = -PerFileReportInterval;
-            return bytesRead =>
+            return EveryReportInterval(size, bytesRead => progress.Report(new BackupProgress
             {
-                if (bytesRead - lastReportedAt < PerFileReportInterval && bytesRead < size)
-                    return;
-                lastReportedAt = bytesRead;
-                progress.Report(new BackupProgress
-                {
-                    StatusMessage = _phase,
-                    CurrentFile = path,
-                    PhaseFilesDone = done,
-                    PhaseFilesTotal = _total,
-                    CurrentFileBytesWritten = bytesRead,
-                    CurrentFileTotalBytes = size,
-                });
-            };
+                StatusMessage = _phase,
+                CurrentFile = path,
+                PhaseFilesDone = done,
+                PhaseFilesTotal = _total,
+                CurrentFileBytesWritten = bytesRead,
+                CurrentFileTotalBytes = size,
+            }));
         }
 
         /// <summary>Report <paramref name="done"/> files finished, if one is due.</summary>
@@ -3351,6 +3336,26 @@ public class DirectoryBackupService
     private const long PerFileReportInterval = 1024 * 1024;
 
     /// <summary>
+    /// Told the bytes of a file of <paramref name="size"/> bytes read (or copied)
+    /// so far, call <paramref name="report"/> with them every
+    /// <see cref="PerFileReportInterval"/> bytes, and once when they reach the
+    /// size: a file grown since its scan goes past it, and must not then report
+    /// every chunk.
+    /// </summary>
+    private static Action<long> EveryReportInterval(long size, Action<long> report)
+    {
+        long lastReportedAt = -PerFileReportInterval;
+        return bytes =>
+        {
+            bool reachedSize = bytes >= size && lastReportedAt < size;
+            if (bytes - lastReportedAt < PerFileReportInterval && !reachedSize)
+                return;
+            lastReportedAt = bytes;
+            report(bytes);
+        };
+    }
+
+    /// <summary>
     /// Returns true when <paramref name="path"/> can be ruled out as an
     /// intra-run duplicate purely from its prefix hash — i.e. no already-stored
     /// plain file of the same size shares its leading bytes. When true, the
@@ -3436,7 +3441,7 @@ public class DirectoryBackupService
     /// a batch that was never made durable, its data perhaps lost
     /// (<see cref="SuspectWrites"/>).
     /// </summary>
-    /// <param name="known">Whether the dedup analysis found the block in the store.</param>
+    /// <param name="known">Whether the dedup analysis found the block in the store (or earlier in the file).</param>
     private static bool BlockNeedsWriting(bool known, string blockPath, SuspectWrites suspect) =>
         suspect.Contains(blockPath) || (!known && !File.Exists(blockPath));
 
@@ -3467,65 +3472,30 @@ public class DirectoryBackupService
     }
 
     /// <summary>
-    /// Read the source file at <paramref name="sourceFilePath"/> again and put
-    /// each of its blocks the store lacks into it, as _blocks/{hash}.blk.
-    /// <paramref name="recipe"/>, the pre-pass's analysis of an earlier read, only
-    /// says which blocks it found in the store: a block is named by the hash of
-    /// the bytes this read found, since the file's program may have written it
-    /// since (WhileInUse). Stored under the analysis's name, its bytes would be
-    /// restored for every file that refers to that name, and no later backup
-    /// would write the right ones, the name being taken. Returns the recipe of
-    /// this read, which the manifest and the record must describe.
+    /// Read the source file at <paramref name="sourceFilePath"/> again, as the
+    /// dedup engine reads it, and put each of its blocks the store lacks into it,
+    /// as _blocks/{hash}.blk. Read again, it may have been written since the
+    /// pre-pass's analysis (WhileInUse lets its program write), so each block is
+    /// named by the bytes this read found, and the recipe returned, which the
+    /// manifest and the record must describe, is this read's. A block stored
+    /// under another's name would be restored for every file that refers to that
+    /// name, and never rewritten, the name being taken.
     /// </summary>
-    private static async Task<DeduplicationRecipe> WriteNewBlocksAsync(
+    private async Task<DeduplicationRecipe> WriteNewBlocksAsync(
         string sourceFilePath,
-        DeduplicationRecipe recipe,
         int blockSize,
         string blockStoreDir,
         SuspectWrites suspect,
         CancellationToken ct)
     {
-        // A block whose first appearance in the recipe was marked existing was
-        // in the store (later appearances are marked existing as repeats).
-        var inStore = new HashSet<string>();
-        var seen = new HashSet<string>();
-        foreach (var block in recipe.Blocks)
-            if (seen.Add(block.Hash) && block.IsExisting)
-                inStore.Add(block.Hash);
-
-        // Others may write, rename or delete it meanwhile: see SourceFile.
-        await using var src = SourceFile.OpenRead(sourceFilePath, SourceFileSharing.WhileInUse);
-
-        using var fileHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[blockSize];
-        var blocks = new List<BlockReference>(recipe.Blocks.Count);
-        var storedThisRead = new HashSet<string>();
-        long size = 0, bytesSaved = 0;
-        int bytesRead;
-        while ((bytesRead = await ReadFullBlockAsync(src, buffer, ct)) > 0)
-        {
-            var data = buffer.AsMemory(0, bytesRead);
-            fileHasher.AppendData(data.Span);
-            string hash = Convert.ToHexString(SHA256.HashData(data.Span)).ToLowerInvariant();
-            bool known = inStore.Contains(hash);
-            bool first = storedThisRead.Add(hash);
-            string blockPath = Path.Combine(blockStoreDir, hash + ".blk");
-            if (first && BlockNeedsWriting(known, blockPath, suspect))
-                await StoreBlockAsync(blockPath, data, ct);
-            if (known || !first)
-                bytesSaved += bytesRead;
-            blocks.Add(new BlockReference { Hash = hash, IsExisting = known || !first });
-            size += bytesRead;
-        }
-
-        return new DeduplicationRecipe
-        {
-            OriginalPath = sourceFilePath,
-            OriginalSize = size,
-            OriginalHash = Convert.ToHexString(fileHasher.GetHashAndReset()).ToLowerInvariant(),
-            Blocks = blocks,
-            BytesSaved = bytesSaved,
-        };
+        var stored = new HashSet<string>();
+        return await _dedup!.DeduplicateAsync(blockStoreDir, sourceFilePath, blockSize, ct,
+            onBlock: async (hash, data, existing) =>
+            {
+                string blockPath = Path.Combine(blockStoreDir, hash + ".blk");
+                if (BlockNeedsWriting(existing, blockPath, suspect) && stored.Add(hash))
+                    await StoreBlockAsync(blockPath, data, ct);
+            });
     }
 
     /// <summary>
@@ -3553,20 +3523,6 @@ public class DirectoryBackupService
 
             offset += len;
         }
-    }
-
-    private static async Task<int> ReadFullBlockAsync(
-        Stream stream, byte[] buffer, CancellationToken ct)
-    {
-        int totalRead = 0;
-        while (totalRead < buffer.Length)
-        {
-            int read = await stream.ReadAsync(
-                buffer.AsMemory(totalRead, buffer.Length - totalRead), ct);
-            if (read == 0) break;
-            totalRead += read;
-        }
-        return totalRead;
     }
 
     // -------------------------------------------------------------------
@@ -4555,6 +4511,11 @@ public class DirectoryBackupService
     /// </summary>
     private static string DescribeFileError(Exception ex, string filePath)
     {
+        // A let-go carries a sharing violation's code, to be classed with them,
+        // but says better what happened itself.
+        if (ex is SourceFileWantedException)
+            return ex.Message;
+
         // Decode common Win32 error codes embedded in HResult.
         if (ex is IOException)
         {

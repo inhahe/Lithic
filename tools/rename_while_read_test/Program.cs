@@ -41,9 +41,12 @@
 //     oplock can't be renamed (with an oplock, the rename's sharing violation
 //     breaks it, and the read lets go);
 //   - ReadOplock.OnRequestEnded not acknowledging a write's break: the rename
-//     over the written draft is held back;
-//   - WriteNewBlocksAsync naming blocks by the pre-pass's hashes, or the plain
-//     copy recording the hash the earlier read took: the between-reads checks;
+//     over the written draft is held back; not taking a new oplock: it fails;
+//   - oplock requests issued on the calling thread, not one that never exits:
+//     the read opened on a thread gone since can't be renamed over;
+//   - the manifest describing the pre-pass's read, not the main loop's, or the
+//     plain copy recording the hash the earlier read took: the between-reads
+//     checks;
 //   - the pre-pass's catch swallowing a let-go: the run fails its renamed and
 //     deleted files.
 
@@ -361,7 +364,7 @@ async Task ReadAgainCasesAsync()
                     outcome = MakeAtOnce(change);
             }
             return ms.ToArray();
-        });
+        }, CancellationToken.None);
         return (read, reads, outcome);
     }
 
@@ -415,7 +418,7 @@ async Task ReadAgainCasesAsync()
                 }
             }
             return total;
-        });
+        }, CancellationToken.None);
     }
     catch (Exception ex)
     {
@@ -424,6 +427,61 @@ async Task ReadAgainCasesAsync()
     Check(thrown is SourceFileWantedException && churnReads == SourceFile.MaxStartsOver + 1,
         $"a file taken at every read is read {SourceFile.MaxStartsOver + 1} times, then fails as let go "
         + $"({churnReads} reads, {thrown?.GetType().Name ?? "no exception"})");
+
+    // Opened on a thread that has exited since, as a thread-pool thread does
+    // once it has been idle a while: the oplock must still be there, with no
+    // read since that could ask for it again. (Windows cancels a request when
+    // the thread that issued it exits.)
+    async Task RenameOverAsync(string label, Stream stream, string path)
+    {
+        byte[] fresh = RandomBytes(Size / 4);
+        string renameOver = MakeAtOnce(() =>
+        {
+            File.WriteAllBytes(path + ".new", fresh);
+            File.Move(path + ".new", path, overwrite: true);
+        });
+        Check(renameOver == "ok", $"{label}, still lets go for a rename over it [{renameOver}]");
+        var buf = new byte[64 * 1024];
+        Exception? afterwards = null;
+        try { while (await stream.ReadAsync(buf) > 0) { } }
+        catch (Exception ex) { afterwards = ex; }
+        Check(afterwards is SourceFileWantedException,
+            $"and the read under way says so ({afterwards?.GetType().Name ?? "it read on"})");
+    }
+    Stream OpenOnAThreadThatExits(string path)
+    {
+        Stream? opened = null;
+        var opener = new Thread(() =>
+        {
+            opened = SourceFile.OpenRead(path, SourceFileSharing.WhileInUse);
+            opened.ReadExactly(new byte[64 * 1024]);
+        });
+        opener.Start();
+        opener.Join();
+        Thread.Sleep(300);
+        return opened!;
+    }
+
+    string idx = Path.Combine(dir, "pack.idx");
+    await File.WriteAllBytesAsync(idx, RandomBytes(Size));
+    await using (var stream = OpenOnAThreadThatExits(idx))
+        await RenameOverAsync("a read opened on a thread that has exited", stream, idx);
+
+    // Then written to: the oplock is taken again after the write's break.
+    string log = Path.Combine(dir, "pack.log");
+    await File.WriteAllBytesAsync(log, RandomBytes(Size));
+    await using (var stream = OpenOnAThreadThatExits(log))
+    {
+        var writer = new Thread(() =>
+        {
+            using var f = new FileStream(log, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            f.Write(RandomBytes(100));
+        });
+        writer.Start();
+        writer.Join();
+        await Task.Delay(300);   // the break is seen, and the oplock taken again
+        await RenameOverAsync("a read written to since", stream, log);
+    }
     Console.WriteLine();
 }
 

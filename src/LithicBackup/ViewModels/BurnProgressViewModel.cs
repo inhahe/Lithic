@@ -36,8 +36,8 @@ public class BurnProgressViewModel : ViewModelBase
     private long _lastUiUpdateMs;
 
     /// <summary>
-    /// The newest data report the throttle held back, applied when the interval
-    /// is up (<see cref="_flushTimer"/>). The throttle used to DROP such a report,
+    /// The newest data report (or phase report of a big file's read) the
+    /// throttle held back, applied when the interval is up (<see cref="_flushTimer"/>). The throttle used to DROP such a report,
     /// and the one dropped could be the report that names a new file: a big file
     /// starting within the interval after a small one left the panel on the small
     /// file's name for as long as the big one took - minutes on a .py, once.
@@ -273,8 +273,9 @@ public class BurnProgressViewModel : ViewModelBase
     /// <summary>
     /// Update the view from a <see cref="BackupProgress"/> event.
     /// Throttled to avoid excessive UI redraw (see <see cref="ProgressCadence.IntervalMs"/>).
-    /// Status-message reports are never throttled here: the phases that send
-    /// them many times over keep to the cadence themselves.
+    /// Status-message reports are not throttled here, the phases that send them
+    /// many times over keeping to the cadence themselves, except a phase's
+    /// reports of a big file's read, which come every MB, as data reports do.
     /// </summary>
     public void OnBackupProgress(BackupProgress progress)
     {
@@ -295,6 +296,12 @@ public class BurnProgressViewModel : ViewModelBase
 
             if (progress.PhaseFilesTotal > 0)
             {
+                if (progress.CurrentFileTotalBytes > 0)
+                {
+                    if (HoldBack(progress))
+                        return;
+                    _lastUiUpdateMs = _stopwatch.ElapsedMilliseconds;
+                }
                 ApplyPhaseProgress(progress);
                 return;
             }
@@ -320,19 +327,25 @@ public class BurnProgressViewModel : ViewModelBase
             return;
         }
 
-        // Throttle data-progress updates - but hold the newest one back rather
-        // than dropping it, and show it when the interval is up (see _heldBack).
-        long nowMs = _stopwatch.ElapsedMilliseconds;
-        long sinceLast = nowMs - _lastUiUpdateMs;
-        if (sinceLast < ProgressCadence.IntervalMs)
-        {
-            _heldBack = progress;
-            ScheduleFlush(ProgressCadence.IntervalMs - sinceLast);
+        if (HoldBack(progress))
             return;
-        }
-
         _heldBack = null;
-        ApplyDataProgress(progress, nowMs);
+        ApplyDataProgress(progress, _stopwatch.ElapsedMilliseconds);
+    }
+
+    /// <summary>
+    /// Throttle a report: within the interval of the last update, hold it back
+    /// as the newest rather than drop it, and show it when the interval is up
+    /// (see <see cref="_heldBack"/>). Returns whether it was held back.
+    /// </summary>
+    private bool HoldBack(BackupProgress progress)
+    {
+        long sinceLast = _stopwatch.ElapsedMilliseconds - _lastUiUpdateMs;
+        if (sinceLast >= ProgressCadence.IntervalMs)
+            return false;
+        _heldBack = progress;
+        ScheduleFlush(ProgressCadence.IntervalMs - sinceLast);
+        return true;
     }
 
     /// <summary>Show a held-back report once the throttle interval is up.</summary>
@@ -347,7 +360,13 @@ public class BurnProgressViewModel : ViewModelBase
                 if (_heldBack is { } held && IsBurning)
                 {
                     _heldBack = null;
-                    ApplyDataProgress(held, _stopwatch.ElapsedMilliseconds);
+                    if (held.PhaseFilesTotal > 0)
+                    {
+                        _lastUiUpdateMs = _stopwatch.ElapsedMilliseconds;
+                        ApplyPhaseProgress(held);
+                    }
+                    else
+                        ApplyDataProgress(held, _stopwatch.ElapsedMilliseconds);
                 }
             };
         }

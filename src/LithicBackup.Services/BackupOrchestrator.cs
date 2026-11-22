@@ -587,8 +587,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 string lockedHash;
                                 try
                                 {
-                                    lockedHash = Convert.ToHexString(
-                                        await SHA256.HashDataAsync(lockStream, ct)).ToLowerInvariant();
+                                    (lockedHash, _) = await HashingCopy.CopyAsync(lockStream, Stream.Null, ct);
                                 }
                                 catch
                                 {
@@ -633,21 +632,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 // Without this, a file that grew after the pre-copy
                                 // check would be copied at its larger size but counted
                                 // at the planned size, and could overflow the disc.
-                                var copy = await SourceFile.ReadAsync(
-                                    file.FullPath, SourceFileSharing.Unchanging, async srcStream =>
-                                    {
-                                        long lockedSize = srcStream.Length;
-                                        if (lockedSize != file.SizeBytes
-                                            || File.GetLastWriteTimeUtc(file.FullPath) != file.LastWriteUtc
-                                            || lockedSize > remainingSpace)
-                                            return (Staged: false, Size: lockedSize, Hash: "");
-                                        await using var dstStream = new FileStream(
-                                            destPath, FileMode.Create, FileAccess.Write,
-                                            FileShare.None, bufferSize: 81920, useAsync: true);
-                                        var (hash, size) = await HashingCopy.CopyAsync(srcStream, dstStream, ct);
-                                        return (Staged: true, Size: size, Hash: hash);
-                                    });
-                                if (!copy.Staged)
+                                var copy = await CopySourceAsync(file.FullPath, destPath, ct,
+                                    accept: (size, lastWrite) => size == file.SizeBytes
+                                        && lastWrite == file.LastWriteUtc
+                                        && size <= remainingSpace);
+                                if (copy.Hash is null)
                                 {
                                     // Changed since planning (replaced, perhaps, while
                                     // it was being read), or grew past the space left
@@ -658,7 +647,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     {
                                         FullPath = file.FullPath,
                                         SizeBytes = copy.Size,
-                                        LastWriteUtc = File.GetLastWriteTimeUtc(file.FullPath),
+                                        LastWriteUtc = copy.LastWriteUtc,
                                     });
                                     TryFillGapFromPending(
                                         filesToProcess, pendingQueue, remainingSpace);
@@ -1274,8 +1263,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                         Directory.CreateDirectory(destDir);
 
                     // Hashed as it is copied: its record describes what is burned.
-                    var (hash, size, _) = await CopySourceAsync(file.FullPath, destPath, ct);
-                    stagedFiles.Add((file, relativePath, hash, size));
+                    var copy = await CopySourceAsync(file.FullPath, destPath, ct);
+                    stagedFiles.Add((file, relativePath, copy.Hash!, copy.Size));
                 }
 
                 if (stagedFiles.Count == 0)
@@ -1566,7 +1555,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (destDir is not null)
                     Directory.CreateDirectory(destDir);
 
-                (string Hash, long Size, DateTime LastWriteUtc) copy;
+                SourceCopy copy;
                 try
                 {
                     copy = await CopySourceAsync(fileRecord.SourcePath, destPath, ct);
@@ -1575,7 +1564,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 {
                     continue; // Gone since the check above.
                 }
-                staged.Add((fileRecord, relativePath, copy.Size, copy.Hash, copy.LastWriteUtc));
+                staged.Add((fileRecord, relativePath, copy.Size, copy.Hash!, copy.LastWriteUtc));
 
                 progress?.Report(new BackupProgress
                 {
@@ -1738,35 +1727,57 @@ public class BackupOrchestrator : IBackupOrchestrator
 
     /// <summary>
     /// Copy the source file at <paramref name="sourcePath"/> to
-    /// <paramref name="destPath"/> for a disc, hashing what is copied, and return
-    /// the copy's lowercase-hex SHA-256 and size and the source's last-write time.
-    /// Read as <see cref="SourceFileSharing.Unchanging"/>, so the file can't change
+    /// <paramref name="destPath"/> for a disc, hashing what is copied. Read as
+    /// <see cref="SourceFileSharing.Unchanging"/>, so the file can't change
     /// meanwhile; a read let go to its program is started again
-    /// (<see cref="SourceFile.ReadAsync"/>). A copy that fails is deleted, since
-    /// some callers burn a staging folder whole.
+    /// (<see cref="SourceFile.ReadAsync"/>). <paramref name="accept"/>, given the
+    /// size and last-write time of the file as it is held, may refuse it before
+    /// anything is copied. A copy that fails or is refused is deleted (an attempt
+    /// let go may have written some), since some callers burn a staging folder
+    /// whole.
     /// </summary>
-    private static async Task<(string Hash, long Size, DateTime LastWriteUtc)> CopySourceAsync(
-        string sourcePath, string destPath, CancellationToken ct)
+    private static async Task<SourceCopy> CopySourceAsync(
+        string sourcePath, string destPath, CancellationToken ct,
+        Func<long, DateTime, bool>? accept = null)
     {
+        SourceCopy copy;
         try
         {
-            return await SourceFile.ReadAsync(sourcePath, SourceFileSharing.Unchanging, async src =>
+            copy = await SourceFile.ReadAsync(sourcePath, SourceFileSharing.Unchanging, async src =>
             {
-                // Read while the file is held, so it is this content's time.
-                DateTime lastWrite = File.GetLastWriteTimeUtc(sourcePath);
+                long size = src.Length;
+                // From the handle: the file being read, whatever is at its path.
+                DateTime lastWrite = SourceFile.LastWriteTimeUtc(src);
+                if (accept is not null && !accept(size, lastWrite))
+                    return new SourceCopy(null, size, lastWrite);
                 await using var dst = new FileStream(
                     destPath, FileMode.Create, FileAccess.Write, FileShare.None,
                     bufferSize: 81920, useAsync: true);
-                var (hash, size) = await HashingCopy.CopyAsync(src, dst, ct);
-                return (hash, size, lastWrite);
-            });
+                var (hash, copied) = await HashingCopy.CopyAsync(src, dst, ct);
+                return new SourceCopy(hash, copied, lastWrite);
+            }, ct);
         }
         catch
         {
-            try { File.Delete(destPath); } catch { /* best effort */ }
+            TryDeleteFile(destPath);
             throw;
         }
+        if (copy.Hash is null)
+            TryDeleteFile(destPath);
+        return copy;
     }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { File.Delete(path); } catch { /* best effort */ }
+    }
+
+    /// <summary>
+    /// A source file copied for a disc (<see cref="CopySourceAsync"/>): the
+    /// lowercase-hex SHA-256 of the copy (null when it was refused), and the size
+    /// and last-write time of the file as it was held.
+    /// </summary>
+    private readonly record struct SourceCopy(string? Hash, long Size, DateTime LastWriteUtc);
 
     private static BackupResult Fail(string message) => new()
     {
@@ -1871,7 +1882,9 @@ public class BackupOrchestrator : IBackupOrchestrator
         spillDirs.Add(spillDir);
 
         string spillPath = Path.Combine(spillDir, "data");
-        var (hash, size, _) = await CopySourceAsync(file.FullPath, spillPath, ct);
+        var copy = await CopySourceAsync(file.FullPath, spillPath, ct);
+        string hash = copy.Hash!;
+        long size = copy.Size;
 
         return new SplitCarry
         {

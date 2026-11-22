@@ -270,7 +270,7 @@ public sealed class DedupSizeEstimator
             {
                 // Started again if its program takes it meanwhile (SourceFile).
                 recipe = await SourceFile.StartingOverAsync(
-                    () => _dedup!.DeduplicateAsync(blockStore, f.FullPath, blockSize, ct));
+                    () => _dedup!.DeduplicateAsync(blockStore, f.FullPath, blockSize, ct), ct);
             }
             catch (OperationCanceledException) { throw; }
             catch
@@ -320,7 +320,7 @@ public sealed class DedupSizeEstimator
             return (cached, false);
 
         string? hash = await ReadOrNullAsync(f.FullPath, async stream =>
-            Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant());
+            Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant(), ct);
         return (hash, hash is not null);
     }
 
@@ -336,7 +336,7 @@ public sealed class DedupSizeEstimator
                 total += read;
             }
             return Convert.ToHexString(SHA256.HashData(buf.AsSpan(0, total))).ToLowerInvariant();
-        });
+        }, ct);
 
     /// <summary>
     /// Read a source file through <paramref name="read"/>, started again if its
@@ -344,11 +344,12 @@ public sealed class DedupSizeEstimator
     /// can't be read (gone, locked, taken every time), which a caller counts as
     /// stored in full, as the block-level estimate does.
     /// </summary>
-    private static async Task<string?> ReadOrNullAsync(string path, Func<Stream, Task<string>> read)
+    private static async Task<string?> ReadOrNullAsync(
+        string path, Func<Stream, Task<string>> read, CancellationToken ct)
     {
         try
         {
-            return await SourceFile.ReadAsync(path, SourceFileSharing.Unchanging, read);
+            return await SourceFile.ReadAsync(path, SourceFileSharing.Unchanging, read, ct);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

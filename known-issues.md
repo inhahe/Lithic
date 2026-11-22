@@ -65,6 +65,13 @@ was not yet enough, and these were fixed in the same release:
   the wrong bytes for their names, and copies anchoring duplicates whose content
   they don't hold. Each now names and records what it read.
 
+A Fable review (xhigh) of the result then found, and a probe confirmed, that a
+pending oplock request is cancelled when the thread that issued it exits, and
+thread-pool threads exit when idle: a long read could lose its oplock, and a
+rename over the file fail again. Every request is issued on one thread that
+lives as long as the process now. A read let go also waits a moment before
+starting over, so that the operation it gave way to has run first.
+
 The entry as first written follows.
 
 **Symptom.** `git gc` in `D:\mypage\inhahe.com`, a folder in set "backup to j:
