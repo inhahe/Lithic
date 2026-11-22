@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
+using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
+using LithicBackup.Infrastructure.FileSystem;
 
 namespace LithicBackup.Infrastructure.Deduplication;
 
@@ -34,11 +36,8 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
         if (blockSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(blockSize), "Block size must be positive.");
 
-        await using var fileStream = new FileStream(
-            // ReadWrite share so a file another app holds open for writing
-            // (e.g. a note still open in KeyNote NF) can still be read.
-            filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            bufferSize: blockSize, useAsync: true);
+        // Others may write, rename or delete it meanwhile: see SourceFile.
+        await using var fileStream = SourceFile.OpenRead(filePath, SourceFileSharing.WhileInUse, blockSize);
 
         var fileInfo = new FileInfo(filePath);
         var blocks = new List<BlockReference>();

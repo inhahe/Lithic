@@ -2086,9 +2086,8 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
                         {
                             try
                             {
-                                await using var stream = new FileStream(
-                                    file.FullPath, FileMode.Open, FileAccess.Read,
-                                    FileShare.Read, bufferSize: 81920, useAsync: true);
+                                await using var stream = LithicBackup.Infrastructure.FileSystem.SourceFile.OpenRead(
+                                    file.FullPath, SourceFileSharing.Unchanging);
                                 var bytes = await SHA256.HashDataAsync(stream, ct);
                                 hash = Convert.ToHexString(bytes).ToLowerInvariant();
 

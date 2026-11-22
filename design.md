@@ -2439,6 +2439,56 @@ disk first:
 `DirectoryBackupService.CommitBatchSize` is public so harnesses can reach a
 commit boundary.
 
+## Reading a file must not stand in its program's way
+
+Lithic reads the files it backs up while their programs go on using them, and
+the Worker reads a file moments after it changes, while its program may be busy
+with it still. A read must never make that program fail.
+
+**Every read of a source file goes through `SourceFile.OpenRead`
+(`Infrastructure\FileSystem\SourceFile.cs`)**, with one of two sharing modes
+(`Core\SourceFileSharing.cs`):
+
+- `WhileInUse` (`ReadWrite | Delete`) for backing up: the program may write,
+  rename and delete the file meanwhile. Copies, hashes, prefix hashes, block
+  dedup and the whole-file buffer all use it.
+- `Unchanging` (`Read | Delete`) where the bytes must not change under the read
+  (the GUI's and the estimator's hashes, kept against size and time; disc
+  staging, zipping, splitting): writers wait, renames and deletes don't.
+
+Sharing delete access lets a program rename or delete a file Lithic is reading.
+It does not let it rename another file over it, as editors save, nor open it
+exclusively: Windows refuses those while any handle is open (`Access is
+denied`). So `SourceFile` also holds a read-handle oplock on the file, through a
+second handle of its own, taken before the reading handle. Windows breaks it
+when another program renames, deletes or replaces the file or opens it
+exclusively, holding that program back until the oplock's handle closes; the
+read then closes both handles (the reading one first) and the program goes
+ahead at once. Measured (a probe, 2026-11-22): those four break the oplock to
+its read caching only, and wait; a write breaks it entirely and does not wait,
+so the read carries on, as it would with no oplock; an open to read doesn't
+break it. Neither doing nothing nor acknowledging the break is enough: doing
+nothing holds a plain rename back until the read ends, and acknowledging lets
+it through but still leaves a rename over the file failing. Where no oplock is
+granted (another program has the file open for writing, as KeyNote NF does its
+notes; a file system without oplocks), the read goes ahead without one.
+
+A read let go throws `SourceFileWantedException`. The backup loop starts that
+file again from a fresh look at it (`StatCandidate`): a replaced file is backed
+up as it now is, its scan's size and time being the old file's, and a renamed
+or deleted one is left to the scan that finds it where it went, without
+counting as a failure. A file let go `MaxStartsOverWhenWanted` (3) times in one
+run fails like an unreadable one instead (the Worker keeps its change queued),
+so a big file its program saves every few seconds cannot hold a run for ever.
+Only the burn-in-place lock (`BackupOrchestrator`) still keeps a file from
+being renamed or deleted: the burner opens it again by its path.
+
+`tools\rename_while_read_test` renames, deletes, replaces and writes to files
+while the backup reads them, from the backup's own progress callback, on the
+copy path and the hash-first path, with a file held open for writing
+throughout. Without the oplock the replace fails; without delete sharing the
+rename and the delete fail too, as `git gc` did on a backed-up repository.
+
 ## Threading rules that bite
 
 * **Nothing on the UI thread may do I/O at startup.** `App.OnStartup` constructs

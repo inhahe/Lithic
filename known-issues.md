@@ -1,6 +1,23 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## OPEN: while the Worker reads a file, no other program can rename or delete it (seen 2026-11-22)
+## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.20.1)
+
+**Fixed.** Every read of a source file now shares delete access
+(`SourceFileSharing`) and holds a read-handle oplock (`SourceFile`), which lets
+the file go the moment its program renames, deletes or replaces it, or opens it
+exclusively; the backup then starts that file again as it now is, or leaves it
+if it is gone. Delete sharing alone, the fix proposed below, was not enough: it
+let a rename or a delete through, but a rename over the file (how editors save)
+still failed with "Access is denied". The check after the read proposed below
+was not needed: the size and time recorded with a copy come from the scan,
+before the read, so a file changed meanwhile shows as changed to the next scan.
+See design.md, "Reading a file must not stand in its program's way";
+`tools\rename_while_read_test` covers it, and fails (14 checks) with the old
+sharing and no oplock. The block-dedup pre-pass also read with
+`File.ReadAllBytesAsync`, which blocks writers as well: it uses the shared read
+now.
+
+The entry as first written follows.
 
 **Symptom.** `git gc` in `D:\mypage\inhahe.com`, a folder in set "backup to j:
 (2tb usb3 ssd)", failed every time, four times running: "unable to rename

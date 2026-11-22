@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 
@@ -24,9 +25,7 @@ public class ZipHandler : IZipHandler
         var entry = archive.CreateEntry(Path.GetFileName(sourceFilePath), CompressionLevel.Optimal);
 
         await using var entryStream = entry.Open();
-        await using var sourceStream = new FileStream(
-            sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920, useAsync: true);
+        await using var sourceStream = SourceFile.OpenRead(sourceFilePath, SourceFileSharing.Unchanging);
 
         await sourceStream.CopyToAsync(entryStream, ct);
 
@@ -68,9 +67,7 @@ public class ZipHandler : IZipHandler
             var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
 
             await using var entryStream = entry.Open();
-            await using var sourceStream = new FileStream(
-                filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                bufferSize: 81920, useAsync: true);
+            await using var sourceStream = SourceFile.OpenRead(filePath, SourceFileSharing.Unchanging);
 
             await sourceStream.CopyToAsync(entryStream, ct);
         }

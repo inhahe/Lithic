@@ -448,7 +448,7 @@ public class DirectoryBackupService
                     // streaming analysis (the main loop re-reads).
                     if (MemoryBudget.CanBuffer(CurrentPolicy(), file.SizeBytes))
                     {
-                        byte[] content = await File.ReadAllBytesAsync(file.FullPath, ct);
+                        byte[] content = await ReadAllBytesSharedAsync(file.FullPath, ct);
                         r = _dedup!.DeduplicateBytes(
                             blockStoreDir, file.FullPath, content, job.DeduplicationBlockSize);
                         bufferedContent[file.FullPath] = content;
@@ -711,6 +711,15 @@ public class DirectoryBackupService
         bool lowSpaceWarned = false;
         string? targetRoot = Path.GetPathRoot(targetDirectory);
 
+        // A file whose read was let go so that its program could rename,
+        // replace or delete it (SourceFileWantedException) is started again from
+        // a fresh look at it, this many times at most in one run: a big file
+        // its program saves every few seconds could otherwise be started over
+        // for ever. After that it fails like any unreadable file, and is retried
+        // the next time (the Worker keeps a failed file's change queued).
+        const int MaxStartsOverWhenWanted = 3;
+        var startedOverWhenWanted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
         for (int i = 0; i < filesToBackup.Count; i++)
         {
             await WaitOutPauseAsync();
@@ -830,6 +839,7 @@ public class DirectoryBackupService
             }
             Func<Task>? waitMidFile = pauseEvent is null ? null : WaitMidFileAsync;
             bool restartFile = false;
+            bool letGo = false;   // gone since it was let go to its program: nothing to back up
 
             bool fileRetrying = true;
             while (fileRetrying)
@@ -950,8 +960,11 @@ public class DirectoryBackupService
                                 contentSize = contentBuffer.Length;
                                 hash = ComputeHashOfBuffer(contentBuffer);
                             }
-                            catch
+                            catch (Exception ex) when (ex is not SourceFileWantedException)
                             {
+                                // (A file let go to its program is started again
+                                // from a fresh look at it, below; read now, its new
+                                // content would be recorded against the old scan.)
                                 contentBuffer = null;
                                 (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, hashProgress);
                             }
@@ -1618,6 +1631,27 @@ public class DirectoryBackupService
             {
                 restartFile = true;
             }
+            catch (SourceFileWantedException)
+                when (startedOverWhenWanted.GetValueOrDefault(file.FullPath) < MaxStartsOverWhenWanted)
+            {
+                // Its program renamed, replaced or deleted it, or opened it for
+                // itself alone, while it was being read, and the read let go of it
+                // so that the program could. Back up what is there now: start it
+                // again from a fresh look (its scan's size and time were the old
+                // file's), or, gone, leave it to the scan that finds it where it
+                // went - it was no failure.
+                startedOverWhenWanted[file.FullPath] = startedOverWhenWanted.GetValueOrDefault(file.FullPath) + 1;
+                if (StatCandidate(file.FullPath) is { } now)
+                {
+                    filesToBackup[i] = now;
+                    restartFile = true;
+                }
+                else
+                {
+                    letGo = true;
+                    bytesProcessed += file.SizeBytes;
+                }
+            }
             catch (Exception ex)
             {
                 string errorDetail = DescribeFileError(ex, file.FullPath);
@@ -1722,14 +1756,15 @@ public class DirectoryBackupService
             }
             } // while (fileRetrying)
 
-            if (restartFile)
+            if (restartFile || letGo)
             {
                 // The same file again, numbered afresh, and read afresh: what was
-                // read of it before the pause (its buffer, its block-dedup recipe)
-                // may no longer be its content. Without a recipe it is copied plain.
+                // read of it before (its buffer, its block-dedup recipe) may no
+                // longer be its content. Without a recipe it is copied plain.
                 bufferedContent.Remove(file.FullPath);
                 preRecipes.Remove(file.FullPath);
-                i--;
+                if (restartFile)
+                    i--;
                 continue;
             }
 
@@ -3131,12 +3166,10 @@ public class DirectoryBackupService
 
         try
         {
-            await using (var srcStream = new FileStream(
-                sourcePath, FileMode.Open, FileAccess.Read,
-                // ReadWrite share so a file another app holds open for writing
-                // (e.g. a note still open in KeyNote NF) can still be backed up,
-                // instead of failing with a sharing violation and being skipped.
-                FileShare.ReadWrite, bufferSize: 81920, useAsync: true))
+            // Others may write, rename or delete it meanwhile (a note open in
+            // KeyNote NF; git renaming a pack), and the read lets it go if they
+            // want it gone: see SourceFileSharing and SourceFile.
+            await using (var srcStream = SourceFile.OpenRead(sourcePath, SourceFileSharing.WhileInUse))
             await using (var dstStream = OpenTemp(tempPath, ref created))
             {
                 if (onProgress is null && waitIfPaused is null)
@@ -3199,12 +3232,8 @@ public class DirectoryBackupService
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long totalCopied = 0;
 
-            await using (var srcStream = new FileStream(
-                sourcePath, FileMode.Open, FileAccess.Read,
-                // ReadWrite share so a file another app holds open for writing
-                // (e.g. a note still open in KeyNote NF) can still be backed up,
-                // instead of failing with a sharing violation and being skipped.
-                FileShare.ReadWrite, bufferSize: 81920, useAsync: true))
+            // As in CopyFileAsync.
+            await using (var srcStream = SourceFile.OpenRead(sourcePath, SourceFileSharing.WhileInUse))
             await using (var dstStream = OpenTemp(tempPath, ref created))
             {
                 var buffer = new byte[81920];
@@ -3355,11 +3384,8 @@ public class DirectoryBackupService
     /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes of a file.</summary>
     private static async Task<string> ComputePrefixHashAsync(string path, CancellationToken ct)
     {
-        await using var stream = new FileStream(
-            path, FileMode.Open, FileAccess.Read,
-            // ReadWrite share so a file another app holds open for writing
-            // (e.g. a note still open in KeyNote NF) can still be read.
-            FileShare.ReadWrite, bufferSize: 81920, useAsync: true);
+        // Others may write, rename or delete it meanwhile: see SourceFile.
+        await using var stream = SourceFile.OpenRead(path, SourceFileSharing.WhileInUse);
 
         var buf = new byte[PrefixHashBytes];
         int total = 0, n;
@@ -3450,11 +3476,8 @@ public class DirectoryBackupService
         SuspectWrites suspect,
         CancellationToken ct)
     {
-        await using var src = new FileStream(
-            sourceFilePath, FileMode.Open, FileAccess.Read,
-            // ReadWrite share so a file another app holds open for writing
-            // (e.g. a note still open in KeyNote NF) can still be read.
-            FileShare.ReadWrite, bufferSize: 81920, useAsync: true);
+        // Others may write, rename or delete it meanwhile: see SourceFile.
+        await using var src = SourceFile.OpenRead(sourceFilePath, SourceFileSharing.WhileInUse);
 
         var buffer = new byte[blockSize];
 
@@ -4389,18 +4412,18 @@ public class DirectoryBackupService
         => (await ComputeFileHashAndSizeAsync(filePath, ct)).Hash;
 
     /// <summary>
-    /// Read an entire file into memory using a ReadWrite share mode. Unlike
-    /// <see cref="File.ReadAllBytesAsync(string, CancellationToken)"/> (which
+    /// Read an entire source file into memory, sharing it as
+    /// <see cref="SourceFileSharing.WhileInUse"/> through <see cref="SourceFile"/>.
+    /// Unlike <see cref="File.ReadAllBytesAsync(string, CancellationToken)"/> (which
     /// opens with FileShare.Read and therefore fails with a sharing violation
     /// on a file another app holds open for writing), this can back up a file
-    /// that is still open in its editor — e.g. a note open in KeyNote NF.
+    /// that is still open in its editor — e.g. a note open in KeyNote NF — and
+    /// doesn't stand in the way of its program renaming, replacing or deleting it.
     /// </summary>
     private static async Task<byte[]> ReadAllBytesSharedAsync(
         string filePath, CancellationToken ct, Action<long>? onProgress = null)
     {
-        await using var file = new FileStream(
-            filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            bufferSize: 81920, useAsync: true);
+        await using var file = SourceFile.OpenRead(filePath, SourceFileSharing.WhileInUse);
         Stream stream = onProgress is null ? file : new ProgressReadStream(file, onProgress);
 
         using var ms = new MemoryStream(
@@ -4467,12 +4490,10 @@ public class DirectoryBackupService
     private static async Task<(string Hash, long Size)> ComputeFileHashAndSizeAsync(
         string filePath, CancellationToken ct, Action<long>? onProgress = null)
     {
-        await using var file = new FileStream(
-            // ReadWrite share so a file another app holds open for writing
-            // (e.g. a note still open in KeyNote NF) can still be hashed.
-            // Safe for destination callers too: they never write concurrently.
-            filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            bufferSize: 81920, useAsync: true);
+        // A source file may be written, renamed or deleted meanwhile: see
+        // SourceFile. Safe for destination callers too: they never write
+        // concurrently.
+        await using var file = SourceFile.OpenRead(filePath, SourceFileSharing.WhileInUse);
         Stream stream = onProgress is null ? file : new ProgressReadStream(file, onProgress);
 
         var hash = await SHA256.HashDataAsync(stream, ct);

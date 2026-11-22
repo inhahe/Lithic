@@ -553,7 +553,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 // the burn, then point the burn item at the source.
                                 // FileShare.Read blocks writers (so the file can't grow,
                                 // change, or be deleted before it's burned) while still
-                                // letting the burner read it concurrently. Re-check the
+                                // letting the burner read it concurrently. Unlike every
+                                // other read of a source file (SourceFileSharing), it
+                                // must block renames and deletes too: the burner opens
+                                // the file again by this path. Re-check the
                                 // size under the lock for the same growth-safety reason
                                 // as the copy path: capacity accounting must match the
                                 // bytes that actually land on the disc.
@@ -597,9 +600,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 if (destDir is not null)
                                     Directory.CreateDirectory(destDir);
 
-                                // Open with FileShare.Read FIRST to take a read lock
-                                // that blocks writers, THEN re-check the size while
-                                // holding it. This closes the window between the
+                                // Open FIRST, sharing it as SourceFileSharing.Unchanging
+                                // (a read lock that blocks writers, though its program
+                                // may still rename, replace or delete it, which ends
+                                // this read: see SourceFile), THEN re-check the size
+                                // while holding it. This closes the window between the
                                 // pre-copy metadata check above and the copy itself:
                                 // once the lock is held the file can no longer grow, so
                                 // the bytes we stage — and the capacity accounting below
@@ -607,9 +612,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 // disc. Without this, a file that grew after the pre-copy
                                 // check would be copied at its larger size but counted at
                                 // the planned size, and could overflow the disc.
-                                await using (var srcStream = new FileStream(
-                                    file.FullPath, FileMode.Open, FileAccess.Read,
-                                    FileShare.Read, bufferSize: 81920, useAsync: true))
+                                await using (var srcStream = SourceFile.OpenRead(
+                                    file.FullPath, SourceFileSharing.Unchanging))
                                 {
                                     long lockedSize = srcStream.Length;
                                     if (lockedSize != file.SizeBytes || lockedSize > remainingSpace)
@@ -1728,9 +1732,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
     private static async Task<string> ComputeFileHashAsync(string filePath, CancellationToken ct)
     {
-        await using var stream = new FileStream(
-            filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920, useAsync: true);
+        await using var stream = SourceFile.OpenRead(filePath, SourceFileSharing.Unchanging);
 
         var hash = await SHA256.HashDataAsync(stream, ct);
         return Convert.ToHexString(hash).ToLowerInvariant();
@@ -1831,9 +1833,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         spillDirs.Add(spillDir);
 
         string spillPath = Path.Combine(spillDir, "data");
-        await using (var src = new FileStream(
-            file.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920, useAsync: true))
+        await using (var src = SourceFile.OpenRead(file.FullPath, SourceFileSharing.Unchanging))
         await using (var dst = new FileStream(
             spillPath, FileMode.Create, FileAccess.Write, FileShare.None,
             bufferSize: 81920, useAsync: true))

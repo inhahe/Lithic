@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
+using LithicBackup.Infrastructure.FileSystem;
 
 namespace LithicBackup.Services;
 
@@ -307,9 +308,7 @@ public sealed class DedupSizeEstimator
         if (cached is not null)
             return (cached, false);
 
-        await using var stream = new FileStream(
-            f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920, useAsync: true);
+        await using var stream = SourceFile.OpenRead(f.FullPath, SourceFileSharing.Unchanging);
         var hash = await SHA256.HashDataAsync(stream, ct);
         return (Convert.ToHexString(hash).ToLowerInvariant(), true);
     }
@@ -317,9 +316,7 @@ public sealed class DedupSizeEstimator
     /// <summary>Lowercase-hex SHA-256 of the first <see cref="PrefixHashBytes"/> bytes.</summary>
     private static async Task<string> ComputePrefixHashAsync(string path, CancellationToken ct)
     {
-        await using var stream = new FileStream(
-            path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920, useAsync: true);
+        await using var stream = SourceFile.OpenRead(path, SourceFileSharing.Unchanging);
 
         var buf = new byte[PrefixHashBytes];
         int total = 0, read;
