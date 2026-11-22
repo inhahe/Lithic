@@ -1673,9 +1673,9 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// (<c>C:\Users\foo\file.txt</c> → <c>C\Users\foo\file.txt</c>), or for a
     /// network path under <c>_</c>, its server and share
     /// (<c>\\server\share\dir\file.txt</c> → <c>_\server\share\dir\file.txt</c>),
-    /// so that no two sources meet. Always relative: the rest of a network path
-    /// begins with a separator, and combined as it was, it stood for the drive's
-    /// root, outside the staging folder.
+    /// so that no two sources meet. Always relative: what follows a network
+    /// path's root begins with a separator, and combined with it, would stand for
+    /// the drive's root, outside the staging folder.
     /// </summary>
     private static string GetRelativeStagingPath(string fullPath)
     {
