@@ -1,5 +1,41 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## OPEN: while the Worker reads a file, no other program can rename or delete it (seen 2026-11-22)
+
+**Symptom.** `git gc` in `D:\mypage\inhahe.com`, a folder in set "backup to j:
+(2tb usb3 ssd)", failed every time, four times running: "unable to rename
+temporary file to '.git/objects/pack/.tmp-NNNN-pack-HASH.pack': Permission
+denied", then "unable to unlink '.git/objects/pack/tmp_pack_XXXX': Invalid
+argument", leaving 90 MB of temporary packs behind each time. The same repack
+in a clone of that repository outside every backup set succeeded at once. The
+Worker had auto-included the new `.git` folder a minute before ("Auto-included
+new folder "D:\mypage\inhahe.com\.git" into set "backup to j: (2tb usb3 ssd)"
+as a permanent selection", 12:18:31).
+
+**Cause (read from the code; not yet traced at run time).** The continuous path
+opens each source file with `FileShare.ReadWrite` (see the KeyNote fix of
+2026-07-15 below) but without `FileShare.Delete`. While such a handle is open,
+Windows refuses every other process's rename or delete of that file. Git writes
+a pack under a temporary name and renames it into place the moment it is
+complete, and by then the Worker, which saw a new file appear, is reading it.
+Any program that saves by writing a temporary file and renaming it over the
+original (editors, build tools, installers, git) can fail the same way whenever
+its retries don't outlast the Worker's read of a large file.
+
+**How to reproduce.** Put a folder in a continuous set, `git init` in it, commit
+about 100 MB of files that don't compress (photos), and run `git gc`.
+Procmon, filtered to the folder, should show the Worker's open handle on
+`tmp_pack_*` when git's rename fails; that would confirm the cause.
+
+**Proper fix.** Open the continuous path's source files with
+`FileShare.ReadWrite | FileShare.Delete`, so that reading never stands in the
+way of a rename or a delete. A file may then be renamed or deleted while it is
+being read: the read carries on from the open handle, so the copy must be
+treated like one of a file that changed during the read. After the read, check
+that the path still names the same file (its file ID, size and time) and, if
+not, discard the copy and leave the path to the next pass. `BackupOrchestrator`'s
+deliberate read lock for disc burns is a separate case.
+
 ## FIXED: Verify reported 72,000 broken references on the author's 6 TB set (2026-10-25)
 
 Read-only audits of the set's catalog (12.3 million records, 4.4 million live
