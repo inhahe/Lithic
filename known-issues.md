@@ -17,7 +17,7 @@ time. A file changed since its last backup is thus burned with its new content
 under the old version, and the old content's only copies are on the discs the
 consolidation marks superseded. A source deleted since its last backup makes
 the whole consolidation throw (it did with `File.Copy`, and does with
-`CopySourceAsync`), so nothing is consolidated. Since 1.20.1 the record's hash
+`CopySourceAsync`), so nothing is consolidated. Since 1.21.0 the record's hash
 and size at least describe the bytes burned (they described a re-read after
 the burn, and the old record's size).
 
@@ -45,7 +45,7 @@ staging folder (refused there without rights, or left behind by its clean-up),
 and was burned at that path. Two shares with the same rest also met. Found
 while reviewing `CopySourceAsync`, which deletes a refused copy.
 
-## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.20.1)
+## FIXED: while the Worker reads a file, no other program can rename or delete it (seen and fixed 2026-11-22, 1.21.0)
 
 **Fixed.** Every read of a source file now shares delete access
 (`SourceFileSharing`) and holds a read-handle oplock (`SourceFile`), which lets
