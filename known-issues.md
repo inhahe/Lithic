@@ -1,16 +1,19 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## OPEN: the catalog's room is estimated at 1 KB a file, and a catalog can take more (seen 2026-11-23)
+## FIXED: the catalog's room was estimated at 1 KB a file, and a catalog can take far more (seen and fixed 2026-11-23)
 
-`BackupOrchestrator.CatalogBytesEstimate` keeps the set's history, an eighth
-more, 256 KB, and 1 KB for each file the run records. Measured in
-an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog: 3,003 new files
-with paths of about 130 characters made a 4,108,288-byte catalog, about
-1.37 KB a file, more than the estimate's 3.3 MB. A run of many files with long
-paths can then find its catalog will not fit on its last disc, and leave it
-out (said in the run's failures, not silently). Proper fix: estimate each file
-by what its record really costs, which grows with its path (the path is kept
-in the record and in its indexes), measured over catalogs of known paths.
+`BackupOrchestrator.CatalogBytesEstimate` kept the set's history, an eighth
+more, 256 KB, and 1 KB for each file the run records. A record keeps its
+source path in the row and in four indexes, so it grows with the path:
+3,003 files with 167-byte paths made a 4.1 MB catalog (1.37 KB a file), 2,000
+with 353-byte paths 5.6 MB, and 300 with 1,348-byte paths 7.0 MB (23 KB a
+file, each index's copy of a key that long taking an overflow page). A run of
+many files with long paths kept too little room, and left its catalog off its
+last disc (said in the run's failures). Each file is now estimated by its path
+(`RecordBytesEstimate`, 9 bytes a byte of path and 400 more, and four pages
+past 900 bytes), which keeps 1.3 to 1.5 times what those catalogs took
+(the-catalogs-room-covers-records-of-long-paths, which fails on the old
+estimate: 2.3 MB kept for a 5.6 MB catalog).
 
 ## FIXED: the disc-set restore script could restore the wrong content, or leave a part-written file that a rerun skipped (seen and fixed 2026-11-23)
 

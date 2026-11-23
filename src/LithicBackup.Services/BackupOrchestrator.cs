@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text;
 using LithicBackup.Core;
 using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Interfaces;
@@ -97,7 +98,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         // 4. Bin-pack files to discs, keeping room for what is burned beside them.
         var filesToBackup = diff.NewFiles.Concat(diff.ChangedFiles).ToList();
-        var allocations = PackKeepingRoom(filesToBackup, first, fresh, job, job.BackupSetId, filesToBackup.Count);
+        var allocations = PackKeepingRoom(filesToBackup, first, fresh, job, job.BackupSetId);
 
         return new BackupPlan
         {
@@ -297,7 +298,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         // Such a disc keeps the room the plan's last keeps (it may turn out to
         // be the last): for what every fresh disc carries, and the catalog.
         var (extraEvery, extraLast) = RoomKept(plan.Job, backupSetId,
-            plan.Diff.NewFiles.Count + plan.Diff.ChangedFiles.Count, freshCapacity);
+            plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles), freshCapacity);
         long extraReserve = extraEvery + extraLast;
 
         // Whether a planned file will still be burned when its disc comes: there,
@@ -1329,7 +1330,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             if (!takenForward.Contains(f))
                                 AddRemaining(f);
 
-                    var repacked = PackKeepingRoom(remaining, capacity, capacity, plan.Job, backupSetId, remaining.Count);
+                    var repacked = PackKeepingRoom(remaining, capacity, capacity, plan.Job, backupSetId);
                     // Spliced in at this slot, or, a slot opened past the plan,
                     // where the plan ends, the loop going on from there.
                     int at = Math.Min(discIndex, allocations.Count);
@@ -1602,7 +1603,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             SizeBytes = r.SizeBytes,
             LastWriteUtc = r.SourceLastWriteUtc,
         }).ToList();
-        var allocations = PackKeepingRoom(scanned, fresh, fresh, job, backupSetId, scanned.Count);
+        var allocations = PackKeepingRoom(scanned, fresh, fresh, job, backupSetId);
         // A file bigger than a disc is packed alone, and split across as many.
         int discsNeeded = allocations.Sum(a =>
         {
@@ -1865,17 +1866,16 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <paramref name="firstCapacity"/> and the rest <paramref name="freshCapacity"/>,
     /// keeping room for what <paramref name="job"/> burns beside them: the
     /// software on every disc, and the catalog on the last (estimated for the set
-    /// <paramref name="backupSetId"/>, null for one not yet made, and a run adding
-    /// <paramref name="filesAdded"/> files). Each allocation's capacity is
+    /// <paramref name="backupSetId"/>, null for one not yet made, and the records
+    /// of <paramref name="files"/>). Each allocation's capacity is
     /// what its files may fill, its <see cref="DiscAllocation.ReservedBytes"/> the
     /// room kept. Room for more than half a disc is not kept: the burn leaves out
     /// what does not fit.
     /// </summary>
     private IReadOnlyList<DiscAllocation> PackKeepingRoom(
-        IReadOnlyList<ScannedFile> files, long firstCapacity, long freshCapacity, BackupJob job, int? backupSetId,
-        int filesAdded)
+        IReadOnlyList<ScannedFile> files, long firstCapacity, long freshCapacity, BackupJob job, int? backupSetId)
     {
-        var (everyDisc, lastDisc) = RoomKept(job, backupSetId, filesAdded, freshCapacity);
+        var (everyDisc, lastDisc) = RoomKept(job, backupSetId, files, freshCapacity);
 
         // An open disc's first slot is appended to, without the identity and the
         // software (they go on fresh discs only): no room is kept for them there.
@@ -1935,15 +1935,17 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <paramref name="job"/> burns beside the files: on every one (its identity,
     /// a sector; the software and the restore script, when wanted), and on the
     /// last more (the catalog, estimated for the set <paramref name="backupSetId"/>
-    /// and a run adding <paramref name="filesAdded"/> files). Room for more than
-    /// half a disc is not kept: the burn leaves out what does not fit.
+    /// and the records of <paramref name="recorded"/>, the files the run burns).
+    /// Room for more than half a disc is not kept: the burn leaves out what does
+    /// not fit.
     /// </summary>
-    private (long EveryDisc, long LastDisc) RoomKept(BackupJob job, int? backupSetId, int filesAdded, long freshCapacity)
+    private (long EveryDisc, long LastDisc) RoomKept(
+        BackupJob job, int? backupSetId, IEnumerable<ScannedFile> recorded, long freshCapacity)
     {
         long everyDisc = IdentityRoom
             + (job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0)
             + (job.IncludeRestoreScriptOnDisc ? RestoreScript.Value.Length : 0);
-        long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, filesAdded) : 0;
+        long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, recorded) : 0;
         if (everyDisc * 2 > freshCapacity)
             everyDisc = 0;
         if ((everyDisc + lastDisc) * 2 > freshCapacity)
@@ -1963,13 +1965,29 @@ public class BackupOrchestrator : IBackupOrchestrator
 
     /// <summary>
     /// A generous estimate of the catalog's size on a run's last disc: the set's
-    /// history now (none for a new set), an eighth more, and a kilobyte for each
-    /// of the <paramref name="filesAdded"/> files the run records.
+    /// history now (none for a new set), an eighth more, 256 KB, and the record
+    /// of each of the files <paramref name="recorded"/> the run burns.
     /// </summary>
-    private long CatalogBytesEstimate(int? backupSetId, int filesAdded)
+    private long CatalogBytesEstimate(int? backupSetId, IEnumerable<ScannedFile> recorded)
     {
         long history = backupSetId is int id ? _catalog.GetSetHistorySizeBytes(id) : 0;
-        return history + history / 8 + filesAdded * 1024L + 256 * 1024;
+        return history + history / 8 + recorded.Sum(f => RecordBytesEstimate(f.FullPath)) + 256 * 1024;
+    }
+
+    /// <summary>
+    /// A generous estimate of what the record of the file at
+    /// <paramref name="sourcePath"/> adds to a catalog. Its source path is kept in
+    /// the row and in four indexes (their interior pages too), its disc path,
+    /// about as long, in the row, and its hash in the row and an index, beside
+    /// fixed fields and keys: measured, about 7.5 bytes a byte of path and 115
+    /// more; 9 and 400 are kept. A path longer than an index keeps on its page
+    /// (SQLite keeps about 1,000 bytes of a key there, at the 4 KB page) takes an
+    /// overflow page in each of the four.
+    /// </summary>
+    private static long RecordBytesEstimate(string sourcePath)
+    {
+        long path = Encoding.UTF8.GetByteCount(sourcePath);
+        return 9 * path + 400 + (path > 900 ? 4 * 4096 : 0);
     }
 
     /// <summary>The bytes of the files under <paramref name="directory"/>.</summary>

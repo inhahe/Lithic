@@ -2711,8 +2711,13 @@ in the drive, and the others fail with the reason.
 - The plan keeps room for what is burned beside the files
   (`DiscAllocation.ReservedBytes`, out of the disc's capacity, never on top of
   it): the software on every disc, the catalog on the last (`PackKeepingRoom`:
-  the set's history now, an eighth more, and a kilobyte per file the run adds),
-  the re-plan after a disc that held less than it claimed included. A file that
+  the set's history now, an eighth more, 256 KB, and each file the run adds by
+  its path, `RecordBytesEstimate`: a path is kept in the row and four indexes,
+  and past about 1,000 bytes takes an overflow page in each; measured over
+  catalogs of 167- to 1,348-byte paths, 9 bytes a byte of path and 400 more
+  keep 1.3 to 1.5 times what the catalog takes), the re-plan after a disc that
+  held less than it claimed included, and a disc past the plan
+  (`ExtraDiscCapacity`, out of what the disc really holds). A file that
   fits a disc whole only without the catalog stays whole. A catalog with no room
   left on the run's last disc (what the plan kept, and no more than the disc settled on
   holds) is left out, and reported as a failed item once the disc is recorded

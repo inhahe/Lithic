@@ -2244,6 +2244,37 @@ await runner.Run("an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog", 
     ws.Assert(Extra(10_000_000, null, 3_300_000) == 6_700_000, "a fresh disc keeps it of its own capacity");
 });
 
+await runner.Run("the-catalogs-room-covers-records-of-long-paths", async ws =>
+{
+    // Sets of files deep in folders named in more than ASCII, each backed up
+    // with the catalog: the room kept for the catalog holds the one burned, and
+    // not twice over. The deepest's paths pass what an index keeps of a key on
+    // its page.
+    var burner = ws.NewBurner();
+    var orchestrator = ws.BuildOrchestrator(burner);
+    var estimate = typeof(BackupOrchestrator).GetMethod("CatalogBytesEstimate",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+    int shelfDisc = 0;
+    foreach (var (tag, folders, count) in new[] { ("lp", 5, 2000), ("lq", 30, 300) })
+    {
+        string deep = string.Join("/", Enumerable.Range(0, folders).Select(i => $"Ünïcødé-földer-{i}-ßßßßßßßß"));
+        var srcs = ws.MakeTree([.. Enumerable.Range(0, count).Select(i => ($"{tag}/{deep}/fïle-{i:D4}.txt", 64))]);
+        var files = srcs.Select(p => new ScannedFile { FullPath = p, SizeBytes = 64, LastWriteUtc = DateTime.UtcNow }).ToList();
+        long kept = (long)estimate.Invoke(orchestrator, [null, files])!;
+        burner.InsertBlankDisc(Workspace.RecorderId);
+        var (_, result) = await ws.Backup(srcs, burner: burner, capacityBytes: 100_000_000, includeCatalog: true);
+        shelfDisc += result.DiscsWritten;
+        string? catalog = Workspace.CatalogOn(burner, shelfDisc, "Disc-001");
+        long burned = catalog is null ? 0 : new FileInfo(catalog).Length;
+        int pathBytes = System.Text.Encoding.UTF8.GetByteCount(srcs[0]);
+        Console.WriteLine($"  [room] {count:N0} paths of {pathBytes:N0} bytes: kept {kept:N0} bytes for a {burned:N0}-byte catalog");
+        ws.Assert(result.Success && burned > 0,
+            $"{tag}: the catalog is burned ({string.Join("; ", result.FailedFiles.Select(f => f.Error))})");
+        ws.Assert(burned <= kept && kept <= 2 * burned,
+            $"{tag}: the room kept, {kept:N0} bytes, holds the {burned:N0}-byte catalog, and not twice over (paths of {pathBytes:N0} bytes)");
+    }
+});
+
 static bool SameBytes(string path, byte[] bytes) =>
     File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes);
 
