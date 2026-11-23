@@ -303,10 +303,20 @@ public class Imapi2DiscBurner : IDiscBurner
                 }
             }
 
-            // 8. Optional post-burn read-back verification.
+            // 8. Optional post-burn read-back verification, of a session already
+            //    written: a cancel ends only the read-back, so the caller records
+            //    the disc (unverified) before it stops. Thrown here, the session
+            //    would be on the disc and in no record, and the next append would
+            //    meet its paths.
             if (options.VerifyAfterBurn)
             {
-                VerifyBurnedDisc(recorder, items, totalBytes, stopwatch, progress, ct);
+                try
+                {
+                    VerifyBurnedDisc(recorder, items, totalBytes, stopwatch, progress, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                }
             }
 
             // 9. Report final progress.

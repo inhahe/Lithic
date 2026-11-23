@@ -2602,7 +2602,9 @@ let-go.
 **The disc each burn goes on** is settled before the disc is staged, from what
 is planned for it, so that a wait for a blank disc holds no source file
 (in-place staging locks each file it stages until the burn), and checked again
-once it is staged. A backup's first disc appends a session to the disc in the
+once it is staged, before the software and the catalog, which go by it: the
+disc settled on is then read once, for its type in the records and its room for
+the catalog. A backup's first disc appends a session to the disc in the
 drive when that disc is open (multisession) and has room for it, the room kept
 for the catalog included (`DiscSessionStrategy.DecideAsync`, given the bytes).
 Every other disc must be fresh: a backup's later discs (the plan fills each),
@@ -2622,6 +2624,12 @@ standing alone with a taskbar button; with the simulated burner on, its OK
 inserts a blank simulated disc. Without a request a backup burns on whatever is
 in the drive, and the others fail with the reason.
 
+- Once a disc is burned it is recorded, a cancel notwithstanding: written and
+  unrecorded, the next run would append the same paths to it. A cancel during
+  the read-back after the write ends only the read-back (both burners), and the
+  disc is recorded unverified before the run stops.
+- A run stages in a folder of its own (set, run, disc number): another set's
+  run may stage a disc of the same number meanwhile.
 - The disc in the drive is never erased: nothing says which disc it is, and
   the records of the files on it would point at nothing. Nothing in the app
   erases a disc; `RewriteCount` stays in the schema for the catalogs that have
@@ -2651,10 +2659,16 @@ in the drive, and the others fail with the reason.
   the set's history now, an eighth more, and a kilobyte per file the run adds),
   the re-plan after a disc that held less than it claimed included. A file that
   fits a disc whole only without the catalog stays whole. A catalog with no room
-  left on the run's last disc (what the plan kept, and no more than the disc in
-  the drive holds) is left out, and reported as a failed item; so is a run none
-  of whose discs got it, its last planned disc's files all dropping out at
-  staging. This computer's catalog has it all.
+  left on the run's last disc (what the plan kept, and no more than the disc settled on
+  holds) is left out, and reported as a failed item once the disc is recorded
+  (a disc re-planned may carry it after all); so is a run none of whose discs
+  got it, its last planned disc's files all dropping out at staging. This
+  computer's catalog has it all. The software goes on fresh discs only: an
+  appended session would meet its paths on the disc's earlier one.
+- A disc record's `Capacity` is what the disc holds, as a fresh disc for the
+  set is planned (the fresh capacity, or less after one held less than it
+  claimed): never what its files could fill, nor an appended session's share.
+  `FreshDiscCapacity` reads it back.
 - A disc the run opens beyond its plan (to finish a split, or for files put
   off) holds a fresh disc's worth.
 - Discs are numbered by those burned. A planned disc whose files all dropped
@@ -2663,8 +2677,10 @@ in the drive, and the others fail with the reason.
   placed (or failed) there, never again where it was planned. The catalog goes
   on the last disc burned: nothing carried on or put off, and nothing left of
   the later discs' plans still to burn (there, and for a consolidation
-  unchanged). It is named by its disc (`LithicBackup-Catalog-Disc-007.db`): a
-  session appended to an open disc must not meet an earlier session's copy.
+  unchanged). It is named by its disc and the run's UTC time
+  (`LithicBackup-Catalog-Disc-007-20261123T221500123Z.db`): a session appended
+  to an open disc, the set's or another set's, must not meet an earlier
+  session's copy.
 - The catalog on a disc knows the disc it is on. Exported while the disc is
   staged, it is given the disc's own records before the burn
   (`ICatalogRepository.OpenHistorySnapshot`, an `IHistorySnapshot`), by the
@@ -2695,13 +2711,17 @@ what was retired, and what the retired discs still hold, is said nowhere else.
   holds a file's latest version (its record, or a split chunk of it) whose
   source no longer holds it, by size and time (`Staying`: changed or gone). The
   open discs, those backups append sessions to, retire all together, when none
-  is pinned (see below); a closed disc retires when not pinned and its latest
-  versions fill at most half of it. A fuller closed disc stays: moving it
+  is pinned (see below) and their latest versions take fewer fresh discs than
+  they are; a closed disc retires when not pinned and its latest versions fill
+  at most half of it. A fuller closed disc stays: moving it
   would cost about the disc it frees. `ToMove` is the latest versions on the
   discs to retire, and, whatever retires, each whose copy is on a disc no
   longer in use (marked bad, its replacement never made) while its source
   still holds it (`Rescued`); `Worthwhile`, whether the discs to retire
-  outnumber the fresh discs the move takes, or anything is rescued. A consolidation interrupted part-way leaves its fresh discs,
+  outnumber the fresh discs the move takes. A rescue alone is not offered after
+  a backup: judged by size and time, it may never succeed (a source rewritten
+  in place), and would be offered after every one; "Consolidate Discs..." does
+  it. A consolidation interrupted part-way leaves its fresh discs,
   full and closed: the next one moves only what is left.
 - It re-burns each version to move from its source, confirmed by the copy's
   hash as it is staged; one whose copy turns out not to be its version, or
@@ -2765,8 +2785,13 @@ a-consolidation-puts-the-catalog-where-it-ends,
 a-run-says-when-no-disc-got-the-catalog,
 a-re-plan-after-a-short-disc-keeps-room-for-the-catalog,
 a-consolidation-rescues-what-is-only-on-a-bad-disc,
-the-catalog-fits-the-disc-in-the-drive, and
-a-plan-keeps-the-catalogs-room-within-the-disc.
+the-catalog-fits-the-disc-in-the-drive,
+a-plan-keeps-the-catalogs-room-within-the-disc,
+a-cancel-after-the-write-still-records-the-disc,
+another-sets-session-does-not-meet-this-ones-catalog,
+full-open-discs-are-not-moved-for-nothing,
+the-software-goes-only-on-a-fresh-disc, and
+an-open-disc-without-room-for-the-catalog-is-not-packed-onto.
 
 ## Threading rules that bite
 

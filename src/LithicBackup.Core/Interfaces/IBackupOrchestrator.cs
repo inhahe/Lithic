@@ -205,10 +205,12 @@ public sealed class ConsolidationPlan
     public int DiscsNeeded => Burn.TotalDiscsRequired;
 
     /// <summary>
-    /// Whether consolidating would leave the set fewer discs in use than it has,
-    /// or re-burn a version whose only copy is on a bad disc.
+    /// Whether consolidating would leave the set fewer discs in use than it has.
+    /// A rescue alone does not make it so: judged by size and time, it may never
+    /// succeed (a source rewritten in place), and would be offered after every
+    /// backup; "Consolidate Discs..." does it on its own.
     /// </summary>
-    public bool Worthwhile => DiscsToRetire > DiscsNeeded || Rescued > 0;
+    public bool Worthwhile => DiscsToRetire > DiscsNeeded;
 }
 
 /// <summary>What a consolidation did.</summary>

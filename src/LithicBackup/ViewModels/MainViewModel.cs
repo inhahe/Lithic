@@ -5497,7 +5497,17 @@ public class MainViewModel : ViewModelBase
                 detail += $"\nKept: {result.OpenDiscsKept:N0} open disc(s) that hold no latest version, "
                     + "because another open disc does, and which of them share a physical disc is not recorded.";
             detail += $"\nDiscs in use now: {result.DiscsInUse:N0}";
-            progressVm.CompleteBurn(result.Burn.Success, "", before + detail, result.Burn.FailedFiles);
+            // After a backup, the panel reports the backup, which succeeded: the
+            // consolidation's failed items are told in its detail, not as the
+            // backup's.
+            if (before.Length > 0)
+            {
+                foreach (var failed in result.Burn.FailedFiles)
+                    detail += $"\nNot done: {failed.Path}: {failed.Error}";
+                progressVm.CompleteBurn(true, "", before + detail);
+            }
+            else
+                progressVm.CompleteBurn(result.Burn.Success, "", detail, result.Burn.FailedFiles);
             StatusText = result.Burn.Success ? "Consolidation completed." : "Consolidation completed with errors.";
             CrashLogger.Log(null,
                 $"GUI: consolidated \"{set.Name}\": {result.FilesMoved:N0} file(s) moved, "

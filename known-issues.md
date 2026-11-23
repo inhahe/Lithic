@@ -35,7 +35,11 @@ all together (design.md, "A disc set"): a set built from backups keeps every
 open disc while any holds a version that stays, a deleted file's for one, which
 in practice is nearly always. Separately, `DiscSessionStrategy` appends to
 whatever open disc with room is in the drive, without knowing whether it is one
-of the set's, or another set's.
+of the set's, or another set's. Appended to another set's disc, a session
+meets that set's paths when both back up the same source file (a disc path is
+the source's path and version, nothing of the set), and IMAPI refuses the
+duplicate name: the backup fails until a blank disc goes in. (The catalogs no
+longer collide: each is named by the run.)
 
 The fix is a physical disc identity. The likely shape: each session written
 carries a small identity file (set id and the disc's first record id); before

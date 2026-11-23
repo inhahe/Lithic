@@ -44,6 +44,9 @@ public class SimulatedDiscBurner : IDiscBurner
     /// <summary>Burns begun, failed ones included: what a drive would have spent a disc on each of.</summary>
     public int BurnsAttempted { get; private set; }
 
+    /// <summary>Called once a burn's session is on the disc, before its read-back: a test's moment to cancel.</summary>
+    public Action? OnSessionWritten { get; set; }
+
     /// <summary>Simulated media type reported by <see cref="GetMediaInfoAsync"/>.</summary>
     public MediaType SimulatedMediaType { get; set; } = MediaType.DVD;
 
@@ -346,39 +349,7 @@ public class SimulatedDiscBurner : IDiscBurner
         await File.WriteAllTextAsync(
             Path.Combine(discDir, "_manifest.json"), manifestJson, ct);
 
-        // Post-burn read-back verification — mirrors the real burner. The data
-        // was written to the shelf above; now read it back and confirm it
-        // matches the source.
-        if (options.VerifyAfterBurn)
-        {
-            // Failure injection: pretend the read-back found a mismatch.
-            if (SimulateVerifyFailure)
-            {
-                progress?.Report(new BurnProgress
-                {
-                    CurrentFile = "Verifying disc...",
-                    BytesWritten = totalBytes,
-                    TotalBytes = totalBytes,
-                    Percentage = 100,
-                    Elapsed = sw.Elapsed,
-                });
-                await Task.Delay(300, ct);
-                throw new BurnException(
-                    "Simulated post-burn verification failed: data mismatch on disc.");
-            }
-
-            // Real read-back is only meaningful when the shelf holds actual
-            // bytes. In metadata-only mode (StoreFileContents = false) the shelf
-            // files are tiny stubs, so a byte-for-byte check would always fail —
-            // skip it there.
-            if (StoreFileContents)
-            {
-                await BurnVerifier.VerifyAsync(
-                    items, discDir, totalBytes, sw, progress, ct);
-            }
-        }
-
-        // Simulated finalization.
+        // Simulated finalization: the session is closed, and on the disc.
         progress?.Report(new BurnProgress
         {
             CurrentFile = "Finalizing disc...",
@@ -395,6 +366,45 @@ public class SimulatedDiscBurner : IDiscBurner
         state.Closed = !options.Multisession;
         foreach (var item in items)
             state.PathsOnDisc.Add(item.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'));
+        OnSessionWritten?.Invoke();
+
+        // Post-burn read-back verification, as the real burner does it: of a
+        // session already written, so a cancel ends only the read-back.
+        if (options.VerifyAfterBurn)
+        {
+            try
+            {
+                // Failure injection: pretend the read-back found a mismatch.
+                if (SimulateVerifyFailure)
+                {
+                    progress?.Report(new BurnProgress
+                    {
+                        CurrentFile = "Verifying disc...",
+                        BytesWritten = totalBytes,
+                        TotalBytes = totalBytes,
+                        Percentage = 100,
+                        Elapsed = sw.Elapsed,
+                    });
+                    await Task.Delay(300, ct);
+                    throw new BurnException(
+                        "Simulated post-burn verification failed: data mismatch on disc.");
+                }
+
+                // Real read-back is only meaningful when the shelf holds actual
+                // bytes. In metadata-only mode (StoreFileContents = false) the
+                // shelf files are tiny stubs, so a byte-for-byte check would always
+                // fail: skipped there.
+                if (StoreFileContents)
+                {
+                    await BurnVerifier.VerifyAsync(
+                        items, discDir, totalBytes, sw, progress, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // Written, not read back: the caller records it, then stops.
+            }
+        }
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
