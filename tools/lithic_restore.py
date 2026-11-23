@@ -98,6 +98,8 @@ OPTIONS
 """
 
 import argparse
+import calendar
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -105,12 +107,10 @@ import json
 import ntpath
 import os
 import pathlib
-import errno
 import re
 import stat
 import sys
 import zipfile
-import zlib
 
 try:
     import sqlite3
@@ -364,9 +364,12 @@ def resolve_fileref(manifest_path, backup_dir, hash_index):
 
 
 def copy_file(src, dest):
+    """Copy src to dest, dated as src is (restored where it was, it is the file backed up, to the next backup)."""
     with open(src, "rb") as s, open(dest, "wb") as d:
         for chunk in iter(lambda: s.read(READ_CHUNK), b""):
             d.write(chunk)
+    st = os.stat(src)
+    os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 PART_SUFFIX = ".lithic-part"
@@ -600,7 +603,8 @@ def read_disc_catalog(path, include_prev):
             f"SELECT Id, Label, SequenceNumber, {physical} FROM Discs")}
         rows = [dict(r) for r in con.execute(
             "SELECT Id, DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, "
-            "IsFileRef, Version FROM Files WHERE IsDeleted = 0 ORDER BY Version DESC, Id DESC")]
+            "IsFileRef, Version, SourceLastWriteUtc FROM Files WHERE IsDeleted = 0 "
+            "ORDER BY Version DESC, Id DESC")]
         chunks = {}
         for r in con.execute(
                 "SELECT FileRecordId, DiscId, Sequence, Offset, Length, DiscFilename FROM FileChunks "
@@ -699,17 +703,13 @@ class DiscFinder:
             if found:
                 yield found
 
-    def locate(self, disc_path, disc_id, ask=True, choice=0):
+    def locate(self, disc_path, disc_id, ask=True):
         """
         The file disc_path on the disc disc_id names: among the roots given, the
-        choice-th that holds it (or the last, if fewer do); or, with ask (and
-        unless told not to ask), on a disc asked for; None if not found.
+        likeliest that holds it; or, with ask (and unless told not to ask), on a
+        disc asked for; None if not found.
         """
-        found = None
-        for n, candidate in enumerate(self.locate_all(disc_path, disc_id)):
-            found = candidate
-            if n == choice:
-                break
+        found = next(self.locate_all(disc_path, disc_id), None)
         if found:
             return found
         disc = self.discs.get(disc_id, {})
@@ -763,12 +763,18 @@ def restore_version(rec, chunks, finder, by_hash, dest_path):
     damaged = beside(dest_path, DAMAGED_SUFFIX)
     unusable, not_found, missing = None, None, []
 
-    def attempt(copy, choice, ask):
+    written_at = utc_timestamp(rec.get("SourceLastWriteUtc"))
+
+    def attempt(copy, sources, ask):
         label = finder.discs.get(copy["DiscId"], {}).get("Label") or f"disc {copy['DiscId']}"
 
         def write(tmp):
-            reason = restore_disc_record(copy, chunks, finder, tmp, ask, choice)
-            if reason is None and want and sha256_file(tmp) != want:
+            out = Destination(tmp)
+            try:
+                reason = restore_disc_record(copy, chunks, finder, out, ask, sources)
+            finally:
+                out.close()
+            if reason is None and want and (out.digest() or sha256_file(tmp)) != want:
                 note = ""
                 if damaged:
                     try:
@@ -778,11 +784,17 @@ def restore_version(rec, chunks, finder, by_hash, dest_path):
                     except OSError:
                         pass
                 return f"its copy on {label} is not the content backed up (its hash differs){note}"
+            if reason is None and written_at is not None:
+                # Dated as its source was: restored where it was, it is the file
+                # backed up, not one changed since, to the next backup.
+                os.utime(tmp, (written_at, written_at))
             return reason
 
         try:
             return restore_to(dest_path, write)
-        except (OSError, zipfile.BadZipFile, EOFError, zlib.error) as ex:
+        except DestinationError:
+            raise
+        except Exception as ex:  # noqa: BLE001 - a copy that cannot be read: try the next
             if destination_error(ex, dest_path):
                 raise
             return f"its copy on {label} cannot be read ({ex})"
@@ -797,40 +809,46 @@ def restore_version(rec, chunks, finder, by_hash, dest_path):
             unusable = why
 
     def attempts():
-        """Each copy on each root given that holds it (its every chunk, for a split one), found as tried."""
+        """
+        Each copy, with the paths of its file (its every chunk, for a split one)
+        on each root given that holds them, found once, as the copy is reached:
+        the k-th try takes each from the k-th root holding it.
+        """
         for copy in copies:
-            paths = ([p["DiscFilename"], p["DiscId"]] for p in chunks.get(copy["Id"], [])) if copy["IsSplit"] \
-                else iter([[copy["DiscPath"], copy["DiscId"]]])
-            # As many tries as the root most chunks are on: the k-th takes
-            # each chunk from the k-th root holding it.
-            held = [sum(1 for _ in finder.locate_all(*p)) for p in paths]
-            if not held:  # a split copy without its chunks recorded: it says so
-                yield copy, 0
+            paths = [(p["DiscFilename"], p["DiscId"]) for p in chunks.get(copy["Id"], [])] if copy["IsSplit"] \
+                else [(copy["DiscPath"], copy["DiscId"])]
+            if not paths:  # a split copy without its chunks recorded: it says so
+                yield copy, None
                 continue
-            if min(held) == 0:
+            holders = [list(finder.locate_all(*p)) for p in paths]
+            if not all(holders):
                 what = "a chunk of it" if copy["IsSplit"] else copy["DiscPath"]
                 tried(copy, NotGiven(f"{what} is on a disc not given"))
                 continue
-            for choice in range(max(held)):
-                yield copy, choice
+            for k in range(max(len(h) for h in holders)):
+                yield copy, [h[min(k, len(h) - 1)] for h in holders]
 
     why = "not restored"
-    for copy, choice in attempts():
-        why = attempt(copy, choice, ask=False)
+    for copy, sources in attempts():
+        why = attempt(copy, sources, ask=False)
         if why is None:
             break
         tried(copy, why)
     else:
         for copy in missing if finder.interactive else []:
-            why = attempt(copy, 0, ask=True)
+            why = attempt(copy, None, ask=True)
             if why is None:
                 break
             tried(copy, why)
     if why is None:
         # Restored: a damaged copy kept before (this run's or an earlier one's,
-        # the name saying whose) has no more use.
+        # the name saying whose) has no more use; the file is restored whether
+        # or not it can go now.
         if damaged:
-            remove_file(damaged)
+            try:
+                remove_file(damaged)
+            except OSError:
+                pass
         return None
     # A copy found but unusable says more than one not found.
     return unusable or not_found or why
@@ -851,52 +869,103 @@ def destination_error(ex, dest_path):
                for name in (ex.filename, getattr(ex, "filename2", None)))
 
 
-def restore_disc_record(rec, chunks, finder, dest_path, ask, choice=0):
+class DestinationError(Exception):
+    """Writing a restored file failed: the destination's doing (full, gone, refused), not the copy's."""
+
+
+class Destination:
     """
-    Write the content of rec, a plain, zipped or split copy, to dest_path, its
-    file (each chunk) from the choice-th root given that holds it, or the last
-    if fewer do; returns None, or why it could not (a NotGiven when its disc is
-    not given). With ask, a disc not given is asked for.
+    A restored file being written, hashed as it goes while what is written
+    comes in order (a split file's chunks, offset by offset); a failure to
+    write raises DestinationError, whatever the error says of its file.
+    """
+
+    def __init__(self, path):
+        try:
+            self._file = open(path, "wb")
+        except OSError as ex:
+            raise DestinationError(str(ex)) from ex
+        self._hash = hashlib.sha256()
+        self._at = 0
+        self._in_order = True
+
+    def seek(self, offset):
+        self._in_order = self._in_order and offset == self._at
+        self._file.seek(offset)
+        self._at = offset
+
+    def write(self, block):
+        try:
+            self._file.write(block)
+        except OSError as ex:
+            raise DestinationError(str(ex)) from ex
+        if self._in_order:
+            self._hash.update(block)
+        self._at += len(block)
+
+    def close(self):
+        try:
+            self._file.close()
+        except OSError as ex:
+            raise DestinationError(str(ex)) from ex
+
+    def digest(self):
+        """The hash of what was written, or None if it came out of order (to be read back)."""
+        return self._hash.hexdigest() if self._in_order else None
+
+
+def restore_disc_record(rec, chunks, finder, out, ask, sources=None):
+    """
+    Write the content of rec, a plain, zipped or split copy, to out (a
+    Destination), its file, or each chunk, from sources (the paths found for
+    them, in order) or, with none, as found; returns None, or why it could not
+    (a NotGiven when its disc is not given). With ask, a disc not given is
+    asked for.
     """
     if rec["IsSplit"]:
         parts = chunks.get(rec["Id"], [])
         if not parts:
             return "its chunks are not recorded"
-        # Without asking, every chunk is there or none is read. Asking, each is
-        # found as it is read: one drive may take each disc in turn.
-        if not ask:
-            for part in parts:
-                if finder.locate(part["DiscFilename"], part["DiscId"], ask=False) is None:
-                    return NotGiven(f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given")
-        with open(dest_path, "wb") as out:
-            for part in parts:
-                src = finder.locate(part["DiscFilename"], part["DiscId"], ask, choice)
-                if src is None:
-                    return NotGiven(f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given")
-                out.seek(part["Offset"])
-                with open(src, "rb") as f:
-                    remaining = part["Length"]
-                    while remaining > 0:
-                        block = f.read(min(READ_CHUNK, remaining))
-                        if not block:
-                            return f"chunk {part['Sequence']} is shorter than recorded"
-                        out.write(block)
-                        remaining -= len(block)
+        # Asking, each chunk is found as it is read: one drive may take each
+        # disc in turn.
+        for n, part in enumerate(parts):
+            src = sources[n] if sources else finder.locate(part["DiscFilename"], part["DiscId"], ask)
+            if src is None:
+                return NotGiven(f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given")
+            out.seek(part["Offset"])
+            with open(src, "rb") as f:
+                remaining = part["Length"]
+                while remaining > 0:
+                    block = f.read(min(READ_CHUNK, remaining))
+                    if not block:
+                        return f"chunk {part['Sequence']} is shorter than recorded"
+                    out.write(block)
+                    remaining -= len(block)
         return None
-    src = finder.locate(rec["DiscPath"], rec["DiscId"], ask, choice)
+    src = sources[0] if sources else finder.locate(rec["DiscPath"], rec["DiscId"], ask)
     if src is None:
         return NotGiven(f"{rec['DiscPath']} is on a disc not given")
-    if rec["IsZipped"]:
-        with zipfile.ZipFile(src) as z:
-            names = z.namelist()
+    with (zipfile.ZipFile(src) if rec["IsZipped"] else open(src, "rb")) as opened:
+        if rec["IsZipped"]:
+            names = opened.namelist()
             if len(names) != 1:
                 return f"{rec['DiscPath']} holds {len(names)} entries, not one"
-            with z.open(names[0]) as s, open(dest_path, "wb") as d:
-                for block in iter(lambda: s.read(READ_CHUNK), b""):
-                    d.write(block)
-        return None
-    copy_file(src, dest_path)
+            reader = opened.open(names[0])
+        else:
+            reader = opened
+        with reader:
+            for block in iter(lambda: reader.read(READ_CHUNK), b""):
+                out.write(block)
     return None
+
+
+def utc_timestamp(text):
+    """The POSIX time of a catalog's UTC time (2026-11-23T18:10:48.6620000Z), or None."""
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?", text or "")
+    if not m:
+        return None
+    whole = calendar.timegm(tuple(int(g) for g in m.groups()[:6]) + (0, 0, 0))
+    return whole + (int(m.group(7)) / 10 ** len(m.group(7)) if m.group(7) else 0)
 
 
 def catalog_set(path):

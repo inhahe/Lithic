@@ -1,5 +1,41 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: files restored in the app were dated the moment of the restore (seen and fixed 2026-11-23)
+
+Found by the Opus review (xhigh) of ed414c1..5662628, which made restores write
+each file fresh (5662628): `File.Copy` had kept the source's last-write time,
+and nothing set it on the new file, so a file restored where it was looked
+changed to the next backup, which backed it up again, and every file lost its
+date. Restored files are dated as their sources were when backed up (the
+catalog's `SourceLastWriteUtc`; the catalog-free restore takes a plain file's
+own date), the script's too, in both its modes (an assertion each in the
+in-app, disc-set and directory-backup restore cases).
+
+Also from that review:
+
+- `File.Replace` refused a read-only file at the destination, as every file an
+  earlier build restored off a disc is; it is made writable first.
+- An earlier restore's `name.lithic-damaged` that could not be removed (open in
+  an editor) made a restored file count as failed.
+- A split file whose chunks did not cover it end to end, recorded without a
+  hash, was put in place with zeros where its chunks were missing
+  (a-split-file-whose-chunks-are-not-all-recorded-is-not-restored).
+- A split file's temporary file was left when it could not be made (a full
+  destination); a long name's took a new name each time, so a killed restore's
+  was never found (the long-names case).
+- A held file's failure judged early, whose try fell due while the run went on,
+  left the try due, to be run straight after the run; it is put off by its
+  delay (D14).
+- The script let errors other than an OSError or a bad zip, reading a copy,
+  stop the file rather than try the next copy (an unsupported compression
+  method, say); and blamed a failed write that names no file (a drive pulled
+  out) on the copy (a-write-error-is-the-destinations).
+- Plain files in the catalog-free restore, with no hash to check, were hashed
+  all the same; the script read each restored file back to hash it, and
+  searched the roots again for every try. Neither does now.
+- Dismissed: trying every mix of roots for a split copy's chunks. With no
+  per-chunk hash, the tries grow as the roots to the power of the chunks.
+
 ## FIXED: files restored in the app came out read-only, and the catalog-free restore wrote unchecked over the destination (seen and fixed 2026-11-23)
 
 Found by the Opus review (xhigh) of c84187c..ed414c1, with the fixes to its

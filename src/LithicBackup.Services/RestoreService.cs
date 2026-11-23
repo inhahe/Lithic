@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text.Json;
 using LithicBackup.Core;
 using LithicBackup.Core.Exceptions;
@@ -262,7 +261,7 @@ public class RestoreService : IRestoreService
                     string root = discRoot;
                     // A .fileref stores no bytes: its content is a plain copy
                     // elsewhere in the tree, found through the catalog by hash.
-                    await RestoredFiles.RestoreVerifiedAsync(destPath, record.Hash ?? "", temp =>
+                    await RestoredFiles.RestoreVerifiedAsync(destPath, record.Hash ?? "", record.SourceLastWriteUtc, temp =>
                         record.IsZipped ? UnzipFileAsync(Path.Combine(root, record.DiscPath), temp, ct)
                         : record.IsFileRef ? RestoreFileRefAsync(disc.BackupSetId, record.Hash!, root, temp, ct)
                         : record.IsDeduped ? ReassembleDedupAsync(Path.Combine(root, record.DiscPath), Path.Combine(root, "_blocks"), temp, ct)
@@ -536,46 +535,22 @@ public class RestoreService : IRestoreService
     private static bool HashEquals(string a, string b) =>
         string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    private static async Task<string> HashStreamsAsync(
-        IEnumerable<string> filePaths, CancellationToken ct)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[1 << 20];
-        foreach (var path in filePaths)
-        {
-            ct.ThrowIfCancellationRequested();
-            await using var s = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.Read, buffer.Length, useAsync: true);
-            int read;
-            while ((read = await s.ReadAsync(buffer, ct)) > 0)
-                hash.AppendData(buffer, 0, read);
-        }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
-    }
-
     private static Task<string> HashSplitAsync(
         IReadOnlyList<FileChunk> chunks, string discRoot, CancellationToken ct) =>
-        HashStreamsAsync(
-            chunks.OrderBy(c => c.Sequence).Select(c => Path.Combine(discRoot, c.DiscFilename)), ct);
+        RestoredFiles.HashStreamsAsync(chunks.OrderBy(c => c.Sequence)
+            .Select(c => (Func<Stream>)(() => RestoredFiles.OpenRead(Path.Combine(discRoot, c.DiscFilename)))), ct);
 
     private static Task<string> HashDedupAsync(
         DedupManifest manifest, string blockStore, CancellationToken ct) =>
-        HashStreamsAsync(
-            manifest.BlockHashes.Select(bh => Path.Combine(blockStore, bh + ".blk")), ct);
+        RestoredFiles.HashStreamsAsync(manifest.BlockHashes
+            .Select(bh => (Func<Stream>)(() => RestoredFiles.OpenRead(Path.Combine(blockStore, bh + ".blk")))), ct);
 
     private static async Task<string> HashZipEntryAsync(string zipPath, CancellationToken ct)
     {
         using var archive = ZipFile.OpenRead(zipPath);
         if (archive.Entries.Count == 0)
             throw new InvalidOperationException("Zip archive is empty.");
-
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[1 << 20];
-        await using var s = archive.Entries[0].Open();
-        int read;
-        while ((read = await s.ReadAsync(buffer, ct)) > 0)
-            hash.AppendData(buffer, 0, read);
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        return await RestoredFiles.HashStreamsAsync([archive.Entries[0].Open], ct);
     }
 
     /// <summary>
@@ -584,9 +559,11 @@ public class RestoreService : IRestoreService
     /// chunk is written at its recorded byte offset, so cross-disc files reassemble
     /// correctly regardless of the order discs are inserted. Each file is written
     /// to a temporary file, and moved to its name once whole and checked
-    /// (<see cref="MoveIntoPlaceIfRightAsync"/>); one not moved is deleted however
-    /// the restore ends, a cancel included. Returns the number of split files
-    /// fully restored and their total bytes.
+    /// (<see cref="RestoredFiles.MoveIntoPlaceIfRightAsync"/>); one not moved is
+    /// deleted however the restore ends, a cancel included. One whose chunks do
+    /// not cover it end to end is not restored: what they leave out would be put
+    /// in place as zeros. Returns the number of split files fully restored and
+    /// their total bytes.
     /// </summary>
     private async Task<(int Files, long Bytes)> RestoreSplitFilesAsync(
         IReadOnlyList<RestorableFile> splitFiles,
@@ -624,8 +601,18 @@ public class RestoreService : IRestoreService
                     continue;
                 }
 
+                if (!CoversWhole(sf.Chunks, record.SizeBytes))
+                {
+                    errors.Add($"Failed to restore '{record.SourcePath}': its chunks are not all recorded.");
+                    failedRecordIds.Add(record.Id);
+                    continue;
+                }
+
+                // Its temporary file is the finally's to delete from here on,
+                // made or not.
                 string destPath = Path.Combine(destRoot, relative);
                 string temp = RestoredFiles.TemporaryPath(destPath);
+                targets[record.Id] = (temp, destPath);
                 try
                 {
                     string? destDir = Path.GetDirectoryName(destPath);
@@ -642,8 +629,6 @@ public class RestoreService : IRestoreService
                     failedRecordIds.Add(record.Id);
                     continue;
                 }
-
-                targets[record.Id] = (temp, destPath);
                 foreach (var chunk in sf.Chunks)
                 {
                     if (!chunksByDisc.TryGetValue(chunk.DiscId, out var list))
@@ -702,8 +687,7 @@ public class RestoreService : IRestoreService
                 foreach (var (recordId, chunk) in placements)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (!targets.TryGetValue(recordId, out var target))
-                        continue;
+                    var target = targets[recordId];
                     string chunkPath = Path.Combine(discRoot, chunk.DiscFilename);
                     try
                     {
@@ -734,7 +718,8 @@ public class RestoreService : IRestoreService
                 try
                 {
                     // Written at offsets, in any order: hashed once whole.
-                    await RestoredFiles.MoveIntoPlaceIfRightAsync(target.Temp, target.Final, sf.Record.Hash ?? "", null, ct);
+                    await RestoredFiles.MoveIntoPlaceIfRightAsync(
+                        target.Temp, target.Final, sf.Record.Hash ?? "", null, sf.Record.SourceLastWriteUtc, ct);
                     filesRestored++;
                     bytesRestored += sf.Record.SizeBytes;
                 }
@@ -750,6 +735,22 @@ public class RestoreService : IRestoreService
             foreach (var (temp, _) in targets.Values)
                 RestoredFiles.DeleteTemporary(temp);
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="chunks"/> cover a file of <paramref name="size"/>
+    /// bytes end to end, none overlapping another.
+    /// </summary>
+    private static bool CoversWhole(IReadOnlyList<FileChunk> chunks, long size)
+    {
+        long next = 0;
+        foreach (var chunk in chunks.OrderBy(c => c.Offset))
+        {
+            if (chunk.Offset != next || chunk.Length <= 0)
+                return false;
+            next += chunk.Length;
+        }
+        return next == size && (size > 0 || chunks.Count == 0);
     }
 
     /// <summary>Reassemble the .dedup file at <paramref name="manifestPath"/>; returns the hash of what was written.</summary>

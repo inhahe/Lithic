@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text.Json;
 using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
@@ -86,13 +85,14 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
                 switch (item.Kind)
                 {
                     case ItemKind.Plain:
-                        await RestoredFiles.RestoreVerifiedAsync(destPath, "", temp =>
-                            RestoredFiles.WriteHashingAsync(temp, [() => RestoredFiles.OpenRead(item.SourceAbsPath)], ct), ct);
+                        await RestoredFiles.RestoreVerifiedAsync(destPath, "", File.GetLastWriteTimeUtc(item.SourceAbsPath),
+                            temp => RestoredFiles.WriteHashingAsync(
+                                temp, [() => RestoredFiles.OpenRead(item.SourceAbsPath)], ct, hashIt: false), ct);
                         break;
 
                     case ItemKind.Dedup:
                         var manifest = await RestoredFiles.ReadDedupManifestAsync(item.SourceAbsPath, ct);
-                        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.OriginalHash ?? "", temp =>
+                        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.OriginalHash ?? "", null, temp =>
                             RestoredFiles.ReassembleDedupAsync(manifest, blockStoreDir, temp, ct), ct);
                         break;
 
@@ -219,7 +219,7 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
         // Empty content needs no copy.
         if (EmptyContent.Is(manifest.Hash))
         {
-            await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash,
+            await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash, null,
                 temp => RestoredFiles.WriteHashingAsync(temp, [], ct), ct);
             return;
         }
@@ -250,7 +250,7 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
                 $"No plain copy found for referenced content {manifest.Hash} " +
                 $"(hint '{manifest.ContentPath}' missing or stale).");
 
-        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash ?? "", temp =>
+        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash ?? "", File.GetLastWriteTimeUtc(contentPath), temp =>
             RestoredFiles.WriteHashingAsync(temp, [() => RestoredFiles.OpenRead(contentPath)], ct), ct);
     }
 
@@ -284,7 +284,8 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
 
                 try
                 {
-                    string hash = ComputeFileHash(file.FullName, ct);
+                    ct.ThrowIfCancellationRequested();
+                    string hash = RestoredFiles.HashFile(file.FullName);
                     // First writer wins; any plain copy of the content suffices.
                     index.TryAdd(hash, file.FullName);
                 }
@@ -306,29 +307,13 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
             return false;
         try
         {
-            await using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                bufferSize: 81920, useAsync: true);
-            var hash = await SHA256.HashDataAsync(stream, ct);
             return string.Equals(
-                Convert.ToHexString(hash).ToLowerInvariant(),
-                expectedHash, StringComparison.OrdinalIgnoreCase);
+                await RestoredFiles.HashFileAsync(path, ct), expectedHash, StringComparison.OrdinalIgnoreCase);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
-    }
-
-    private static string ComputeFileHash(string path, CancellationToken ct)
-    {
-        using var stream = new FileStream(
-            path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 81920);
-        using var sha = SHA256.Create();
-        var hash = sha.ComputeHash(stream);
-        ct.ThrowIfCancellationRequested();
-        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     private static string StripSuffix(string path, string suffix)

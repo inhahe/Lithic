@@ -1916,6 +1916,8 @@ await runner.Run("the-restore-script-restores-a-disc-set", async ws =>
     ws.Assert(exit == 0, $"the script succeeds (exit {exit}): {said[..Math.Min(600, said.Length)]}");
     string Restored(string source) => Path.Combine(output, source[3..]);
     ws.Assert(SameBytes(Restored(ab[0]), aV2), "a restored as its second version");
+    ws.Assert(Math.Abs((File.GetLastWriteTimeUtc(Restored(ab[0])) - File.GetLastWriteTimeUtc(ab[0])).TotalMilliseconds) < 1,
+        $"dated as its source ({File.GetLastWriteTimeUtc(Restored(ab[0])):o}, source {File.GetLastWriteTimeUtc(ab[0]):o})");
     ws.Assert(SameBytes(Restored(ab[1]), File.ReadAllBytes(ab[1])), "b restored from its zip");
     ws.Assert(SameBytes(Restored(c[0]), File.ReadAllBytes(c[0])), "c restored from its chunks");
 });
@@ -2105,6 +2107,40 @@ await runner.Run("a-destination-error-is-not-blamed-on-the-copy", async ws =>
         $"the destination's error is said as it is (exit {exit}): {said[..Math.Min(800, said.Length)]}");
 });
 
+await runner.Run("a-write-error-is-the-destinations", async ws =>
+{
+    // Writing a's temporary file fails as a drive pulled out does: an I/O
+    // error that names no file. The script says so as it is, and does not take
+    // the copies for unreadable and read each in turn.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("we/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string copy = Path.Combine(ws.Dir, "disc copy");
+    CopyTreeAs(disc, copy);
+    string script = Path.Combine(disc, "lithic_restore.py");
+    string output = Path.Combine(ws.Dir, "script-restore");
+    string code = string.Join("\n",
+        "import builtins, errno, sys",
+        "real = builtins.open",
+        "class Failing:",
+        "    def __init__(self, f): self.f = f",
+        "    def write(self, b): raise OSError(errno.EIO, 'I/O error')",
+        "    def __getattr__(self, name): return getattr(self.f, name)",
+        "    def __enter__(self): return self",
+        "    def __exit__(self, *a): self.f.close()",
+        "def opener(file, mode='r', *a, **k):",
+        "    f = real(file, mode, *a, **k)",
+        "    return Failing(f) if 'w' in mode and str(file).endswith('.lithic-part') else f",
+        "builtins.open = opener",
+        "sys.argv = sys.argv[1:]",
+        "exec(compile(real(sys.argv[0], encoding='utf-8').read(), sys.argv[0], 'exec'))");
+    var (exit, said) = await Workspace.RunPythonAsync(["-c", code, script, copy, disc, "--map", $"C={output}", "--no-prompt"]);
+    ws.Assert(exit != 0 && !said.Contains("cannot be read", StringComparison.Ordinal)
+              && said.Contains("I/O error", StringComparison.Ordinal),
+        $"the write's error is said as it is (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
 await runner.Run("a-split-copys-chunk-is-taken-from-the-next-root", async ws =>
 {
     // big split across discs; given first, copies of the discs, one chunk
@@ -2146,21 +2182,62 @@ await runner.Run("an-in-app-restore-writes-over-a-stale-part-file-and-keeps-the-
     File.WriteAllText(restored, "the user's own a");
     var made = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
     File.SetCreationTimeUtc(restored, made);
+    // Read-only, as files earlier builds restored off a disc are.
+    File.SetAttributes(restored, FileAttributes.ReadOnly);
     File.WriteAllText(restored + ".lithic-part", "a killed restore's");
     File.SetAttributes(restored + ".lithic-part", FileAttributes.ReadOnly);
+    // An earlier restore's damaged copy, open in another program meanwhile.
+    File.WriteAllText(restored + ".lithic-damaged", "an earlier restore's");
     var labelToRoot = await ws.BuildLabelToRootAsync(burner);
     var restore = new RestoreService(ws.Catalog)
     {
         DiscInsertCallback = label => Task.FromResult(labelToRoot.TryGetValue(label, out var root) ? root : null),
     };
-    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
-        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [a[0][..1].ToUpperInvariant()] = output });
+    RestoreResult result;
+    using (new FileStream(restored + ".lithic-damaged", FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [a[0][..1].ToUpperInvariant()] = output });
+    }
     File.SetAttributes(onDisc, FileAttributes.Normal);
-    ws.Assert(result.Errors.Count == 0 && SameBytes(restored, File.ReadAllBytes(a[0])),
-        $"a restores ({string.Join("; ", result.Errors)})");
+    ws.Assert(result.Errors.Count == 0 && result.FilesRestored == 1 && SameBytes(restored, File.ReadAllBytes(a[0])),
+        $"a restores over a read-only file, its old damaged copy held open ({string.Join("; ", result.Errors)})");
     ws.Assert(File.GetCreationTimeUtc(restored) == made, $"over the file there in place (made {File.GetCreationTimeUtc(restored):u})");
     ws.Assert(!File.GetAttributes(restored).HasFlag(FileAttributes.ReadOnly), "not read-only");
+    var sourceWritten = File.GetLastWriteTimeUtc(a[0]);
+    ws.Assert(Math.Abs((File.GetLastWriteTimeUtc(restored) - sourceWritten).TotalMilliseconds) < 1,
+        $"dated as its source was ({File.GetLastWriteTimeUtc(restored):o}, source {sourceWritten:o})");
     ws.Assert(!File.Exists(restored + ".lithic-part"), "and the stale part file is gone");
+});
+
+await runner.Run("a-split-file-whose-chunks-are-not-all-recorded-is-not-restored", async ws =>
+{
+    // A split file, recorded without a hash (as a seed without hashing records
+    // it), lost one of its chunk records. The restore says so, and puts no
+    // zero-filled file at its name.
+    var burner = ws.NewBurner();
+    var big = ws.MakeTree(("nc/big.bin", 2_500_000));
+    await ws.Backup(big, burner: burner, capacityBytes: 1_000_000, allowSplitting: true);
+    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(
+        $"Data Source={Path.Combine(ws.SetsDir, $"set-{ws.BackupSetId}.db")};Pooling=False"))
+    {
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM FileChunks WHERE Sequence = (SELECT MAX(Sequence) FROM FileChunks); "
+            + "UPDATE Files SET Hash = '' WHERE IsSplit = 1;";
+        cmd.ExecuteNonQuery();
+    }
+    var labelToRoot = await ws.BuildLabelToRootAsync(burner);
+    var restore = new RestoreService(ws.Catalog)
+    {
+        DiscInsertCallback = label => Task.FromResult(labelToRoot.TryGetValue(label, out var root) ? root : null),
+    };
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [big[0][..1].ToUpperInvariant()] = output });
+    var left = Directory.Exists(output) ? Directory.GetFiles(output, "*", SearchOption.AllDirectories) : [];
+    ws.Assert(left.Length == 0 && result.Errors.Any(e => e.Contains("not all recorded", StringComparison.Ordinal)),
+        $"nothing is put in place, and it says why ({string.Join("; ", result.Errors)}; left {left.Length})");
 });
 
 await runner.Run("a-cancelled-in-app-restore-leaves-no-part-file", async ws =>
@@ -2202,12 +2279,20 @@ await runner.Run("a-cancelled-in-app-restore-leaves-no-part-file", async ws =>
 await runner.Run("two-split-files-of-long-names-restore-in-one-folder", async ws =>
 {
     // Two split files whose names are too long to take ".lithic-part", in one
-    // folder: each has a temporary file of its own, and both restore.
+    // folder: each has a temporary file of its own, and both restore. One's,
+    // left read-only by a killed restore, is found by the next and goes.
     var burner = ws.NewBurner();
     var srcs = ws.MakeTree(($"ln2/{new string('x', 246)}.bin", 1_500_000), ($"ln2/{new string('y', 246)}.bin", 1_500_000));
     await ws.Backup(srcs, burner: burner, capacityBytes: 1_000_000, allowSplitting: true);
+    var temporaryPath = typeof(RestoreService).Assembly.GetType("LithicBackup.Services.RestoredFiles")!
+        .GetMethod("TemporaryPath")!;
+    string stale = (string)temporaryPath.Invoke(null, [Path.Combine(ws.RestoreDir, srcs[0][3..])])!;
+    Directory.CreateDirectory(Path.GetDirectoryName(stale)!);
+    File.WriteAllText(stale, "a killed restore's");
+    File.SetAttributes(stale, FileAttributes.ReadOnly);
     var r = await ws.RestoreAndVerify(burner, srcs);
     ws.Assert(r.Mismatches == 0 && r.Restored == 2, $"both restore ({r.Restored} restored, {r.Mismatches} mismatches)");
+    ws.Assert(!File.Exists(stale), "and the killed restore's temporary file is gone");
 });
 
 await runner.Run("a-catalog-free-restore-replaces-no-file-with-a-damaged-copy", async ws =>
@@ -2259,6 +2344,22 @@ await runner.Run("a-copy-that-cannot-be-read-gives-way-to-the-next", async ws =>
     var (exit, said) = await Workspace.RunScriptAsync(script, copy, disc, "--map", $"C={output}", "--no-prompt");
     ws.Assert(exit == 0 && SameBytes(Path.Combine(output, a[0][3..]), File.ReadAllBytes(a[0])),
         $"a restores from the disc (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+
+    // A zip whose compression method the script has not (an error of another
+    // kind than a read's) gives way all the same.
+    string copyTwo = Path.Combine(ws.Dir, "disc copy two");
+    CopyTreeAs(disc, copyTwo);
+    string zipTwo = Directory.GetFiles(copyTwo, "*.zip", SearchOption.AllDirectories).Single();
+    byte[] zipped = File.ReadAllBytes(zipTwo);
+    int local = zipped.AsSpan().IndexOf(new byte[] { (byte)'P', (byte)'K', 3, 4 }),
+        central = zipped.AsSpan().IndexOf(new byte[] { (byte)'P', (byte)'K', 1, 2 });
+    zipped[local + 8] = 98; zipped[local + 9] = 0;
+    zipped[central + 10] = 98; zipped[central + 11] = 0;
+    File.WriteAllBytes(zipTwo, zipped);
+    string outputTwo = Path.Combine(ws.Dir, "script-restore-two");
+    (exit, said) = await Workspace.RunScriptAsync(script, copyTwo, disc, "--map", $"C={outputTwo}", "--no-prompt");
+    ws.Assert(exit == 0 && SameBytes(Path.Combine(outputTwo, a[0][3..]), File.ReadAllBytes(a[0])),
+        $"past a zip it cannot open, a restores from the disc (exit {exit}): {said[..Math.Min(800, said.Length)]}");
 
     string again = Path.Combine(ws.Dir, "script-restore-again");
     string restored = Path.Combine(again, a[0][3..]);
@@ -2437,6 +2538,8 @@ await runner.Run("the-restore-script-restores-a-directory-backup-without-sqlite"
     string backup = Path.Combine(ws.Dir, "directory backup");
     Directory.CreateDirectory(Path.Combine(backup, "C", "docs"));
     File.WriteAllText(Path.Combine(backup, "C", "docs", "f.txt"), "a directory backup's file");
+    var storedAt = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+    File.SetLastWriteTimeUtc(Path.Combine(backup, "C", "docs", "f.txt"), storedAt);
     string script = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "lithic_restore.py"));
     ws.Assert(File.Exists(script), $"set-up: the script is at {script}");
     string output = Path.Combine(ws.Dir, "script-restore");
@@ -2447,6 +2550,7 @@ await runner.Run("the-restore-script-restores-a-directory-backup-without-sqlite"
     var (exit, said) = await Workspace.RunPythonAsync(["-c", WithoutSqlite(backup, "--map", $"C={output}")]);
     ws.Assert(exit == 0 && File.ReadAllText(Path.Combine(output, "docs", "f.txt")) == "a directory backup's file",
         $"the directory backup restores (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    ws.Assert(File.GetLastWriteTimeUtc(Path.Combine(output, "docs", "f.txt")) == storedAt, "dated as the stored file");
 
     var burner = ws.NewBurner();
     await ws.Backup(ws.MakeTree(("nq/a.bin", 1000)), burner: burner, capacityBytes: 4_700_000, includeCatalog: true);
@@ -2943,6 +3047,9 @@ sealed class Workspace : IDisposable
 
     /// <summary>The case's own folder, for its scratch files (removed with it).</summary>
     public string Dir => _dir;
+
+    /// <summary>Where <see cref="RestoreAndVerify"/> restores to, each drive's files below it.</summary>
+    public string RestoreDir => _restoreDir;
 
     /// <summary>Where the catalog keeps each set's database (sets/set-{id}.db).</summary>
     public string SetsDir => Path.Combine(_dir, "sets");

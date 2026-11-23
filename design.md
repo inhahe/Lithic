@@ -2667,12 +2667,20 @@ that; a stale one, read-only as a copy off a disc is, cleared first), hashed as
 it is written (a split file's, written at offsets, read back once whole),
 checked against the recorded hash where there is one (none for a record seeded
 without hashing, nor for the catalog-free restore's plain files), and only then
-put there: over a file already there with `File.Replace`, which keeps its
-creation time, security and other streams. A wrong copy throws, never replacing
-the file at the destination, and is kept as `name.lithic-damaged`; a later
-restore of the file removes that. Written fresh, a restored file is not
-read-only. A split file's temporary file goes however the restore ends, a
-cancel included. The in-app restore restores each file
+put there, dated as its source was (`FileRecord.SourceLastWriteUtc`; the
+catalog-free restore, which has no record, takes a plain file's own date): a
+file restored where it was is then not backed up again as changed. Over a file
+already there it goes with `File.Replace`, which keeps that file's creation
+time, security and other streams (a read-only one, as earlier builds restored
+off a disc, made writable first). A wrong copy throws, never replacing the file
+at the destination, and is kept as `name.lithic-damaged`; a later restore of
+the file removes that, if it can (the file is restored either way). Written
+fresh, a restored file is not read-only. A name too long for `.lithic-part`
+takes a short temporary name drawn from it, so a killed restore's is found by
+the next. Nothing to check against, a file is not hashed. A split file's
+temporary file goes however the restore ends, a cancel included, and one whose
+chunks do not cover it end to end is not restored (what they leave out would
+be zeros). The in-app restore restores each file
 from the copy its record names, off the discs mounted: no other copy of the
 version is tried, as the script tries them, which with discs read one drive at a
 time would rarely be there to try. A run stages in a folder
@@ -2924,8 +2932,12 @@ given that holds it, then, asking, each copy whose disc was not given), and
 when none is right the last wrong one is kept as `name.lithic-damaged` (a
 later restore of the file replaces it, or removes it once the file restores);
 each root is searched as it is reached, a split copy's chunks taken from the
-k-th root holding each on its k-th try. An error of the destination's (full, the
-file or its folder refused) is reported as it is, no other copy tried. A disc given alone without a catalog is known by its
+k-th root holding each on its k-th try, the roots holding each found once. An
+error of the destination's (full, the file or its folder refused, or any failed
+write to it, `Destination` raising `DestinationError`) is reported as it is, no
+other copy tried; any other error reading a copy passes it over. A file is
+hashed as it is written (a split one's chunks while they come in order), and
+dated as its source was. A disc given alone without a catalog is known by its
 identity file and the disc with the catalog asked for. A directory backup it
 restores without a catalog, and without `sqlite3`, imported only if the Python
 has it. The `the-restore-script-*` cases run it on the simulated discs.

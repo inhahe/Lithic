@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using LithicBackup.Core.Models;
 
@@ -22,19 +23,19 @@ internal static class RestoredFiles
     /// Write a file's content with <paramref name="write"/> to a temporary file
     /// beside <paramref name="destPath"/> (it is given its path, and returns the
     /// hash of what it wrote), check it against <paramref name="hash"/>, and only
-    /// then put it at <paramref name="destPath"/> (see
-    /// <see cref="MoveIntoPlaceIfRightAsync"/>). A temporary file a killed restore
-    /// left is written over.
+    /// then put it at <paramref name="destPath"/>, last written at
+    /// <paramref name="lastWriteUtc"/> (see <see cref="MoveIntoPlaceIfRightAsync"/>).
+    /// A temporary file a killed restore left is written over.
     /// </summary>
     public static async Task RestoreVerifiedAsync(
-        string destPath, string hash, Func<string, Task<string>> write, CancellationToken ct)
+        string destPath, string hash, DateTime? lastWriteUtc, Func<string, Task<string>> write, CancellationToken ct)
     {
         string temp = TemporaryPath(destPath);
         try
         {
             DeleteTemporary(temp);
             string written = await write(temp);
-            await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, ct);
+            await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, lastWriteUtc, ct);
         }
         finally
         {
@@ -47,15 +48,19 @@ internal static class RestoredFiles
     /// <paramref name="destPath"/> if its content is <paramref name="hash"/> (the
     /// recorded hash; empty for none, which is not checked):
     /// <paramref name="writtenHash"/>, the hash taken as it was written, or, if
-    /// null, read back. A file already there is replaced in place
-    /// (<see cref="File.Replace(string, string, string?, bool)"/>), keeping its
-    /// creation time, its security and its other streams. A copy that is not the
-    /// content backed up (a disc gone bad, a file of another disc's) throws, and
-    /// never replaces the file at the destination; what was read is kept beside
-    /// it as name.lithic-damaged, for what can be saved of it.
+    /// null, read back. It is dated <paramref name="lastWriteUtc"/>, its source's
+    /// last write (when known): a file restored where it was is then the file
+    /// backed up, not one changed since, to the next backup. A file already there
+    /// is replaced in place (<see cref="File.Replace(string, string, string?, bool)"/>),
+    /// keeping its creation time, its security and its other streams; read-only
+    /// (as files earlier builds restored off a disc are), it is made writable
+    /// first. A copy that is not the content backed up (a disc gone bad, a file of
+    /// another disc's) throws, and never replaces the file at the destination;
+    /// what was read is kept beside it as name.lithic-damaged, for what can be
+    /// saved of it, a name the restore's own: restoring the file removes it.
     /// </summary>
     public static async Task MoveIntoPlaceIfRightAsync(
-        string temp, string destPath, string hash, string? writtenHash, CancellationToken ct)
+        string temp, string destPath, string hash, string? writtenHash, DateTime? lastWriteUtc, CancellationToken ct)
     {
         if (hash.Length > 0
             && !string.Equals(writtenHash ?? await HashFileAsync(temp, ct), hash, StringComparison.OrdinalIgnoreCase))
@@ -63,12 +68,28 @@ internal static class RestoredFiles
             throw new IOException("its copy is not the content backed up (its hash differs)"
                 + KeepDamaged(temp, destPath) + "; the file at the destination is left as it was.");
         }
+        if (lastWriteUtc is { } written && written != default)
+            File.SetLastWriteTimeUtc(temp, written);
         if (File.Exists(destPath))
+        {
+            var attributes = File.GetAttributes(destPath);
+            if (attributes.HasFlag(FileAttributes.ReadOnly))
+                File.SetAttributes(destPath, attributes & ~FileAttributes.ReadOnly);
             File.Replace(temp, destPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+        }
         else
+        {
             File.Move(temp, destPath);
-        // A damaged copy an earlier restore kept (the name says whose) has no more use.
-        DeleteTemporary(destPath + DamagedSuffix);
+        }
+        // An earlier restore's damaged copy has no more use; the file is restored
+        // whether or not it can go now (open in an editor, say).
+        try
+        {
+            DeleteTemporary(destPath + DamagedSuffix);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>
@@ -96,13 +117,18 @@ internal static class RestoredFiles
     /// <summary>
     /// The temporary file a restore of <paramref name="destPath"/> writes first:
     /// its name with .lithic-part, which says whose it is, or for a name too long
-    /// to take that, a short name of its own (unique: a set's split files all
-    /// have theirs at once).
+    /// to take that, a short name drawn from it (one per name, so a set's split
+    /// files, which have theirs at once, have one each, and a killed restore's is
+    /// found and written over by the next).
     /// </summary>
-    public static string TemporaryPath(string destPath) =>
-        Path.GetFileName(destPath).Length + PartSuffix.Length <= 255
-            ? destPath + PartSuffix
-            : Path.Combine(Path.GetDirectoryName(destPath) ?? "", $"{PartSuffix}-{Guid.NewGuid():N}");
+    public static string TemporaryPath(string destPath)
+    {
+        string name = Path.GetFileName(destPath);
+        if (name.Length + PartSuffix.Length <= 255)
+            return destPath + PartSuffix;
+        string drawn = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name.ToUpperInvariant())))[..16];
+        return Path.Combine(Path.GetDirectoryName(destPath) ?? "", $"{PartSuffix}-{drawn.ToLowerInvariant()}");
+    }
 
     /// <summary>Delete a restore's temporary file, if there, read-only as a copy off a disc can be.</summary>
     public static void DeleteTemporary(string temp)
@@ -118,21 +144,42 @@ internal static class RestoredFiles
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1 << 20, useAsync: true);
 
     /// <summary>The SHA-256 of the file at <paramref name="path"/>, in lower-case hex.</summary>
-    public static async Task<string> HashFileAsync(string path, CancellationToken ct)
+    public static Task<string> HashFileAsync(string path, CancellationToken ct) =>
+        HashStreamsAsync([() => OpenRead(path)], ct);
+
+    /// <summary>The SHA-256 of the file at <paramref name="path"/>, in lower-case hex, read where async cannot be.</summary>
+    public static string HashFile(string path)
     {
-        await using var s = OpenRead(path);
-        return Convert.ToHexString(await SHA256.HashDataAsync(s, ct)).ToLowerInvariant();
+        using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        return Convert.ToHexString(SHA256.HashData(s)).ToLowerInvariant();
+    }
+
+    /// <summary>The SHA-256 of what <paramref name="sources"/> open, in turn, in lower-case hex.</summary>
+    public static async Task<string> HashStreamsAsync(IEnumerable<Func<Stream>> sources, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[1 << 20];
+        foreach (var open in sources)
+        {
+            ct.ThrowIfCancellationRequested();
+            await using var source = open();
+            int read;
+            while ((read = await source.ReadAsync(buffer, ct)) > 0)
+                hash.AppendData(buffer, 0, read);
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     /// <summary>
     /// Write what <paramref name="sources"/> open, in turn, to a new file at
-    /// <paramref name="temp"/>, hashing it as it goes (a fresh file: a copy off a
-    /// disc does not come out read-only); returns the hash of what was written.
+    /// <paramref name="temp"/> (a fresh file: a copy off a disc does not come out
+    /// read-only), hashing it as it goes unless <paramref name="hashIt"/> is false
+    /// (nothing to check it against); returns the hash, or "" unhashed.
     /// </summary>
     public static async Task<string> WriteHashingAsync(
-        string temp, IEnumerable<Func<Stream>> sources, CancellationToken ct)
+        string temp, IEnumerable<Func<Stream>> sources, CancellationToken ct, bool hashIt = true)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hash = hashIt ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         var buffer = new byte[1 << 20];
         await using (var dest = new FileStream(
             temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length, useAsync: true))
@@ -144,12 +191,12 @@ internal static class RestoredFiles
                 int read;
                 while ((read = await source.ReadAsync(buffer, ct)) > 0)
                 {
-                    hash.AppendData(buffer, 0, read);
+                    hash?.AppendData(buffer, 0, read);
                     await dest.WriteAsync(buffer.AsMemory(0, read), ct);
                 }
             }
         }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        return hash is null ? "" : Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
     /// <summary>The .dedup manifest at <paramref name="manifestPath"/>.</summary>
