@@ -5357,13 +5357,15 @@ public class MainViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// A consolidation question, owned by (and activated over) the main window:
-    /// an ownerless message box can open behind the app and never take focus,
-    /// leaving the row running on a question nobody sees.
+    /// A consolidation question, owned by (and activated over) the main window
+    /// when it is shown: an ownerless message box can open behind the app and
+    /// never take focus, leaving the row running on a question nobody sees. With
+    /// the window hidden in the tray, owned by it, the box would have no taskbar
+    /// button either; ownerless, it has one.
     /// </summary>
     private static MessageBoxResult AskOverApp(string message, MessageBoxButton buttons, MessageBoxImage image)
     {
-        var owner = Application.Current.MainWindow;
+        var owner = Application.Current.MainWindow is { IsVisible: true } shown ? shown : null;
         owner?.Activate();
         return owner is not null
             ? MessageBox.Show(owner, message, "Consolidate discs", buttons, image)
@@ -5409,7 +5411,7 @@ public class MainViewModel : ViewModelBase
             StatusText = $"Could not plan a consolidation of \"{set.Name}\": {ex.Message}";
             return;
         }
-        if (plan.DiscsToRetire == 0)
+        if (plan.DiscsToRetire == 0 && plan.Rescued == 0)
         {
             AskOverApp(
                 $"Nothing in \"{set.Name}\" can be consolidated: every disc in use holds a file's latest "
@@ -5448,6 +5450,9 @@ public class MainViewModel : ViewModelBase
                 + $"fresh disc(s), keeping each its version, and retires the {plan.DiscsToRetire:N0} "
                 + "disc(s) they are on."
             : $"Consolidating retires {plan.DiscsToRetire:N0} disc(s) that no file's latest version is on.";
+        if (plan.Rescued > 0)
+            text += $" {plan.Rescued:N0} of the file(s) copied have their latest version only on a disc "
+                + "marked bad: they are copied whatever retires.";
         if (plan.Staying.Count > 0)
             text += $" {plan.Staying.Count:N0} file(s) changed or gone since they were backed up stay "
                 + "on their discs, which stay in use.";

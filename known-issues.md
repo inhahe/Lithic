@@ -47,6 +47,17 @@ decision: it changes what is written to every disc, discs burned before have no
 identity file (they would stay grouped as now), and reading the drive's volume
 is hardware-untested here.
 
+## FIXED: every incremental backup's catalog met the last one's on an open disc (seen and fixed 2026-11-23)
+
+Each run's last disc carried the catalog as `LithicBackup-Catalog.db` at its
+root. A run appending a session to the open disc the last one left (the usual
+incremental) imports that session's files first, so on a real drive IMAPI
+refused the second file of the name, and the backup failed, with every later
+append to that disc. The simulated burner wrote each session apart, so nothing
+showed it. Found by a review; older than it. The catalog is now named by its
+disc (`LithicBackup-Catalog-Disc-007.db`), and the simulated burner refuses a
+path a disc's earlier session holds. Not yet confirmed on a real drive.
+
 ## FIXED: the catalog on a run's last disc left out that disc's own files (seen and fixed 2026-11-23)
 
 `ExecuteAsync` exported the set's history while it staged the run's last

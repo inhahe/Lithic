@@ -74,17 +74,20 @@ public class BackupOrchestrator : IBackupOrchestrator
         //    append to the open disc in the drive instead, so it is packed at what
         //    that has free (ExecuteAsync appends only if it fits).
         long? fixedCapacity = job.CapacityOverrideBytes;
-        IReadOnlyList<DiscRecord> setDiscs = [];
-        if (job.BackupSetId is int setId)
+        if (fixedCapacity is null && job.BackupSetId is int setId)
+            fixedCapacity = (await _catalog.GetBackupSetAsync(setId, ct))?.CapacityOverrideBytes;
+        long fresh, first;
+        if (fixedCapacity is long capacity)
+            fresh = first = capacity;
+        else
         {
-            fixedCapacity ??= (await _catalog.GetBackupSetAsync(setId, ct))?.CapacityOverrideBytes;
-            setDiscs = await _catalog.GetDiscsForBackupSetAsync(setId, ct);
+            var media = await ReadDriveAsync(ct);
+            IReadOnlyList<DiscRecord> setDiscs = job.BackupSetId is int id
+                ? await _catalog.GetDiscsForBackupSetAsync(id, ct)
+                : [];
+            fresh = FreshDiscCapacity(media, setDiscs);
+            first = media is { FreeSpaceBytes: > 0 } open && open.FreeSpaceBytes < fresh ? open.FreeSpaceBytes : fresh;
         }
-        var media = await ReadDriveAsync(ct);
-        long fresh = fixedCapacity ?? FreshDiscCapacity(media, setDiscs);
-        long first = fixedCapacity is null && media is { FreeSpaceBytes: > 0 } open && open.FreeSpaceBytes < fresh
-            ? open.FreeSpaceBytes
-            : fresh;
 
         // 4. Bin-pack files to discs, keeping room for what is burned beside them.
         var filesToBackup = diff.NewFiles.Concat(diff.ChangedFiles).ToList();
@@ -282,6 +285,18 @@ public class BackupOrchestrator : IBackupOrchestrator
             : allocations.Count > 0 ? allocations.Max(a => a.TotalBytes + a.FreeBytes)
             : DefaultDiscCapacity;
 
+        // Whether a planned file will still be burned when its disc comes: there,
+        // and for a consolidation (which takes no changed file) unchanged.
+        bool StillToBurn(ScannedFile f)
+        {
+            var info = new FileInfo(f.FullPath);
+            return info.Exists && (consolidating is null
+                || (info.Length == f.SizeBytes && info.LastWriteTimeUtc == f.LastWriteUtc));
+        }
+
+        // Whether a disc of this run has the catalog, or the run said why not.
+        bool catalogAccountedFor = false;
+
         // What a burn to the drive appends: whether the disc in it takes a
         // session of this many bytes.
         async Task<bool> AppendsAsync(long bytes) =>
@@ -385,7 +400,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // disc.
                 bool anyLeft = carry is not null || overflowFiles.Count > 0 || reQueuedFiles.Count > 0
                     || allocations.Skip(discIndex).Any(a => a.Files.Any(f =>
-                        !takenForward.Contains(f) && File.Exists(f.FullPath)));
+                        !takenForward.Contains(f) && StillToBurn(f)));
                 bool appending = anyLeft && consolidating is null && discsWritten == 0 && !abandonedDisc
                     && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? 0));
                 if (anyLeft && !appending && (consolidating is not null || requestBlankDisc is not null))
@@ -1012,11 +1027,13 @@ public class BackupOrchestrator : IBackupOrchestrator
 
                 // The catalog goes on the run's last disc: nothing carried on or put
                 // off to a later disc, and nothing left of the later discs' plans
-                // (taken into an earlier gap, or gone from its source). With no room
-                // left for it, it is left out, and said so.
+                // (taken into an earlier gap, or no longer to burn). With no room left
+                // for it, it is left out, and said so. Named by the disc: a session
+                // appended to an open disc must not meet an earlier session's copy.
                 bool lastDisc = carry is null && overflowFiles.Count == 0 && reQueuedFiles.Count == 0
                     && allocations.Skip(discIndex + 1).All(a => a.Files.All(f =>
-                        takenForward.Contains(f) || !File.Exists(f.FullPath)));
+                        takenForward.Contains(f) || !StillToBurn(f)));
+                string catalogName = $"LithicBackup-Catalog-{discLabel}.db";
                 // This disc's records: written to the catalog once it is burned
                 // (final), and before that to the history snapshot burned on it,
                 // which must know the disc it is on. Only the final writing changes
@@ -1081,7 +1098,6 @@ public class BackupOrchestrator : IBackupOrchestrator
                                         versionInfo[sc.Source.FullPath] = new FileVersionInfo(
                                             splitVersion, sc.Size, sc.Source.LastWriteUtc, false, false, sc.Hash);
                                         sc.Record = record;
-                                        sc.FileRecordId = record.Id;
                                     }
                                 }
                                 splitRecords[sc] = record;
@@ -1130,7 +1146,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 string? catalogStagedPath = null;
                 if (plan.Job.IncludeCatalogOnDisc && lastDisc)
                 {
-                    catalogStagedPath = Path.Combine(stagingDir, "LithicBackup-Catalog.db");
+                    catalogStagedPath = Path.Combine(stagingDir, catalogName);
                     await _catalog.ExportSetHistoryAsync(backupSetId, catalogStagedPath, ct);
                     using (var snapshot = _catalog.OpenHistorySnapshot(backupSetId, catalogStagedPath))
                     using (var snapshotTx = await snapshot.BeginTransactionAsync(ct))
@@ -1138,18 +1154,32 @@ public class BackupOrchestrator : IBackupOrchestrator
                         await RecordDiscAsync(snapshot, final: false);
                         snapshotTx.Complete();
                     }
+                    // Room: what the plan kept, and no more than the disc in the drive
+                    // holds (a disc smaller than planned may still hold the files).
                     string softwareDir = Path.Combine(stagingDir, "LithicBackup-Software");
-                    long room = discCapacity + (allocation?.ReservedBytes ?? 0)
-                        - stagedFiles.Sum(sf => sf.StagedSizeBytes)
-                        - (Directory.Exists(softwareDir) ? DirectoryBytes(softwareDir) : 0);
+                    long besideIt = stagedFiles.Sum(sf => sf.StagedSizeBytes)
+                        + (Directory.Exists(softwareDir) ? DirectoryBytes(softwareDir) : 0);
+                    long room = discCapacity + (allocation?.ReservedBytes ?? 0) - besideIt;
+                    try
+                    {
+                        var media = await _burner.GetMediaInfoAsync(recorderId, ct);
+                        long holds = media.FreeSpaceBytes > 0 ? media.FreeSpaceBytes : media.TotalCapacityBytes;
+                        if (holds > 0)
+                            room = Math.Min(room, holds - besideIt);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Nothing readable in the drive: the plan's room, then.
+                    }
                     long catalogBytes = new FileInfo(catalogStagedPath).Length;
                     if (catalogBytes > room)
                     {
                         File.Delete(catalogStagedPath);
                         catalogStagedPath = null;
+                        catalogAccountedFor = true;
                         failedFiles.Add(new FailedFile
                         {
-                            Path = "LithicBackup-Catalog.db",
+                            Path = catalogName,
                             Error = $"The catalog ({catalogBytes:N0} bytes) did not fit on the run's last disc "
                                 + $"({room:N0} bytes left); this computer's catalog has it all.",
                             ActionTaken = BurnFailureAction.Skip,
@@ -1209,7 +1239,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     }
                 }
                 if (catalogStagedPath is not null)
-                    burnItems.Add(new BurnItem("LithicBackup-Catalog.db", catalogStagedPath));
+                    burnItems.Add(new BurnItem(catalogName, catalogStagedPath));
 
                 // --- The disc, checked again now it is staged ---
                 // What was staged may differ from the plan (a file grown, or the
@@ -1263,7 +1293,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             if (!takenForward.Contains(f))
                                 AddRemaining(f);
 
-                    var repacked = _packer.Pack(remaining, capacityCap.Value).ToList();
+                    var repacked = PackKeepingRoom(remaining, capacityCap.Value, capacityCap.Value, plan.Job, remaining.Count);
                     allocations = allocations.Take(discIndex).Concat(repacked).ToList();
 
                     // The remainder is now owned by the re-packed allocations; reset the
@@ -1296,6 +1326,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // Commit the catalog updates.
                 tx.Complete();
                 tx.Dispose();
+                if (catalogStagedPath is not null)
+                    catalogAccountedFor = true;
 
                 discsWritten++;
                 totalBytesWritten += discBytesUsed;
@@ -1325,6 +1357,20 @@ public class BackupOrchestrator : IBackupOrchestrator
                 try { ForceDeleteDirectory(spill); } catch { }
             }
         }
+
+        // The disc meant to carry the catalog, the run's last as far as could be
+        // told, can turn out not to be: a later disc's files all dropping out at
+        // staging (a changed file of a consolidation, a copy not its version, a
+        // file the user skipped).
+        if (plan.Job.IncludeCatalogOnDisc && discsWritten > 0 && !catalogAccountedFor)
+            failedFiles.Add(new FailedFile
+            {
+                Path = "LithicBackup-Catalog",
+                Error = "No disc of this run has the catalog: the files of the disc after the one that "
+                    + "would have carried it all dropped out. This computer's catalog has it all.",
+                ActionTaken = BurnFailureAction.Skip,
+                Category = BackupErrorCategory.Other,
+            });
 
         // Update the backup set's last backup timestamp (not for a consolidation,
         // which backs up nothing new).
@@ -1396,8 +1442,19 @@ public class BackupOrchestrator : IBackupOrchestrator
             if (liveBytes.GetValueOrDefault(disc.Id) * 2 <= (disc.Capacity > 0 ? disc.Capacity : fresh))
                 retiring.Add(disc.Id);
 
-        // What moves: the latest versions on the discs to retire.
-        var toMove = homes.Where(h => h.On.Any(o => retiring.Contains(o.DiscId))).Select(h => h.Record).ToList();
+        // What moves: the latest versions on the discs to retire; and, whatever
+        // retires, each still at its source whose copy is on a disc no longer in
+        // use (marked bad), where it may not be readable.
+        var inUseIds = inUse.Select(d => d.Id).ToHashSet();
+        var stays = staying.Select(st => st.Record).ToHashSet(ReferenceEqualityComparer.Instance);
+        var rescues = homes
+            .Where(h => !stays.Contains(h.Record) && h.On.Any(o => !inUseIds.Contains(o.DiscId)))
+            .Select(h => h.Record)
+            .ToHashSet(ReferenceEqualityComparer.Instance);
+        var toMove = homes
+            .Where(h => rescues.Contains(h.Record) || h.On.Any(o => retiring.Contains(o.DiscId)))
+            .Select(h => h.Record)
+            .ToList();
         var scanned = toMove.Select(r => new ScannedFile
         {
             FullPath = r.SourcePath,
@@ -1429,6 +1486,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             Staying = staying,
             DiscsInUse = inUse.Count,
             DiscsToRetire = retiring.Count,
+            Rescued = rescues.Count,
         };
     }
 
@@ -1626,9 +1684,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         IReadOnlyList<ScannedFile> files, long firstCapacity, long freshCapacity, BackupJob job, int filesAdded)
     {
         long everyDisc = job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0;
-        long lastDisc = job.IncludeCatalogOnDisc && job.BackupSetId is int setId
-            ? CatalogBytesEstimate(setId, filesAdded)
-            : job.IncludeCatalogOnDisc ? CatalogBytesEstimate(null, filesAdded) : 0;
+        long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(job.BackupSetId, filesAdded) : 0;
         if (everyDisc * 2 > freshCapacity)
             everyDisc = 0;
         if ((everyDisc + lastDisc) * 2 > freshCapacity)
@@ -1638,15 +1694,34 @@ public class BackupOrchestrator : IBackupOrchestrator
             ? [Math.Max(1, firstCapacity - reserve), freshCapacity - reserve]
             : [freshCapacity - reserve];
         var packed = _packer.Pack(files, Capacities(everyDisc)).ToList();
-        if (lastDisc > 0 && packed.Count > 0 && packed[^1].FreeBytes < lastDisc)
+        // The last disc keeps the catalog's room out of what its files may fill:
+        // taken from its free space when that has it, else by packing its files
+        // again with the room kept, on it and what no longer fits on a disc after.
+        // Not when one of them fits a disc whole only without the catalog: it
+        // stays whole, and the burn leaves the catalog out.
+        long keptOnLast = 0;
+        if (lastDisc > 0 && packed.Count > 0)
         {
-            // The last disc's files again, with room for the catalog: on it and,
-            // what no longer fits, on a disc after.
             var last = packed[^1];
-            packed.RemoveAt(packed.Count - 1);
-            packed.AddRange(packed.Count == 0
-                ? _packer.Pack(last.Files, Capacities(everyDisc + lastDisc))
-                : _packer.Pack(last.Files, freshCapacity - everyDisc - lastDisc));
+            if (last.FreeBytes >= lastDisc)
+            {
+                packed[^1] = new DiscAllocation
+                {
+                    Files = last.Files,
+                    TotalBytes = last.TotalBytes,
+                    FreeBytes = last.FreeBytes - lastDisc,
+                };
+                keptOnLast = lastDisc;
+            }
+            else if (!last.Files.Any(f => f.SizeBytes > freshCapacity - everyDisc - lastDisc
+                                          && f.SizeBytes <= freshCapacity - everyDisc))
+            {
+                packed.RemoveAt(packed.Count - 1);
+                packed.AddRange(packed.Count == 0
+                    ? _packer.Pack(last.Files, Capacities(everyDisc + lastDisc))
+                    : _packer.Pack(last.Files, freshCapacity - everyDisc - lastDisc));
+                keptOnLast = lastDisc;
+            }
         }
         return packed.Select((a, i) => new DiscAllocation
         {
@@ -1654,7 +1729,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             Files = a.Files,
             TotalBytes = a.TotalBytes,
             FreeBytes = a.FreeBytes,
-            ReservedBytes = everyDisc + (i == packed.Count - 1 ? lastDisc : 0),
+            ReservedBytes = everyDisc + (i == packed.Count - 1 ? keptOnLast : 0),
         }).ToList();
     }
 
@@ -2081,7 +2156,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             }
             if (requestBlankDisc is null)
                 throw new InvalidOperationException($"{label} needs a blank disc in the drive. {reason}");
-            if (!await requestBlankDisc(label, discOfRun, discsInRun, reason))
+            if (!await requestBlankDisc(label, discOfRun, discsInRun, reason, ct))
                 throw new OperationCanceledException("Cancelled while waiting for a blank disc.");
         }
     }
@@ -2255,7 +2330,6 @@ public class BackupOrchestrator : IBackupOrchestrator
         /// even if the live source grew between planning and the split.
         /// </summary>
         public required long Size { get; init; }
-        public long FileRecordId { get; set; } = -1;
 
         /// <summary>The owning record once created: hidden until its last chunk is recorded.</summary>
         public FileRecord? Record { get; set; }

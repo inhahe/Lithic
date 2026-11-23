@@ -2613,12 +2613,14 @@ holds the disc just tested). `BackupOrchestrator.EnsureBlankDiscAsync` waits
 until the drive holds a blank disc big enough for the files, asking the user
 through a `BlankDiscRequest` with the disc's label (the set's numbering) and
 the reason (no disc or an unreadable one, not blank, too small), until they
-cancel. A slot with nothing left for it or after it asks for nothing. The app's
-request is `BlankDiscPrompt`: a modeless `BlankDiscDialog` over the app's
-active window, so one run waiting for a disc blocks no other set's panel; with
-the simulated burner on, its OK inserts a blank simulated disc. Without a
-request a backup burns on whatever is in the drive, and the others fail with
-the reason.
+cancel, or the run is cancelled (the request is given the run's token). A slot
+with nothing left for it or after it asks for nothing. The app's request is
+`BlankDiscPrompt`: a modeless `BlankDiscDialog`, so one run waiting for a disc
+blocks no other set's panel, owned by the main window when that is shown (never
+by a task window, whose closing would close it and stop the run), else
+standing alone with a taskbar button; with the simulated burner on, its OK
+inserts a blank simulated disc. Without a request a backup burns on whatever is
+in the drive, and the others fail with the reason.
 
 - The disc in the drive is never erased: nothing says which disc it is, and
   the records of the files on it would point at nothing. Nothing in the app
@@ -2628,9 +2630,11 @@ the reason.
   blank; `Imapi2DiscBurner` takes one as blank when IMAPI's heuristic says it
   is. An empty drive reports `MediaType.Unknown`.
 - The simulated burner models the swap (`InsertBlankDisc`: the sessions on the
-  disc in its drive, apart from the numbered discs on its shelf) and closing: a
+  disc in its drive, apart from the numbered discs on its shelf), closing (a
   disc burned without multisession has no free space, takes no further
-  session, and a burn onto it fails.
+  session, and a burn onto it fails), and the file system a session shares
+  with the disc's earlier ones (a path one of them holds cannot be added, as
+  IMAPI refuses it after importing them).
 
 **A run's discs** (`PlanAsync`, `ExecuteAsync`).
 
@@ -2639,13 +2643,18 @@ the reason.
   BD-R's 25 GB (`FreshDiscCapacity`; `BackupPlan.FreshDiscCapacityBytes`). The
   run's first disc is packed at what the open disc in the drive has free; a
   file it cannot hold opens a fresh-sized disc (`BinPacker`), rather than being
-  split from the open disc's free space.
+  split from the open disc's free space, and empty files do not hold the small
+  disc open on their own.
 - The plan keeps room for what is burned beside the files
-  (`DiscAllocation.ReservedBytes`): the software on every disc, the catalog on
-  the last (`PackKeepingRoom`: the set's history now, an eighth more, and a
-  kilobyte per file the run adds). A catalog with no room left on the run's
-  last disc is left out, and reported as a failed item; this computer's catalog
-  has it all.
+  (`DiscAllocation.ReservedBytes`, out of the disc's capacity, never on top of
+  it): the software on every disc, the catalog on the last (`PackKeepingRoom`:
+  the set's history now, an eighth more, and a kilobyte per file the run adds),
+  the re-plan after a disc that held less than it claimed included. A file that
+  fits a disc whole only without the catalog stays whole. A catalog with no room
+  left on the run's last disc (what the plan kept, and no more than the disc in
+  the drive holds) is left out, and reported as a failed item; so is a run none
+  of whose discs got it, its last planned disc's files all dropping out at
+  staging. This computer's catalog has it all.
 - A disc the run opens beyond its plan (to finish a split, or for files put
   off) holds a fresh disc's worth.
 - Discs are numbered by those burned. A planned disc whose files all dropped
@@ -2653,7 +2662,9 @@ the reason.
   number and asks for no disc. A file taken into an earlier disc's gap is
   placed (or failed) there, never again where it was planned. The catalog goes
   on the last disc burned: nothing carried on or put off, and nothing left of
-  the later discs' plans.
+  the later discs' plans still to burn (there, and for a consolidation
+  unchanged). It is named by its disc (`LithicBackup-Catalog-Disc-007.db`): a
+  session appended to an open disc must not meet an earlier session's copy.
 - The catalog on a disc knows the disc it is on. Exported while the disc is
   staged, it is given the disc's own records before the burn
   (`ICatalogRepository.OpenHistorySnapshot`, an `IHistorySnapshot`), by the
@@ -2687,8 +2698,10 @@ what was retired, and what the retired discs still hold, is said nowhere else.
   is pinned (see below); a closed disc retires when not pinned and its latest
   versions fill at most half of it. A fuller closed disc stays: moving it
   would cost about the disc it frees. `ToMove` is the latest versions on the
-  discs to retire; `Worthwhile`, whether those discs outnumber the fresh discs
-  the move takes. A consolidation interrupted part-way leaves its fresh discs,
+  discs to retire, and, whatever retires, each whose copy is on a disc no
+  longer in use (marked bad, its replacement never made) while its source
+  still holds it (`Rescued`); `Worthwhile`, whether the discs to retire
+  outnumber the fresh discs the move takes, or anything is rescued. A consolidation interrupted part-way leaves its fresh discs,
   full and closed: the next one moves only what is left.
 - It re-burns each version to move from its source, confirmed by the copy's
   hash as it is staged; one whose copy turns out not to be its version, or
@@ -2745,8 +2758,15 @@ a-file-too-big-for-the-open-disc-goes-whole-on-a-fresh-one,
 a-disc-opened-beyond-the-plan-holds-a-fresh-discs-worth,
 a-wait-for-a-blank-disc-locks-no-source,
 the-catalog-goes-on-the-last-disc-burned, the-plan-keeps-room-for-the-catalog,
-the-catalog-on-the-last-disc-knows-that-disc, and
-a-plan-with-no-disc-in-the-drive-takes-the-sets-own.
+the-catalog-on-the-last-disc-knows-that-disc,
+a-plan-with-no-disc-in-the-drive-takes-the-sets-own,
+a-file-that-fits-only-without-the-catalog-stays-whole,
+a-consolidation-puts-the-catalog-where-it-ends,
+a-run-says-when-no-disc-got-the-catalog,
+a-re-plan-after-a-short-disc-keeps-room-for-the-catalog,
+a-consolidation-rescues-what-is-only-on-a-bad-disc,
+the-catalog-fits-the-disc-in-the-drive, and
+a-plan-keeps-the-catalogs-room-within-the-disc.
 
 ## Threading rules that bite
 

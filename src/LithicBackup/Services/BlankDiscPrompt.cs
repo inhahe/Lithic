@@ -10,12 +10,14 @@ public static class BlankDiscPrompt
 {
     /// <summary>
     /// A <see cref="BlankDiscRequest"/> that asks in a <see cref="BlankDiscDialog"/>
-    /// on the UI thread, over the app's active window: OK once the disc is in,
-    /// Cancel to stop the run. When <paramref name="burner"/> (the run's) is the
-    /// simulated one, OK puts a blank disc in each of its drives, there being no
-    /// disc for the user to insert.
+    /// on the UI thread: OK once the disc is in, Cancel to stop the run; the run's
+    /// own cancel closes it as Cancel. It is owned by the main window when that
+    /// is shown (never by a task window, which closing would close it with and
+    /// stop the run), else stands alone with a taskbar button of its own. When
+    /// <paramref name="burner"/> (the run's) is the simulated one, OK puts a blank
+    /// disc in each of its drives, there being no disc for the user to insert.
     /// </summary>
-    public static BlankDiscRequest Create(IDiscBurner burner) => async (label, discOfRun, discsInRun, reason) =>
+    public static BlankDiscRequest Create(IDiscBurner burner) => async (label, discOfRun, discsInRun, reason, ct) =>
     {
         var simulated = burner switch
         {
@@ -28,18 +30,22 @@ public static class BlankDiscPrompt
             + ", then press OK.";
 
         var answered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await Application.Current.Dispatcher.InvokeAsync(() =>
+        var dispatcher = Application.Current.Dispatcher;
+        BlankDiscDialog? dialog = null;
+        await dispatcher.InvokeAsync(() =>
         {
-            var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
-                ?? Application.Current.MainWindow;
-            var dialog = new BlankDiscDialog(reason, ask, simulated is not null);
-            if (owner is not null && owner.IsVisible)
-                dialog.Owner = owner;
+            dialog = new BlankDiscDialog(reason, ask, simulated is not null);
+            if (Application.Current.MainWindow is { IsVisible: true } main)
+                dialog.Owner = main;
+            else
+                dialog.ShowInTaskbar = true;
             dialog.Answered += ok => answered.TrySetResult(ok);
             dialog.Show();
             dialog.Activate();
         });
-        bool ok = await answered.Task;
+        bool ok;
+        using (ct.Register(() => dispatcher.InvokeAsync(() => dialog?.Close())))
+            ok = await answered.Task;
         if (ok && simulated is not null)
             foreach (var recorderId in simulated.GetRecorderIds())
                 simulated.InsertBlankDisc(recorderId);

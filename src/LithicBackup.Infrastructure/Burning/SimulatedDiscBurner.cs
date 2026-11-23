@@ -41,6 +41,9 @@ public class SimulatedDiscBurner : IDiscBurner
     /// </summary>
     public long? ActualCapacityBytes { get; set; }
 
+    /// <summary>Burns begun, failed ones included: what a drive would have spent a disc on each of.</summary>
+    public int BurnsAttempted { get; private set; }
+
     /// <summary>Simulated media type reported by <see cref="GetMediaInfoAsync"/>.</summary>
     public MediaType SimulatedMediaType { get; set; } = MediaType.DVD;
 
@@ -105,6 +108,7 @@ public class SimulatedDiscBurner : IDiscBurner
         state.SessionCount = 0;
         state.BytesUsed = 0;
         state.Closed = false;
+        state.PathsOnDisc.Clear();
     }
 
     /// <summary>
@@ -168,8 +172,15 @@ public class SimulatedDiscBurner : IDiscBurner
         CancellationToken ct = default)
     {
         var state = GetRecorderState(recorderId);
+        BurnsAttempted++;
         if (state.Closed)
             throw new BurnException("Simulated: the disc in the drive is closed and takes no more sessions.");
+        // A session sees the disc's earlier ones (a drive imports their file
+        // system first), so a path one of them holds cannot be added again.
+        var taken = items.Select(i => i.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'))
+            .FirstOrDefault(state.PathsOnDisc.Contains);
+        if (taken is not null)
+            throw new BurnException($"Simulated: {taken} is already on the disc in the drive.");
 
         // Read each item's real name and size from its source path (a temp
         // staging copy or an in-place original held under a read lock).
@@ -382,6 +393,8 @@ public class SimulatedDiscBurner : IDiscBurner
         state.DiscsBurned++;
         state.BytesUsed += totalBytes;
         state.Closed = !options.Multisession;
+        foreach (var item in items)
+            state.PathsOnDisc.Add(item.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'));
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
@@ -428,6 +441,9 @@ public class SimulatedDiscBurner : IDiscBurner
 
         /// <summary>Whether the disc in the drive was closed (its last burn not multisession): it takes no more.</summary>
         public bool Closed { get; set; }
+
+        /// <summary>The paths the disc in the drive holds, its sessions' together, with '/' between names.</summary>
+        public HashSet<string> PathsOnDisc { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Burns so far, each a numbered disc on the shelf (see GetDiscPath),

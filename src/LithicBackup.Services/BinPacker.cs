@@ -65,6 +65,20 @@ public class BinPacker : IBinPacker
             target.Used += file.SizeBytes;
         }
 
+        // A disc holding only empty files (they fit anywhere, so the small first
+        // disc every other file skipped takes them) is no disc to burn: they join
+        // the next disc holding anything.
+        for (int i = 0; i < bins.Count - 1; i++)
+        {
+            if (bins[i].Used > 0 || bins[i].Files.Count == 0)
+                continue;
+            var next = bins.Skip(i + 1).FirstOrDefault(b => b.Used > 0);
+            if (next is null)
+                break;
+            next.Files.AddRange(bins[i].Files);
+            bins[i].Files.Clear();
+        }
+
         return bins.Where(b => b.Files.Count > 0).Select((b, i) => new DiscAllocation
         {
             DiscSequence = i + 1,

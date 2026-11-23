@@ -12,9 +12,11 @@ public delegate Task<FailureDecision> FailureCallback(
 /// <paramref name="discOfRun"/> of about <paramref name="discsInRun"/> the run
 /// burns; <paramref name="reason"/> says why the disc in the drive will not do.
 /// Completes once the user says the disc is in (the burner looks again), or
-/// with false when the user cancels the run.
+/// with false when the user cancels the run, the run's own cancel
+/// (<paramref name="ct"/>) included.
 /// </summary>
-public delegate Task<bool> BlankDiscRequest(string label, int discOfRun, int discsInRun, string reason);
+public delegate Task<bool> BlankDiscRequest(
+    string label, int discOfRun, int discsInRun, string reason, CancellationToken ct);
 
 /// <summary>
 /// Invoked at a backup's periodic commit boundary — the only moment during a
@@ -174,8 +176,9 @@ public sealed class ConsolidationPlan
     public required BackupPlan Burn { get; init; }
 
     /// <summary>
-    /// The latest recorded versions to move: those on the discs to retire,
-    /// whose sources still hold them (by size and time).
+    /// The latest recorded versions to move, whose sources still hold them (by
+    /// size and time): those on the discs to retire, and those on a disc no
+    /// longer in use (<see cref="Rescued"/>).
     /// </summary>
     public required IReadOnlyList<FileRecord> ToMove { get; init; }
 
@@ -191,11 +194,21 @@ public sealed class ConsolidationPlan
     /// <summary>The discs in use the consolidation would retire, once the files on them are moved.</summary>
     public required int DiscsToRetire { get; init; }
 
+    /// <summary>
+    /// Of <see cref="ToMove"/>, those whose copy is on a disc no longer in use
+    /// (marked bad): moved whatever retires, their only copy there perhaps
+    /// unreadable.
+    /// </summary>
+    public required int Rescued { get; init; }
+
     /// <summary>Fresh discs the files to move take.</summary>
     public int DiscsNeeded => Burn.TotalDiscsRequired;
 
-    /// <summary>Whether consolidating would leave the set fewer discs in use than it has.</summary>
-    public bool Worthwhile => DiscsToRetire > DiscsNeeded;
+    /// <summary>
+    /// Whether consolidating would leave the set fewer discs in use than it has,
+    /// or re-burn a version whose only copy is on a bad disc.
+    /// </summary>
+    public bool Worthwhile => DiscsToRetire > DiscsNeeded || Rescued > 0;
 }
 
 /// <summary>What a consolidation did.</summary>
