@@ -1697,7 +1697,9 @@ only if they agree. A drive's path goes under its letter (`C:\Users\f` under
 (`\\srv\docs\f` under `_`, `srv\docs\f`): its rest alone would be rooted, which
 `Path.Combine` takes for the whole path, and two shares' files would meet. The
 seed reads `_` back as shares, and the editor's seed ticks each share's top
-folders as sources (`SelectSeededFolderAsync`), as it ticks a drive's.
+folders as sources (`SelectSeededFoldersAsync`), as it ticks a drive's; whether
+they can be reached is asked of each share once, all at once, off the UI
+thread, a server that is off taking many seconds to answer each question.
 
 **The seed** now walks each drive folder and its `{drive}_prev` twin together,
 folder by folder, so all stored forms and versions of one source path are in hand
@@ -2643,7 +2645,14 @@ Imported, a history snapshot's identity replaces any the set had, so its discs
 are the set's to append to; but beside the set it came from, or beside a set
 that cannot be read (which may be it), the set takes a new identity, the discs
 staying the other's. That check runs once the import is committed, so nothing
-in it undoes the import. A run stages in a folder
+in it undoes the import. What reads a disc checks it is the one it wants
+(`DiscIdentity.MayBe`: its identity names the record's disc, or there is none to
+go by): every set's discs are numbered from Disc-001, so a label is not enough,
+and the same path on another disc holds other content. The in-app restore
+finds a mounted disc by its identity first, then by label (`FindDiscRoot`), and
+restores nothing from one that names another disc, saying so; Test Disc
+(`VerifyDiscAsync`) refuses one (`WrongDiscException`), so it reports no files
+missing and offers no re-burn for a disc that was never this one. A run stages in a folder
 named by the set's identity and the disc number.
 
 On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
@@ -2871,20 +2880,27 @@ room for it.
 (`lithic_restore.py`, `LBRESTOR.PY` on an ISO 9660-only disc), room kept for
 it, on appended sessions not. The script restores a disc set through the
 newest catalog on the discs given that it can read (`choose_catalog`; one it
-cannot is passed over, saying so) (`run_disc_restore`): each file's latest
-active version, the newest copy of the highest, as the app's restore picks it,
-and with `--prev` each earlier one beside it as `name.vN.ext`; found by path on
-the disc its record names (a disc given whose identity file names another disc
-is passed over, the same path there holding other content), a disc not given
-asked for by its label; names matched whatever their case, as a case-sensitive
-mount shows an ISO 9660 disc's; zipped files unzipped, split files rejoined at
-their chunks' offsets, file references resolved through the catalog by hash;
-every file checked against its recorded hash. Each file is written beside its
-name and moved there once whole, so a failed one leaves nothing a rerun would
-skip. A disc given alone without a catalog is known by its identity file and
-the disc with the catalog asked for. A directory backup it still restores
-without a catalog. The `the-restore-script-*` cases run it on the simulated
-discs.
+cannot is passed over, saying so), of one set: catalogs of more than one set
+(each names its set, `SetIdentity`) are listed and one asked for, or the
+restore stops (`one_sets_catalogs`), since the newest of another set's would
+restore that set (`run_disc_restore`). Each file's latest active version, the
+newest copy of the highest, as the app's restore picks it, and with `--prev`
+each earlier one beside it as `name.vN.ext`, is taken from the first of that
+version's copies (`restore_version`: a consolidation's, a replacement disc's,
+the original) found on the discs given, the newest then asked for by its
+label; found by path on the disc its record names (a disc given whose identity
+file names another disc is passed over, the same path there holding other
+content); names matched whatever their case, as a case-sensitive mount shows an
+ISO 9660 disc's; zipped files unzipped, split files rejoined at their chunks'
+offsets, file references resolved through the catalog by hash. Each file is
+written to a temporary file of its folder (a short name of its own: a name near
+the longest takes no suffix) and moved to its name only once whole and its
+hash checked, so a failed one leaves nothing a rerun would skip; a copy whose
+hash differs is passed over for the next, and when none is right the last is
+kept as `name.damaged`. A disc given alone without a catalog is known by its
+identity file and the disc with the catalog asked for. A directory backup it
+restores without a catalog, and without `sqlite3`, imported only if the Python
+has it. The `the-restore-script-*` cases run it on the simulated discs.
 
 **Long paths.** `Imapi2DiscBurner` opens each file it burns with
 `SHCreateStreamOnFileEx`, which in a process with .NET's default manifest

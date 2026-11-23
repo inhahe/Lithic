@@ -12,6 +12,57 @@ in every run in a second worktree (bisected to no commit: C17 passed at each).
 The Worker behaves as designed; the test now waits until the try after the one
 last scheduled (`UntilLastTry`).
 
+## FIXED: the in-app restore, and Test Disc, took another set's disc for this set's (seen and fixed 2026-11-23)
+
+Found by the Opus review (xhigh) of the Fable-review fixes. Every set's discs
+are numbered from Disc-001, and the restore found a mounted disc by its volume
+label alone, then copied each file off it with no hash check: with another
+set's Disc-001 in the drive, it restored that set's content at this set's
+paths, saying nothing. Test Disc, which also picks the drive by label (or the
+only drive), tested the other disc against this one's records, failed every
+file, and offered a re-burn. Both now read the disc's identity file
+(`DiscIdentity.MayBe`): the restore finds a disc by identity first, then by
+label, and skips one that names another disc, saying so; Test Disc refuses it
+(`WrongDiscException`) (an-in-app-restore-takes-no-file-from-another-disc).
+
+Also from that review:
+
+- **The restore script restored another set's catalog** when a newer disc of
+  another set was among those given. Catalogs of more than one set are now
+  listed and one asked for, or the restore stops with `--no-prompt`
+  (the-restore-script-asks-which-set-to-restore).
+- **A file whose newest copy was on a disc not given failed**, though another
+  copy of its version (the original, under a consolidation's or a replacement
+  disc's) was on one that was. Each copy is tried in turn
+  (the-restore-script-takes-another-copy-of-a-version).
+- **A file that failed its hash check was moved to its name**, so a rerun
+  skipped it. It is checked before, the next copy tried, and the last wrong
+  one kept as `name.damaged` (a-damaged-copy-is-kept-aside-not-restored).
+- **A name within 15 characters of the longest failed to restore**, its
+  temporary name being it plus `.lithic-partial`. The temporary name is short
+  and the process's own (the-restore-script-restores-a-name-near-the-longest).
+- **A Python built without `sqlite3` could not restore a directory backup**,
+  the import having moved to the top. It is optional, and a disc set says why
+  it needs it (the-restore-script-restores-a-directory-backup-without-sqlite).
+- **`--map C:\=...` matched no drive** (the colon was stripped before the
+  separator).
+- **A disc past the plan, after a disc held less than it claimed, could keep
+  more room than it held**, leaving 1 byte for files: its room is now what a
+  disc of the size it really holds keeps (`RoomOn`, `ExtraDiscCapacity`).
+- **The read-back's 50-failure cap was skipped** by the missing and wrong-size
+  branches, so a wholly bad disc listed every file
+  (a-source-gone-before-its-read-back-fails-the-check).
+- **The disc harness restored a set from the wrong shelf discs**:
+  `BuildLabelToRootAsync` gave the set's n-th disc record the n-th disc on the
+  shelf, so a-disc-failing-its-read-back-is-burned-again restored from the disc
+  set aside, not the one recorded, and passed by luck. The identity check made
+  it fail; a shelf disc set aside, whose identity names a disc no record has,
+  is now passed over.
+- The editor's seed asks whether a share's folders exist once per share, every
+  share at once (`SelectSeededFoldersAsync`). Windows remembers a server that
+  did not answer, so the one-at-a-time checks cost about one timeout per server,
+  not one per folder as the review supposed; untested for that reason.
+
 ## FIXED: the catalog's room was estimated at 1 KB a file, and a catalog can take far more (seen and fixed 2026-11-23)
 
 `BackupOrchestrator.CatalogBytesEstimate` kept the set's history, an eighth

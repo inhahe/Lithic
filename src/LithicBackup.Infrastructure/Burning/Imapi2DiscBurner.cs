@@ -488,7 +488,8 @@ public class Imapi2DiscBurner : IDiscBurner
     /// The text of the small file at <paramref name="discPath"/> in the file
     /// system of the disc in <paramref name="recorder"/>'s drive, its sessions
     /// imported; null when there is none to import, no such file, or IMAPI will
-    /// not say (the caller falls back to the mounted volume).
+    /// not say. Reads the whole file system: the fallback for a disc whose
+    /// mounted volume lacks the file.
     /// </summary>
     private static string? TryReadImported(dynamic recorder, string discPath)
     {

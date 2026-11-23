@@ -1908,10 +1908,11 @@ await runner.Run("the-restore-script-restores-a-disc-set", async ws =>
     ws.Assert(second.Success && second.DiscsWritten >= 3,
         $"c split across discs ({second.DiscsWritten} discs; {string.Join("; ", second.FailedFiles.Select(f => f.Path + ": " + f.Error))})");
 
-    // The drive mapped in lower case: a drive letter's case means nothing.
+    // The drive mapped in lower case and as a root (c:\): a drive letter's case
+    // means nothing, nor its separator.
     string output = Path.Combine(ws.Dir, "script-restore");
     var (exit, said) = await Workspace.RunScriptAsync(script,
-        [.. burner.GetAllDiscPaths(), "--map", $"c={output}", "--no-prompt"]);
+        [.. burner.GetAllDiscPaths(), "--map", $@"c:\={output}", "--no-prompt"]);
     ws.Assert(exit == 0, $"the script succeeds (exit {exit}): {said[..Math.Min(600, said.Length)]}");
     string Restored(string source) => Path.Combine(output, source[3..]);
     ws.Assert(SameBytes(Restored(ab[0]), aV2), "a restored as its second version");
@@ -1976,11 +1977,152 @@ await runner.Run("the-restore-script-takes-each-file-from-its-own-disc", async w
     string own = burner.GetDiscPath(Workspace.RecorderId, 2);
     string rel = Path.GetRelativePath(others, Directory.GetFiles(others, "a.bin", SearchOption.AllDirectories).Single());
     ws.Assert(File.Exists(Path.Combine(own, rel)), $"both discs hold {rel}");
+    // Through its own set's catalog: the discs hold two sets' (see
+    // the-restore-script-asks-which-set-to-restore).
     string output = Path.Combine(ws.Dir, "script-restore");
     var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(own, "lithic_restore.py"),
-        others, own, "--map", $"C={output}", "--no-prompt");
+        others, own, "--catalog", Workspace.CatalogOn(burner, 2, "Disc-001")!, "--map", $"C={output}", "--no-prompt");
     ws.Assert(exit == 0, $"the script succeeds (exit {exit}): {said[..Math.Min(600, said.Length)]}");
     ws.Assert(SameBytes(Path.Combine(output, a[0][3..]), mine), "a restored from its own set's disc");
+});
+
+await runner.Run("the-restore-script-asks-which-set-to-restore", async ws =>
+{
+    // Two sets' discs given together, the second set's newer. The script does
+    // not restore the newest catalog's set unasked: it lists both, and stops
+    // without asking, or restores the one chosen.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("ws/a.bin", 30_000));
+    byte[] first = File.ReadAllBytes(a[0]);
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    ws.MakeTreeBytes(("ws/a.bin", TestRunner.Gen(6565, 30_000)));
+    burner.InsertBlankDisc(Workspace.RecorderId);
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string one = burner.GetDiscPath(Workspace.RecorderId, 1), two = burner.GetDiscPath(Workspace.RecorderId, 2);
+    string script = Path.Combine(one, "lithic_restore.py");
+    string output = Path.Combine(ws.Dir, "script-restore");
+    var (exit, said) = await Workspace.RunScriptAsync(script, one, two, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit != 0 && said.Contains("more than one backup set", StringComparison.Ordinal) && !Directory.Exists(output),
+        $"without asking, it says so and restores nothing (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    // The newest first: the first set, older, is the second listed.
+    (exit, said) = await Workspace.RunPythonAsync([script, one, two, "--map", $"C={output}"], input: "2\n");
+    ws.Assert(exit == 0 && SameBytes(Path.Combine(output, a[0][3..]), first),
+        $"asked, it restores the set chosen (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
+await runner.Run("the-restore-script-takes-another-copy-of-a-version", async ws =>
+{
+    // The newest copy of a's version is on a disc not given (a newer catalog
+    // records one on Disc-009, as a consolidation or a replacement disc does);
+    // the copy on the disc given is restored instead.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("ac/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string later = Path.Combine(ws.Dir, "later disc");
+    Directory.CreateDirectory(later);
+    string catalog = Path.Combine(later, "LithicBackup-Catalog-Disc-009-29990101T000000000Z.db");
+    File.Copy(Workspace.CatalogOn(burner, 1, "Disc-001")!, catalog);
+    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={catalog};Pooling=False"))
+    {
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TEMP TABLE d AS SELECT * FROM Discs LIMIT 1;
+            UPDATE d SET Id = 999, Label = 'Disc-009', PhysicalDiscId = 'ffffffffffffffffffffffffffffffff',
+                CreatedUtc = '2999-01-01T00:00:00.0000000Z';
+            INSERT INTO Discs SELECT * FROM d;
+            INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                               IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
+                SELECT 999, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                       IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
+                FROM Files WHERE SourcePath LIKE '%a.bin';
+            """;
+        cmd.ExecuteNonQuery();
+    }
+    string output = Path.Combine(ws.Dir, "script-restore");
+    var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
+        disc, later, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit == 0 && said.Contains("Disc-009", StringComparison.Ordinal),
+        $"the script restores through the newer catalog (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    ws.Assert(SameBytes(Path.Combine(output, a[0][3..]), File.ReadAllBytes(a[0])), "a restored from the copy given");
+});
+
+await runner.Run("a-damaged-copy-is-kept-aside-not-restored", async ws =>
+{
+    // The only copy given of a is damaged (a copy of the disc, its bytes
+    // flipped). a is not restored, its damaged content is kept as
+    // a.bin.damaged; given the disc itself, a restores and that goes.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("dc/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string copy = Path.Combine(ws.Dir, "disc copy");
+    foreach (string file in Directory.GetFiles(disc, "*", SearchOption.AllDirectories))
+    {
+        string to = Path.Combine(copy, Path.GetRelativePath(disc, file));
+        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+        File.Copy(file, to);
+    }
+    string onCopy = Directory.GetFiles(copy, "a.bin", SearchOption.AllDirectories).Single();
+    byte[] bad = File.ReadAllBytes(onCopy);
+    bad[100] ^= 0xFF;
+    File.WriteAllBytes(onCopy, bad);
+    string output = Path.Combine(ws.Dir, "script-restore");
+    string restored = Path.Combine(output, a[0][3..]);
+    var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
+        copy, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit != 0 && !File.Exists(restored) && SameBytes(restored + ".damaged", bad),
+        $"a is not restored, its damaged copy kept aside (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
+        disc, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit == 0 && SameBytes(restored, File.ReadAllBytes(a[0])) && !File.Exists(restored + ".damaged"),
+        $"given the disc, a restores, and the damaged copy goes (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
+await runner.Run("the-restore-script-restores-a-name-near-the-longest", async ws =>
+{
+    // A file whose name is 245 characters, ten short of the most a name may
+    // have: it restores, its temporary file's name no longer.
+    var burner = ws.NewBurner();
+    string name = new string('n', 241) + ".bin";
+    var a = ws.MakeTree(($"ln/{name}", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string output = Path.Combine(ws.Dir, "script-restore");
+    var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
+        disc, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit == 0 && SameBytes(Path.Combine(output, a[0][3..]), File.ReadAllBytes(a[0])),
+        $"the file restores (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
+await runner.Run("the-restore-script-restores-a-directory-backup-without-sqlite", async ws =>
+{
+    // On a Python without the sqlite3 module, a directory backup, which needs
+    // no catalog, still restores; a disc set is refused, saying why.
+    string backup = Path.Combine(ws.Dir, "directory backup");
+    Directory.CreateDirectory(Path.Combine(backup, "C", "docs"));
+    File.WriteAllText(Path.Combine(backup, "C", "docs", "f.txt"), "a directory backup's file");
+    string script = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "lithic_restore.py"));
+    ws.Assert(File.Exists(script), $"set-up: the script is at {script}");
+    string output = Path.Combine(ws.Dir, "script-restore");
+    string WithoutSqlite(params string[] argv) =>
+        "import sys; sys.modules['sqlite3'] = None; "
+        + $"sys.argv = {PythonList([script, .. argv])}; "
+        + $"exec(compile(open(sys.argv[0], encoding='utf-8').read(), sys.argv[0], 'exec'))";
+    var (exit, said) = await Workspace.RunPythonAsync(["-c", WithoutSqlite(backup, "--map", $"C={output}")]);
+    ws.Assert(exit == 0 && File.ReadAllText(Path.Combine(output, "docs", "f.txt")) == "a directory backup's file",
+        $"the directory backup restores (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+
+    var burner = ws.NewBurner();
+    await ws.Backup(ws.MakeTree(("nq/a.bin", 1000)), burner: burner, capacityBytes: 4_700_000, includeCatalog: true);
+    (exit, said) = await Workspace.RunPythonAsync(["-c", WithoutSqlite(burner.GetDiscPath(Workspace.RecorderId, 1),
+        "--map", $"C={output}-disc", "--no-prompt")]);
+    ws.Assert(exit != 0 && said.Contains("no sqlite3 module", StringComparison.Ordinal),
+        $"a disc set is refused, saying why (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+
+    static string PythonList(string[] items) =>
+        "[" + string.Join(", ", items.Select(i => "'" + i.Replace(@"\", @"\\").Replace("'", @"\'") + "'")) + "]";
 });
 
 await runner.Run("a-failed-restore-leaves-no-part-written-file", async ws =>
@@ -2002,6 +2144,29 @@ await runner.Run("a-failed-restore-leaves-no-part-written-file", async ws =>
         $"without a middle disc c fails (exit {exit}): {said[..Math.Min(600, said.Length)]}");
     var left = Directory.Exists(output) ? Directory.GetFiles(output, "*", SearchOption.AllDirectories) : [];
     ws.Assert(left.Length == 0, $"and leaves nothing behind ({string.Join(", ", left)})");
+
+    // A chunk cut short (a disc read part-way): c fails once its first chunk is
+    // written, and leaves nothing at its name either.
+    var copies = new List<string>();
+    foreach (string disc in discs)
+    {
+        string copy = Path.Combine(ws.Dir, "copy of " + Path.GetFileName(disc));
+        foreach (string file in Directory.GetFiles(disc, "*", SearchOption.AllDirectories))
+        {
+            string to = Path.Combine(copy, Path.GetRelativePath(disc, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            File.Copy(file, to);
+        }
+        copies.Add(copy);
+    }
+    string cut = Directory.GetFiles(copies[1], "*.discburn-split", SearchOption.AllDirectories).First();
+    using (var chunk = new FileStream(cut, FileMode.Open))
+        chunk.SetLength(chunk.Length / 2);
+    (exit, said) = await Workspace.RunScriptAsync(script, [.. copies, "--map", $"C={output}", "--no-prompt"]);
+    left = Directory.Exists(output) ? Directory.GetFiles(output, "*", SearchOption.AllDirectories) : [];
+    ws.Assert(exit != 0 && said.Contains("shorter than recorded", StringComparison.Ordinal) && left.Length == 0,
+        $"a chunk cut short fails c part-way, leaving nothing ({string.Join(", ", left)}; exit {exit}): {said[..Math.Min(600, said.Length)]}");
+
     (exit, said) = await Workspace.RunScriptAsync(script, [.. discs, "--map", $"C={output}", "--no-prompt"]);
     ws.Assert(exit == 0 && SameBytes(restored, File.ReadAllBytes(c[0])),
         $"the rerun with every disc restores it (exit {exit}): {said[..Math.Min(600, said.Length)]}");
@@ -2209,6 +2374,65 @@ await runner.Run("a-source-gone-before-its-read-back-fails-the-check", async ws 
     }
     ws.Assert(thrown is ReadBackFailedException && thrown.Message.Contains("unreadable", StringComparison.Ordinal),
         $"the check fails, saying why (got {thrown?.GetType().Name}: {thrown?.Message})");
+
+    // A disc none of whose 80 files is there lists 50 of them, and says there
+    // are more: a failure that skips the rest of its item is counted too.
+    string empty = Path.Combine(ws.Dir, "empty disc");
+    Directory.CreateDirectory(empty);
+    string source = Path.Combine(ws.Dir, "source.txt");
+    File.WriteAllText(source, "staged");
+    var missing = Enumerable.Range(0, 80).Select(i => new BurnItem($"f{i}.txt", source)).ToList();
+    thrown = null;
+    try
+    {
+        await (Task)verify.Invoke(null, [missing, empty, 480L, System.Diagnostics.Stopwatch.StartNew(), null, CancellationToken.None])!;
+    }
+    catch (Exception ex)
+    {
+        thrown = ex;
+    }
+    int listed = thrown?.Message.Split('\n').Count(l => l.Contains("missing on disc", StringComparison.Ordinal)) ?? 0;
+    ws.Assert(listed == 50 && thrown!.Message.Contains("further mismatches not listed", StringComparison.Ordinal),
+        $"50 of the 80 missing files are listed ({listed})");
+});
+
+await runner.Run("an-in-app-restore-takes-no-file-from-another-disc", async ws =>
+{
+    // Two sets, each with a Disc-001 holding a at the same path, other content.
+    // Restoring the second with the first's Disc-001 given for its own restores
+    // nothing from it, and says it is another disc; given its own, a restores.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("ad/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000);
+    var mine = TestRunner.Gen(6464, 30_000);
+    ws.MakeTreeBytes(("ad/a.bin", mine));
+    burner.InsertBlankDisc(Workspace.RecorderId);
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000);
+    string output = Path.Combine(ws.Dir, "app-restore");
+    string restored = Path.Combine(output, a[0][3..]);
+    async Task<RestoreResult> RestoreFrom(string root)
+    {
+        var restore = new RestoreService(ws.Catalog) { DiscInsertCallback = _ => Task.FromResult<string?>(root) };
+        var files = await restore.GetRestorableFilesAsync(ws.BackupSetId);
+        var dests = files.Select(f => f.Record.SourcePath[..1].ToUpperInvariant()).Distinct()
+            .ToDictionary(k => k, _ => output, StringComparer.OrdinalIgnoreCase);
+        return await restore.RestoreAsync(files, dests);
+    }
+    var wrong = await RestoreFrom(burner.GetDiscPath(Workspace.RecorderId, 1));
+    ws.Assert(!File.Exists(restored) && wrong.Errors.Any(e => e.Contains("another disc", StringComparison.Ordinal)),
+        $"the other set's disc restores nothing, and is said to be another ({string.Join("; ", wrong.Errors)})");
+    var right = await RestoreFrom(burner.GetDiscPath(Workspace.RecorderId, 2));
+    ws.Assert(right.Errors.Count == 0 && SameBytes(restored, mine), $"its own restores a ({string.Join("; ", right.Errors)})");
+
+    // Test Disc refuses the other set's disc, rather than failing every file on
+    // it and offering a re-burn.
+    var disc = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).Single();
+    Exception? refused = null;
+    try { await new RestoreService(ws.Catalog).VerifyDiscAsync(disc.Id, burner.GetDiscPath(Workspace.RecorderId, 1)); }
+    catch (Exception ex) { refused = ex; }
+    ws.Assert(refused is WrongDiscException, $"Test Disc refuses it (got {refused?.GetType().Name}: {refused?.Message})");
+    var own = await new RestoreService(ws.Catalog).VerifyDiscAsync(disc.Id, burner.GetDiscPath(Workspace.RecorderId, 2));
+    ws.Assert(own.Success, "and passes its own");
 });
 
 await runner.Run("an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog", async ws =>
@@ -2238,10 +2462,17 @@ await runner.Run("an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog", 
     // out of what such a disc really holds.
     var extra = typeof(BackupOrchestrator).GetMethod("ExtraDiscCapacity",
         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-    long Extra(long fresh, long? cap, long reserve) => (long)extra.Invoke(null, [fresh, cap, reserve])!;
-    ws.Assert(Extra(10_000_000, 7_000_000, 3_300_000) == 3_700_000,
-        $"a disc 7 MB really holds keeps 3.3 MB of it (holds {Extra(10_000_000, 7_000_000, 3_300_000):N0} for files)");
-    ws.Assert(Extra(10_000_000, null, 3_300_000) == 6_700_000, "a fresh disc keeps it of its own capacity");
+    long Extra(long fresh, long? cap, long every, long last) =>
+        (long)extra.Invoke(null, [fresh, cap, (every, last)])!;
+    ws.Assert(Extra(10_000_000, 7_000_000, 0, 3_300_000) == 3_700_000,
+        $"a disc 7 MB really holds keeps 3.3 MB of it (holds {Extra(10_000_000, 7_000_000, 0, 3_300_000):N0} for files)");
+    ws.Assert(Extra(10_000_000, null, 0, 3_300_000) == 6_700_000, "a fresh disc keeps it of its own capacity");
+    // Room for more than half of what the disc really holds is not kept there:
+    // a disc of 3 MB keeps no 3.3 MB for the catalog (it would hold 1 byte).
+    ws.Assert(Extra(10_000_000, 3_000_000, 0, 3_300_000) == 3_000_000,
+        $"a disc 3 MB really holds keeps no room it cannot (holds {Extra(10_000_000, 3_000_000, 0, 3_300_000):N0})");
+    ws.Assert(Extra(10_000_000, 3_000_000, 1_000_000, 3_300_000) == 2_000_000,
+        "and keeps what fits of the rest (1 MB for every disc)");
 });
 
 await runner.Run("the-catalogs-room-covers-records-of-long-paths", async ws =>
@@ -2382,7 +2613,14 @@ sealed class Workspace : IDisposable
     /// Run the restore script <paramref name="script"/> with <paramref name="args"/>:
     /// its exit code and all it printed, standard output then standard error.
     /// </summary>
-    public static async Task<(int Exit, string Said)> RunScriptAsync(string script, params string[] args)
+    public static Task<(int Exit, string Said)> RunScriptAsync(string script, params string[] args) =>
+        RunPythonAsync([script, .. args]);
+
+    /// <summary>
+    /// Run python with <paramref name="args"/>, <paramref name="input"/> on its
+    /// standard input (then closed): its exit code and all it printed.
+    /// </summary>
+    public static async Task<(int Exit, string Said)> RunPythonAsync(string[] args, string? input = null)
     {
         var python = new System.Diagnostics.ProcessStartInfo("python")
         {
@@ -2392,10 +2630,11 @@ sealed class Workspace : IDisposable
             UseShellExecute = false,
         };
         python.Environment["PYTHONIOENCODING"] = "utf-8";
-        python.ArgumentList.Add(script);
         foreach (string arg in args)
             python.ArgumentList.Add(arg);
         using var run = System.Diagnostics.Process.Start(python)!;
+        if (input is not null)
+            await run.StandardInput.WriteAsync(input);
         run.StandardInput.Close();
         var output = run.StandardOutput.ReadToEndAsync();
         var errors = run.StandardError.ReadToEndAsync();
@@ -2665,13 +2904,33 @@ sealed class Workspace : IDisposable
         return all;
     }
 
+    /// <summary>
+    /// Each of the set's disc labels, to the shelf disc that is it. The shelf
+    /// holds a folder per session burned, in order (only a disc's first carries
+    /// its identity file), the records one per session recorded, in order; a
+    /// disc set aside (it failed its read-back, so a blank one was burned in its
+    /// place) is on the shelf but not recorded, and is passed over: its identity
+    /// names a disc no record has.
+    /// </summary>
     public async Task<Dictionary<string, string>> BuildLabelToRootAsync(SimulatedDiscBurner burner)
     {
         var discs = (await Catalog.GetDiscsForBackupSetAsync(BackupSetId))
             .OrderBy(d => d.Id).ToList();
+        var recorded = discs.Select(d => d.PhysicalDiscId).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var shelf = new List<string>();
+        for (int n = 1; Directory.Exists(burner.GetDiscPath(RecorderId, n)); n++)
+        {
+            string root = burner.GetDiscPath(RecorderId, n);
+            string? file = new[] { "LithicBackup-Disc.id", "LBDISC.ID" }
+                .Select(name => Path.Combine(root, name)).FirstOrDefault(File.Exists);
+            string? id = file is null ? null : File.ReadAllLines(file)
+                .FirstOrDefault(l => l.StartsWith("disc ", StringComparison.Ordinal))?[5..].Trim();
+            if (id is null || recorded.Contains(id))
+                shelf.Add(root);
+        }
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < discs.Count; i++)
-            map[discs[i].Label] = burner.GetDiscPath(RecorderId, i + 1);
+            map[discs[i].Label] = i < shelf.Count ? shelf[i] : burner.GetDiscPath(RecorderId, i + 1);
         return map;
     }
 

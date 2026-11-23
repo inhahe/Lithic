@@ -50,6 +50,15 @@ internal static class BurnVerifier
         {
             ct.ThrowIfCancellationRequested();
 
+            // Cap the failure list so a wholesale-bad disc doesn't build a
+            // megabyte-long message; checked first, so a failure that skips the
+            // rest of an item is counted too.
+            if (failures.Count >= 50)
+            {
+                failures.Add("... (further mismatches not listed)");
+                break;
+            }
+
             string rel = item.DiscRelativePath;
             string sourcePath = item.SourceAbsolutePath;
             string discPath = Path.Combine(discRootPath, rel);
@@ -97,14 +106,6 @@ internal static class BurnVerifier
             }
 
             bytesVerified += sourceLength;
-
-            // Cap the failure list so a wholesale-bad disc doesn't build a
-            // megabyte-long message; the count below still reflects the total.
-            if (failures.Count >= 50)
-            {
-                failures.Add("... (further mismatches not listed)");
-                break;
-            }
         }
 
         progress?.Report(new BurnProgress

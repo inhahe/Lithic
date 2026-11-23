@@ -2594,8 +2594,13 @@ internal sealed class SqliteSetDatabase : IDisposable
                 }
                 // The snapshot's identity, which its discs name, replaces any the
                 // set was given before (one row: readers take it as the one).
-                if (HasColumn("SetIdentity", "Id")
-                    && Convert.ToInt64(new SqliteCommand("SELECT COUNT(*) FROM src.SetIdentity", _connection, tx).ExecuteScalar()) > 0)
+                bool HasIdentity()
+                {
+                    using var q = _connection.CreateCommand();
+                    q.CommandText = "SELECT COUNT(*) FROM src.SetIdentity";
+                    return Convert.ToInt64(q.ExecuteScalar()) > 0;
+                }
+                if (HasColumn("SetIdentity", "Id") && HasIdentity())
                 {
                     Execute("DELETE FROM main.SetIdentity");
                     Execute("INSERT INTO main.SetIdentity (Id) SELECT Id FROM src.SetIdentity LIMIT 1");

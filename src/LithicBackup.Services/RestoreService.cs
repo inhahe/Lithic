@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using LithicBackup.Core;
+using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 
@@ -198,18 +199,25 @@ public class RestoreService : IRestoreService
                     errors.Add($"Disc '{disc.Label}' was not inserted. Skipping {discGroup.Count()} files.");
                     continue;
                 }
+                if (!DiscIdentity.MayBe(disc.PhysicalDiscId, discRoot))
+                {
+                    errors.Add(AnotherDisc(disc.Label, discGroup.Count()));
+                    continue;
+                }
             }
             else
             {
                 // No callback — assume disc is already mounted; try common drive letters.
-                discRoot = await FindDiscRootAsync(disc, currentDestinations, ct);
+                var (found, sawAnother) = await FindDiscRootAsync(disc, currentDestinations, ct);
+                discRoot = found;
                 if (discRoot is null)
                 {
                     // Directory-mode backups store their data in a folder whose
                     // path is the disc label; optical backups use a volume
                     // label. Tailor the message so a missing backup folder
                     // isn't reported as a missing disc.
-                    errors.Add(LooksLikeDirectoryPath(disc.Label)
+                    errors.Add(sawAnother ? AnotherDisc(disc.Label, discGroup.Count())
+                        : LooksLikeDirectoryPath(disc.Label)
                         ? $"Backup folder not found: '{disc.Label}'. The backup data may have been moved or deleted. Skipping {discGroup.Count()} files."
                         : $"Could not find mounted disc '{disc.Label}'. Skipping {discGroup.Count()} files.");
                     continue;
@@ -330,6 +338,10 @@ public class RestoreService : IRestoreService
         if (string.IsNullOrWhiteSpace(discRoot) || !Directory.Exists(discRoot))
             throw new DirectoryNotFoundException(
                 $"The disc is not readable at '{discRoot}'. Insert the disc and try again.");
+        // Tested against this disc's records, another disc would fail every file,
+        // and be offered a re-burn it does not need.
+        if (!DiscIdentity.MayBe(disc.PhysicalDiscId, discRoot))
+            throw new WrongDiscException(disc.Label);
 
         string blockStore = Path.Combine(discRoot, "_blocks");
 
@@ -691,7 +703,9 @@ public class RestoreService : IRestoreService
 
             string? discRoot = DiscInsertCallback is not null
                 ? await DiscInsertCallback(chunkDisc.Label)
-                : FindDiscRoot(chunkDisc.Label);
+                : FindDiscRoot(chunkDisc).Root;
+            if (discRoot is not null && !DiscIdentity.MayBe(chunkDisc.PhysicalDiscId, discRoot))
+                discRoot = null;
             if (discRoot is null)
             {
                 errors.Add($"Could not mount disc '{chunkDisc.Label}' holding split-file chunks.");
@@ -856,14 +870,14 @@ public class RestoreService : IRestoreService
     /// Change Destination relabelled them, and only discs whose label matched the
     /// path being changed from. The label still wins whenever its folder exists.
     /// </remarks>
-    private async Task<string?> FindDiscRootAsync(
+    private async Task<(string? Root, bool SawAnother)> FindDiscRootAsync(
         DiscRecord disc, Dictionary<int, string?> currentDestinations, CancellationToken ct)
     {
-        string? root = FindDiscRoot(disc.Label);
-        if (root is not null)
-            return root;
+        var (root, sawAnother) = FindDiscRoot(disc);
+        if (root is not null || sawAnother)
+            return (root, sawAnother);
         if (disc.MediaType != MediaType.Directory && !LooksLikeDirectoryPath(disc.Label))
-            return null;
+            return (null, false);
 
         if (!currentDestinations.TryGetValue(disc.BackupSetId, out string? current))
         {
@@ -880,29 +894,47 @@ public class RestoreService : IRestoreService
             currentDestinations[disc.BackupSetId] = current;
         }
 
-        return current is not null && Directory.Exists(current) ? current : null;
+        return (current is not null && Directory.Exists(current) ? current : null, false);
     }
 
     /// <summary>
-    /// Try to find a mounted disc or directory backup target.
+    /// The mounted disc, or directory backup target, <paramref name="disc"/>
+    /// records: the root of a disc whose identity file names it, else of one
+    /// with its label that may be it (<see cref="DiscIdentity.MayBe"/>); and
+    /// whether a disc with its label was passed over for naming another disc.
     /// </summary>
-    private static string? FindDiscRoot(string discLabel)
+    private static (string? Root, bool SawAnother) FindDiscRoot(DiscRecord disc)
     {
         // For directory-mode backups, the label IS the target directory path.
-        if (Directory.Exists(discLabel))
-            return discLabel;
+        if (Directory.Exists(disc.Label))
+            return (disc.Label, false);
 
         // For optical discs, check mounted drives.
+        string? byLabel = null;
+        bool sawAnother = false;
         foreach (var drive in DriveInfo.GetDrives())
         {
-            if (drive.DriveType == DriveType.CDRom && drive.IsReady)
+            if (drive.DriveType != DriveType.CDRom || !drive.IsReady)
+                continue;
+            string root = drive.RootDirectory.FullName;
+            if (disc.PhysicalDiscId is { Length: > 0 } id
+                && DiscIdentity.ReadAt(root) is { } named
+                && string.Equals(named.Disc, id, StringComparison.OrdinalIgnoreCase))
+                return (root, false);
+            if (string.Equals(drive.VolumeLabel, disc.Label, StringComparison.OrdinalIgnoreCase))
             {
-                if (string.Equals(drive.VolumeLabel, discLabel, StringComparison.OrdinalIgnoreCase))
-                    return drive.RootDirectory.FullName;
+                if (DiscIdentity.MayBe(disc.PhysicalDiscId, root))
+                    byLabel ??= root;
+                else
+                    sawAnother = true;
             }
         }
-        return null;
+        return (byLabel, byLabel is null && sawAnother);
     }
+
+    /// <summary>What a restore says of the <paramref name="files"/> files of a disc it was given another disc for.</summary>
+    private static string AnotherDisc(string label, int files) =>
+        $"{new WrongDiscException(label).Message} Skipped {files} files.";
 
     /// <summary>
     /// Split a source path into its drive key (uppercase drive letter, or

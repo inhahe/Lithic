@@ -4400,8 +4400,7 @@ public class MainViewModel : ViewModelBase
             // share's top folders are ticked as a drive's are.
             if (driveDir.Name == "_")
             {
-                foreach (string folder in SeededShareFolders(driveDir))
-                    await sourceSelection.SelectSeededFolderAsync(folder);
+                await sourceSelection.SelectSeededFoldersAsync(SeededShareFolders(driveDir));
                 continue;
             }
 

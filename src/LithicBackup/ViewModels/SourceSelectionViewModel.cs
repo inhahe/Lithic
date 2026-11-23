@@ -1667,49 +1667,67 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
-    /// Tick <paramref name="path"/>, a folder a seeded mirror holds that is on
-    /// no drive in the tree (a share's): the row for it below a source that
-    /// holds it; else the sources below it, the folders the user chose; else a
-    /// source of its own, added (kept as "not found" when it cannot be reached
-    /// now, as a saved source is).
+    /// Tick <paramref name="paths"/>, folders a seeded mirror holds that are on
+    /// no drive in the tree (shares'): for each, the row for it below a source
+    /// that holds it; else the sources below it, the folders the user chose;
+    /// else a source of its own, added, kept as "not found" when it cannot be
+    /// reached now (as a saved source is). Whether they can be reached is asked
+    /// of each share once, every share at once, off the UI thread: a server that
+    /// is off takes many seconds to answer each question.
     /// </summary>
-    internal async Task SelectSeededFolderAsync(string path)
+    internal async Task SelectSeededFoldersAsync(IReadOnlyList<string> paths)
     {
         if (RootNode is null) return;
-        string want = path.TrimEnd('\\');
-        static bool Holds(string folder, string p) =>
-            p.Equals(folder, StringComparison.OrdinalIgnoreCase)
-            || p.StartsWith(folder + @"\", StringComparison.OrdinalIgnoreCase);
-
-        var node = RootNode.Children.FirstOrDefault(c => Holds(c.Path.TrimEnd('\\'), want));
-        if (node is not null)
+        var toAdd = new List<string>();
+        foreach (string path in paths)
         {
-            while (!node.Path.TrimEnd('\\').Equals(want, StringComparison.OrdinalIgnoreCase))
+            string want = path.TrimEnd('\\');
+            var node = RootNode.Children.FirstOrDefault(c => DirectoryPrefixSet.IsPathUnderRoot(want, c.Path));
+            if (node is not null)
             {
-                await node.EnsureChildrenLoadedAsync();
-                node.IsExpanded = true;
-                var next = node.Children.FirstOrDefault(c => Holds(c.Path.TrimEnd('\\'), want));
-                if (next is null)
-                    return;
-                node = next;
+                while (node is not null && !node.Path.TrimEnd('\\').Equals(want, StringComparison.OrdinalIgnoreCase))
+                {
+                    await node.EnsureChildrenLoadedAsync();
+                    node.IsExpanded = true;
+                    node = node.Children.FirstOrDefault(c => DirectoryPrefixSet.IsPathUnderRoot(want, c.Path));
+                }
+                if (node is not null)
+                    node.IsSelected = true;
+                continue;
             }
-            node.IsSelected = true;
-            RefreshHasSelection();
-            return;
+
+            var within = RootNode.Children.Where(c => DirectoryPrefixSet.IsPathUnderRoot(c.Path, want)).ToList();
+            foreach (var source in within)
+                source.IsSelected = true;
+            if (within.Count == 0 && !toAdd.Contains(want, StringComparer.OrdinalIgnoreCase))
+                toAdd.Add(want);
         }
 
-        var within = RootNode.Children.Where(c => Holds(want, c.Path.TrimEnd('\\'))).ToList();
-        foreach (var source in within)
-            source.IsSelected = true;
-        if (within.Count == 0)
+        var present = await ReachableFoldersAsync(toAdd);
+        foreach (string want in toAdd)
         {
-            if (await Task.Run(() => Directory.Exists(want)))
+            if (present.Contains(want))
                 AddPathNode(want, isSelected: true);
             else
                 RootNode.Children.Add(SourceSelectionNodeViewModel.CreateMissingNode(
                     new SourceSelection { Path = want, IsDirectory = true, IsSelected = true }, RootNode));
         }
         RefreshHasSelection();
+    }
+
+    /// <summary>
+    /// Of <paramref name="folders"/>, those that exist now: each share's root
+    /// (<c>\\server\share</c>) asked first, and its folders only when it answers;
+    /// the shares all at once.
+    /// </summary>
+    private static async Task<HashSet<string>> ReachableFoldersAsync(IEnumerable<string> folders)
+    {
+        var found = await Task.WhenAll(folders
+            .GroupBy(f => Path.GetPathRoot(f) ?? f, StringComparer.OrdinalIgnoreCase)
+            .Select(share => Task.Run(() => Directory.Exists(share.Key)
+                ? share.Where(Directory.Exists).ToList()
+                : [])));
+        return found.SelectMany(f => f).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -296,10 +296,14 @@ public class BackupOrchestrator : IBackupOrchestrator
             : allocations.Count > 0 ? allocations.Max(a => a.TotalBytes + a.FreeBytes)
             : DefaultDiscCapacity;
         // Such a disc keeps the room the plan's last keeps (it may turn out to
-        // be the last): for what every fresh disc carries, and the catalog.
-        var (extraEvery, extraLast) = RoomKept(plan.Job, backupSetId,
-            plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles), freshCapacity);
-        long extraReserve = extraEvery + extraLast;
+        // be the last): for what every fresh disc carries, and the catalog; as
+        // much of it as a disc of what such a disc really holds keeps.
+        var extraWanted = RoomWanted(plan.Job, backupSetId, plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles));
+        long ExtraReserve()
+        {
+            var (every, last) = RoomOn(Math.Min(freshCapacity, capacityCap ?? long.MaxValue), extraWanted);
+            return every + last;
+        }
 
         // Whether a planned file will still be burned when its disc comes: there,
         // and for a consolidation (which takes no changed file) unchanged.
@@ -365,7 +369,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             // Never exceed a real capacity already discovered on an earlier disc.
             long discCapacityForDisc = allocation is not null
                 ? Math.Min(allocation.TotalBytes + allocation.FreeBytes, capacityCap ?? long.MaxValue)
-                : ExtraDiscCapacity(freshCapacity, capacityCap, extraReserve);
+                : ExtraDiscCapacity(freshCapacity, capacityCap, extraWanted);
             // Numbered by the discs burned: a slot whose files all dropped out
             // burns nothing, and takes no number.
             int discSequence = sequenceBase + discsWritten + 1;
@@ -433,7 +437,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     ? await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
                     : null;
                 bool appending = driveDisc is not null
-                    && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? extraReserve));
+                    && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? ExtraReserve()));
                 if (anyLeft && !appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
                         plannedBytes, requestBlankDisc, ct);
@@ -1071,7 +1075,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (appending
                     && (await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
                             != driveDisc
-                        || !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? extraReserve))))
+                        || !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? ExtraReserve()))))
                     appending = false;
                 if (!appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
@@ -1247,7 +1251,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     // Room: what the plan kept, and no more than the disc settled on
                     // holds (a disc smaller than planned may still hold the files).
                     long besideIt = stagedBytes + softwareItems.Sum(b => new FileInfo(b.SourceAbsolutePath).Length);
-                    long room = discCapacity + (allocation?.ReservedBytes ?? extraReserve) - besideIt;
+                    long room = discCapacity + (allocation?.ReservedBytes ?? ExtraReserve()) - besideIt;
                     long holds = media is null ? 0
                         : media.FreeSpaceBytes > 0 ? media.FreeSpaceBytes : media.TotalCapacityBytes;
                     if (holds > 0)
@@ -1940,15 +1944,34 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// not fit.
     /// </summary>
     private (long EveryDisc, long LastDisc) RoomKept(
-        BackupJob job, int? backupSetId, IEnumerable<ScannedFile> recorded, long freshCapacity)
+        BackupJob job, int? backupSetId, IEnumerable<ScannedFile> recorded, long freshCapacity) =>
+        RoomOn(freshCapacity, RoomWanted(job, backupSetId, recorded));
+
+    /// <summary>
+    /// The room <see cref="RoomKept"/> would keep on a disc big enough for it all:
+    /// on every disc, and on the last.
+    /// </summary>
+    private (long EveryDisc, long LastDisc) RoomWanted(
+        BackupJob job, int? backupSetId, IEnumerable<ScannedFile> recorded)
     {
         long everyDisc = IdentityRoom
             + (job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0)
             + (job.IncludeRestoreScriptOnDisc ? RestoreScript.Value.Length : 0);
         long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, recorded) : 0;
-        if (everyDisc * 2 > freshCapacity)
+        return (everyDisc, lastDisc);
+    }
+
+    /// <summary>
+    /// Of the room <paramref name="wanted"/> (<see cref="RoomWanted"/>), what a
+    /// disc holding <paramref name="capacity"/> keeps: none of either part that
+    /// would take more than half of it, so the files keep at least half.
+    /// </summary>
+    private static (long EveryDisc, long LastDisc) RoomOn(long capacity, (long EveryDisc, long LastDisc) wanted)
+    {
+        var (everyDisc, lastDisc) = wanted;
+        if (everyDisc * 2 > capacity)
             everyDisc = 0;
-        if ((everyDisc + lastDisc) * 2 > freshCapacity)
+        if ((everyDisc + lastDisc) * 2 > capacity)
             lastDisc = 0;
         return (everyDisc, lastDisc);
     }
@@ -1957,11 +1980,15 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// What a disc the run opens past its allocations holds for files: a fresh
     /// disc's capacity (<paramref name="fresh"/>), within the real capacity an
     /// earlier disc turned out to have (<paramref name="cap"/>, if one fell
-    /// short), less the room it keeps in case it is the last
-    /// (<paramref name="reserve"/>): kept out of what the disc really holds.
+    /// short), less the room of <paramref name="wanted"/> a disc of that size
+    /// keeps (<see cref="RoomOn"/>) in case it is the last.
     /// </summary>
-    private static long ExtraDiscCapacity(long fresh, long? cap, long reserve) =>
-        Math.Max(1, Math.Min(fresh, cap ?? long.MaxValue) - reserve);
+    private static long ExtraDiscCapacity(long fresh, long? cap, (long EveryDisc, long LastDisc) wanted)
+    {
+        long holds = Math.Min(fresh, cap ?? long.MaxValue);
+        var (everyDisc, lastDisc) = RoomOn(holds, wanted);
+        return Math.Max(1, holds - everyDisc - lastDisc);
+    }
 
     /// <summary>
     /// A generous estimate of the catalog's size on a run's last disc: the set's
