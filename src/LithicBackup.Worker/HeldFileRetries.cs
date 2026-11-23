@@ -52,7 +52,10 @@ public sealed class HeldFileRetries
     /// program held them. A file it got through and did not fail ends its tries.
     /// One it failed is tried again after its next delay, or given up, if another
     /// program held it, or if it had a try scheduled already (whatever failed it
-    /// now: a destination unplugged, say, which the next try may find back).
+    /// now: a destination unplugged, say, which the next try may find back). A
+    /// failure before its try falls due (a scan's, another run's) leaves that try
+    /// as it is: only the tries count, so runs that overlap (a full scan and the
+    /// reconciling scan straight after it) cannot spend a file's tries in seconds.
     /// <paramref name="stoppedEarly"/>: the run stopped before it got through all
     /// of them (the destination full), so no file's tries end.
     /// </summary>
@@ -78,7 +81,10 @@ public sealed class HeldFileRetries
                 continue;   // a failure of its own, none of the tries' business
             if (_givenUp.Contains(path))
                 continue;
-            int failures = _scheduled.TryGetValue(path, out var entry) ? entry.Failures + 1 : 1;
+            bool isScheduled = _scheduled.TryGetValue(path, out var entry);
+            if (isScheduled && now < entry.DueUtc)
+                continue;
+            int failures = isScheduled ? entry.Failures + 1 : 1;
             bool chronic = _chronic.Contains(path);
             if (failures > Delays.Count)
             {

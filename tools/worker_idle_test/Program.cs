@@ -1117,15 +1117,17 @@ void PartD()
     var first = r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
     Check(r.DueUtc(a) == t0 + delays[0] && first.Tries.Single() is { Held: true, Chronic: false } t1 && t1.Delay == delays[0],
         $"D1 held once, a file is tried again after {delays[0]}");
+    // Each try fails at the time it falls due.
     var times = new List<TimeSpan?> { r.DueUtc(a) - t0 };
     for (int i = 1; i < delays.Count; i++)
     {
-        r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
-        times.Add(r.DueUtc(a) - t0);
+        var tried = r.DueUtc(a)!.Value;
+        r.Record([a], Failed((a, true)), stoppedEarly: false, tried);
+        times.Add(r.DueUtc(a) - tried);
     }
     Check(times.SequenceEqual(delays.Select(d => (TimeSpan?)d)),
         $"D2 held again, after each delay in turn ({string.Join(", ", times)})");
-    var last = r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    var last = r.Record([a], Failed((a, true)), stoppedEarly: false, r.DueUtc(a)!.Value);
     Check(r.DueUtc(a) is null && r.IsGivenUp(a) && last.GivenUp.Single() == (a, false),
         $"D3 held at all {delays.Count + 1} tries, it is given up");
     r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
@@ -1166,23 +1168,33 @@ void PartD()
     s9.Postpone([a, b], t9);
     Check(s9.DueUtc(a) == t9 + delays[0] && s9.DueUtc(b) is null,
         "D9 a run that throws puts a scheduled try off by its delay, and schedules no other");
-    s9.Record([a], Failed((a, true)), stoppedEarly: false, t9);
-    Check(s9.DueUtc(a) == t9 + delays[1], "D9 without counting it as a failure");
+    var t9b = t9 + delays[0];
+    s9.Record([a], Failed((a, true)), stoppedEarly: false, t9b);
+    Check(s9.DueUtc(a) == t9b + delays[1], "D9 without counting it as a failure");
 
     var s10 = new HeldFileRetries();
     s10.Record([a], Failed((a, true)), stoppedEarly: false, t0);
-    var other = s10.Record([a, b], Failed((a, false), (b, false)), stoppedEarly: false, t0);
-    Check(s10.DueUtc(a) == t0 + delays[1] && s10.DueUtc(b) is null && other.Tries.Single() is { Held: false },
+    var t10 = t0 + delays[0];
+    var other = s10.Record([a, b], Failed((a, false), (b, false)), stoppedEarly: false, t10);
+    Check(s10.DueUtc(a) == t10 + delays[1] && s10.DueUtc(b) is null && other.Tries.Single() is { Held: false },
         "D10 a scheduled file failing otherwise (its destination gone) is tried again; one never held is not");
 
     var s11 = new HeldFileRetries();
     s11.Record([a, b], Failed((a, true), (b, true)), stoppedEarly: false, t0);
-    s11.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    s11.Record([b], Failed((b, true)), stoppedEarly: false, t0 + delays[0]);
     Check(s11.Due(t0 + delays[0]).SequenceEqual([a]) && s11.NextDueUtc(_ => true) == t0 + delays[0]
-          && s11.NextDueUtc(p => p != a) == t0 + delays[1],
+          && s11.NextDueUtc(p => p != a) == t0 + delays[0] + delays[1],
         "D11 Due and NextDueUtc say which tries fall due when, of the files asked about");
     s11.Remove(a);
     Check(s11.DueUtc(a) is null, "D12 a file no longer the set's is forgotten");
+
+    var s13 = new HeldFileRetries();
+    s13.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    var early = s13.Record([a], Failed((a, true)), stoppedEarly: false, t0 + TimeSpan.FromSeconds(5));
+    Check(s13.DueUtc(a) == t0 + delays[0] && early.Tries.Count == 0,
+        "D13 a failure before its try falls due (a scan's, another run's) leaves the try as it is");
+    s13.Record([a], Failed((a, true)), stoppedEarly: false, t0 + delays[0]);
+    Check(s13.DueUtc(a) == t0 + delays[0] + delays[1], "D13 and the try, failing, counts");
 }
 #endif
 
@@ -1226,16 +1238,11 @@ static string? FindFile(string dir, string name)
     }
 }
 
-// How long to wait for the try a test's held file was given last, and then
-// some. More than one run may find it held before the test lets it go: without
-// the journal (the harness is not elevated) the Worker's file-system watcher
-// starts with a full scan of its own, just after the first, and each run that
-// finds the file held puts its next try further off.
 /// <summary>
-/// How long a file let go may wait for its retry: until the try after the one
-/// last scheduled. A run reading the file as it is let go (the reconciling scan
-/// the watcher fallback starts, say) can find it held once more, which puts its
-/// next try one delay further off.
+/// How long a file let go waits for its retry: the delay of the try it was
+/// given last, and some. A run that finds it held before that try is due (the
+/// reconciling scan the watcher fallback starts just after the first, the
+/// harness not being elevated for the journal) leaves the try as it is.
 /// </summary>
 static TimeSpan UntilLastTry(Rig rig)
 {
@@ -1244,9 +1251,7 @@ static TimeSpan UntilLastTry(Rig rig)
                 && TimeSpan.TryParse(last[(last.LastIndexOf("trying again in ", StringComparison.Ordinal) + 16)..].TrimEnd('.'), out var d)
         ? d
         : HeldFileRetries.Delays[0];
-    int at = HeldFileRetries.Delays.ToList().IndexOf(delay);
-    var next = at >= 0 && at + 1 < HeldFileRetries.Delays.Count ? HeldFileRetries.Delays[at + 1] : delay;
-    return next + TimeSpan.FromSeconds(45);
+    return delay + TimeSpan.FromSeconds(45);
 }
 
 static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan timeout)

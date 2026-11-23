@@ -2165,7 +2165,10 @@ full scan (not for a set waiting to reconcile, as the loop does not).
 
 - A run that backs the file up ends its tries. One that fails it again
   schedules the next, whatever failed it, once it has a try scheduled: a
-  destination unplugged during the try is found back by the next.
+  destination unplugged during the try is found back by the next. A failure
+  before the try falls due (a full scan's, the reconciling scan that follows it
+  when the journal is not to be had) leaves the try as it is: only the tries
+  count, so runs that overlap cannot spend a file's tries in seconds.
 - A change of the file starts its tries over, even once given up: a document
   saved while its program holds it must be tried until that program lets go.
 - A run stopped by a full destination ends no file's tries, not knowing which

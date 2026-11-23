@@ -1,6 +1,6 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## FIXED: worker_idle_test C17 failed when the Worker's reconciling scan won a race (seen and fixed 2026-11-23)
+## FIXED: a held file's retries were spent by runs before its try fell due (seen and fixed 2026-11-23)
 
 C17 holds a file through the Worker's first full scan, lets it go once that
 scan has failed it (retry in 30 s), and waits 30 s + 45 s for the retry. Run
@@ -9,8 +9,12 @@ which starts a second, reconciling scan at once; when that scan read the file
 before the test let it go, it failed it again, putting the next try 2 minutes
 off, past the wait. It lost the race in every run in the main tree and won it
 in every run in a second worktree (bisected to no commit: C17 passed at each).
-The Worker behaves as designed; the test now waits until the try after the one
-last scheduled (`UntilLastTry`).
+That second failure should not have counted: `HeldFileRetries.Record` counted a
+failure from any run, one before the file's try was due included, so runs that
+overlap (a full scan and the reconciling scan straight after it, or a few more)
+lengthened its delays and could give it up within a minute rather than over the
+hour its schedule spans. A failure before its try falls due now leaves the try
+as it is (D13), and C17 waits for the try it was given, as it did.
 
 ## FIXED: the in-app restore, and Test Disc, took another set's disc for this set's (seen and fixed 2026-11-23)
 
