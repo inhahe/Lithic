@@ -260,25 +260,18 @@ public class RestoreService : IRestoreService
                         Directory.CreateDirectory(destDir);
 
                     string root = discRoot;
-                    await RestoreVerifiedAsync(destPath, record.Hash ?? "", temp =>
-                    {
-                        if (record.IsZipped)
-                            return UnzipFileAsync(Path.Combine(root, record.DiscPath), temp, ct);
-                        // A .fileref stores no bytes: its content is a plain copy
-                        // elsewhere in the tree, found through the catalog by hash.
-                        if (record.IsFileRef)
-                            return RestoreFileRefAsync(disc.BackupSetId, record.Hash!, root, temp, ct);
-                        if (record.IsDeduped)
-                            return ReassembleDedupFileAsync(
-                                Path.Combine(root, record.DiscPath), Path.Combine(root, "_blocks"), temp, ct);
-                        File.Copy(Path.Combine(root, record.DiscPath), temp, overwrite: true);
-                        return Task.CompletedTask;
-                    }, ct);
+                    // A .fileref stores no bytes: its content is a plain copy
+                    // elsewhere in the tree, found through the catalog by hash.
+                    await RestoredFiles.RestoreVerifiedAsync(destPath, record.Hash ?? "", temp =>
+                        record.IsZipped ? UnzipFileAsync(Path.Combine(root, record.DiscPath), temp, ct)
+                        : record.IsFileRef ? RestoreFileRefAsync(disc.BackupSetId, record.Hash!, root, temp, ct)
+                        : record.IsDeduped ? ReassembleDedupAsync(Path.Combine(root, record.DiscPath), Path.Combine(root, "_blocks"), temp, ct)
+                        : RestoredFiles.WriteHashingAsync(temp, [() => RestoredFiles.OpenRead(Path.Combine(root, record.DiscPath))], ct), ct);
 
                     filesCompleted++;
                     bytesCompleted += record.SizeBytes;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     errors.Add($"Failed to restore '{record.SourcePath}': {ex.Message}");
                 }
@@ -454,7 +447,7 @@ public class RestoreService : IRestoreService
                     return Issue(DiscFileIssueKind.SizeMismatch,
                         $"Backing copy {len:N0} B, expected {record.SizeBytes:N0} B.");
 
-                if (verifyContents && !HashEquals(await HashFileAsync(plainPath, ct), record.Hash))
+                if (verifyContents && !HashEquals(await RestoredFiles.HashFileAsync(plainPath, ct), record.Hash))
                     return Issue(DiscFileIssueKind.ContentMismatch,
                         "Backing copy content does not match the catalog hash.");
                 return null;
@@ -521,7 +514,7 @@ public class RestoreService : IRestoreService
                 return Issue(DiscFileIssueKind.SizeMismatch,
                     $"Disc copy {plainLen:N0} B, expected {record.SizeBytes:N0} B.");
 
-            if (verifyContents && !HashEquals(await HashFileAsync(plainFile, ct), record.Hash))
+            if (verifyContents && !HashEquals(await RestoredFiles.HashFileAsync(plainFile, ct), record.Hash))
                 return Issue(DiscFileIssueKind.ContentMismatch,
                     "Disc copy content does not match the catalog hash.");
             return null;
@@ -542,13 +535,6 @@ public class RestoreService : IRestoreService
 
     private static bool HashEquals(string a, string b) =>
         string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-
-    private static async Task<string> HashFileAsync(string path, CancellationToken ct)
-    {
-        await using var s = new FileStream(
-            path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
-        return Convert.ToHexString(await SHA256.HashDataAsync(s, ct)).ToLowerInvariant();
-    }
 
     private static async Task<string> HashStreamsAsync(
         IEnumerable<string> filePaths, CancellationToken ct)
@@ -596,8 +582,11 @@ public class RestoreService : IRestoreService
     /// Reassemble every split file from its chunks, which may live on different
     /// discs. Chunks are grouped by disc so each disc is mounted at most once; each
     /// chunk is written at its recorded byte offset, so cross-disc files reassemble
-    /// correctly regardless of the order discs are inserted. Returns the number of
-    /// split files fully restored and their total bytes.
+    /// correctly regardless of the order discs are inserted. Each file is written
+    /// to a temporary file, and moved to its name once whole and checked
+    /// (<see cref="MoveIntoPlaceIfRightAsync"/>); one not moved is deleted however
+    /// the restore ends, a cancel included. Returns the number of split files
+    /// fully restored and their total bytes.
     /// </summary>
     private async Task<(int Files, long Bytes)> RestoreSplitFilesAsync(
         IReadOnlyList<RestorableFile> splitFiles,
@@ -615,214 +604,165 @@ public class RestoreService : IRestoreService
         var discById = (await _catalog.GetDiscsForBackupSetAsync(setId, ct))
             .ToDictionary(d => d.Id);
 
-        // Map each split file to its destination path, truncating/pre-sizing the
-        // destination so offset writes land correctly with no stale trailing data.
-        var destByRecordId = new Dictionary<long, string>();
-        var finalByRecordId = new Dictionary<long, string>();
+        // Each split file's temporary file (pre-sized, so offset writes land with
+        // no stale trailing data) and its name; the files that lost a chunk; and
+        // the chunks grouped by the disc they live on.
+        var targets = new Dictionary<long, (string Temp, string Final)>();
         var failedRecordIds = new HashSet<long>();
-        // Chunks grouped by the disc they live on: discId -> (destPath, chunk).
-        var chunksByDisc = new Dictionary<int, List<(string DestPath, FileChunk Chunk)>>();
-
-        foreach (var sf in splitFiles)
-        {
-            var record = sf.Record;
-            var (driveKey, relative) = SplitSourcePath(record.SourcePath);
-            if (!driveDestinations.TryGetValue(driveKey, out var destRoot)
-                || string.IsNullOrWhiteSpace(destRoot))
-            {
-                errors.Add($"No destination set for drive '{driveKey}:' — skipping '{record.SourcePath}'.");
-                failedRecordIds.Add(record.Id);
-                continue;
-            }
-
-            // Its chunks are written to a temporary file, checked once whole, and
-            // only then moved to its name (see RestoreVerifiedAsync).
-            string destPath = Path.Combine(destRoot, relative);
-            string temp = TemporaryPath(destPath);
-            try
-            {
-                string? destDir = Path.GetDirectoryName(destPath);
-                if (destDir is not null)
-                    Directory.CreateDirectory(destDir);
-                await using var fs = new FileStream(
-                    temp, FileMode.Create, FileAccess.Write, FileShare.None);
-                fs.SetLength(record.SizeBytes);
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"Failed to prepare '{record.SourcePath}': {ex.Message}");
-                failedRecordIds.Add(record.Id);
-                continue;
-            }
-
-            destByRecordId[record.Id] = temp;
-            finalByRecordId[record.Id] = destPath;
-            foreach (var chunk in sf.Chunks)
-            {
-                if (!chunksByDisc.TryGetValue(chunk.DiscId, out var list))
-                    chunksByDisc[chunk.DiscId] = list = new List<(string, FileChunk)>();
-                list.Add((temp, chunk));
-            }
-        }
-
-        // Track which record each chunk belongs to so we can null out counts for
-        // files that lose any chunk.
-        var recordIdByDest = destByRecordId.ToDictionary(kv => kv.Value, kv => kv.Key);
-
-        foreach (var (discId, placements) in chunksByDisc.OrderBy(kv => kv.Key))
-        {
-            ct.ThrowIfCancellationRequested();
-
-            if (!discById.TryGetValue(discId, out var chunkDisc))
-            {
-                errors.Add($"Chunk references unknown disc id {discId}.");
-                foreach (var (destPath, _) in placements)
-                    if (recordIdByDest.TryGetValue(destPath, out var rid)) failedRecordIds.Add(rid);
-                continue;
-            }
-
-            progress?.Report(new RestoreProgress
-            {
-                CurrentFile = $"Please insert disc: {chunkDisc.Label}",
-                FilesCompleted = filesCompletedSoFar,
-                TotalFiles = totalFiles,
-                BytesCompleted = bytesCompletedSoFar,
-                TotalBytes = totalBytes,
-                Percentage = totalBytes > 0 ? (double)bytesCompletedSoFar / totalBytes * 100 : 0,
-                RequiredDiscId = chunkDisc.Id,
-                RequiredDiscLabel = chunkDisc.Label,
-            });
-
-            var (discRoot, sawAnother) = DiscInsertCallback is not null
-                ? (await DiscInsertCallback(chunkDisc.Label), false)
-                : FindDiscRoot(chunkDisc);
-            if (discRoot is not null && !DiscIdentity.MayBe(chunkDisc.PhysicalDiscId, discRoot))
-                (discRoot, sawAnother) = (null, true);
-            if (discRoot is null)
-            {
-                errors.Add(sawAnother
-                    ? $"{new WrongDiscException(chunkDisc.Label).Message} Its split-file chunks are not restored."
-                    : $"Could not mount disc '{chunkDisc.Label}' holding split-file chunks.");
-                foreach (var (destPath, _) in placements)
-                    if (recordIdByDest.TryGetValue(destPath, out var rid)) failedRecordIds.Add(rid);
-                continue;
-            }
-
-            foreach (var (destPath, chunk) in placements)
-            {
-                ct.ThrowIfCancellationRequested();
-                string chunkPath = Path.Combine(discRoot, chunk.DiscFilename);
-                try
-                {
-                    if (!File.Exists(chunkPath))
-                        throw new FileNotFoundException($"Chunk file not found: {chunkPath}", chunkPath);
-
-                    await using var chunkStream = new FileStream(
-                        chunkPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                        bufferSize: 81920, useAsync: true);
-                    await using var destStream = new FileStream(
-                        destPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite,
-                        bufferSize: 81920, useAsync: true);
-                    destStream.Seek(chunk.Offset, SeekOrigin.Begin);
-                    await chunkStream.CopyToAsync(destStream, ct);
-                }
-                catch (Exception ex)
-                {
-                    errors.Add($"Failed to restore chunk {chunk.Sequence} from '{chunkDisc.Label}': {ex.Message}");
-                    if (recordIdByDest.TryGetValue(destPath, out var rid)) failedRecordIds.Add(rid);
-                }
-            }
-        }
-
-        int filesRestored = 0;
-        long bytesRestored = 0;
-        foreach (var sf in splitFiles)
-        {
-            if (!destByRecordId.TryGetValue(sf.Record.Id, out var temp))
-                continue;
-            try
-            {
-                if (failedRecordIds.Contains(sf.Record.Id))
-                    continue;
-                await MoveIntoPlaceIfRightAsync(temp, finalByRecordId[sf.Record.Id], sf.Record.Hash ?? "", ct);
-                filesRestored++;
-                bytesRestored += sf.Record.SizeBytes;
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"Failed to restore '{sf.Record.SourcePath}': {ex.Message}");
-            }
-            finally
-            {
-                DeleteTemporary(temp);
-            }
-        }
-        return (filesRestored, bytesRestored);
-    }
-
-    /// <summary>
-    /// Write a file's content with <paramref name="write"/> to a temporary file
-    /// beside <paramref name="destPath"/> (given its path), check it, and only
-    /// then move it to <paramref name="destPath"/>, replacing what is there (see
-    /// <see cref="MoveIntoPlaceIfRightAsync"/>).
-    /// </summary>
-    private static async Task RestoreVerifiedAsync(
-        string destPath, string hash, Func<string, Task> write, CancellationToken ct)
-    {
-        string temp = TemporaryPath(destPath);
+        var chunksByDisc = new Dictionary<int, List<(long RecordId, FileChunk Chunk)>>();
         try
         {
-            await write(temp);
-            await MoveIntoPlaceIfRightAsync(temp, destPath, hash, ct);
+            foreach (var sf in splitFiles)
+            {
+                var record = sf.Record;
+                var (driveKey, relative) = SplitSourcePath(record.SourcePath);
+                if (!driveDestinations.TryGetValue(driveKey, out var destRoot)
+                    || string.IsNullOrWhiteSpace(destRoot))
+                {
+                    errors.Add($"No destination set for drive '{driveKey}:' — skipping '{record.SourcePath}'.");
+                    failedRecordIds.Add(record.Id);
+                    continue;
+                }
+
+                string destPath = Path.Combine(destRoot, relative);
+                string temp = RestoredFiles.TemporaryPath(destPath);
+                try
+                {
+                    string? destDir = Path.GetDirectoryName(destPath);
+                    if (destDir is not null)
+                        Directory.CreateDirectory(destDir);
+                    RestoredFiles.DeleteTemporary(temp);
+                    await using var fs = new FileStream(
+                        temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    fs.SetLength(record.SizeBytes);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    errors.Add($"Failed to prepare '{record.SourcePath}': {ex.Message}");
+                    failedRecordIds.Add(record.Id);
+                    continue;
+                }
+
+                targets[record.Id] = (temp, destPath);
+                foreach (var chunk in sf.Chunks)
+                {
+                    if (!chunksByDisc.TryGetValue(chunk.DiscId, out var list))
+                        chunksByDisc[chunk.DiscId] = list = [];
+                    list.Add((record.Id, chunk));
+                }
+            }
+
+            foreach (var (discId, placements) in chunksByDisc.OrderBy(kv => kv.Key))
+            {
+                ct.ThrowIfCancellationRequested();
+
+                if (!discById.TryGetValue(discId, out var chunkDisc))
+                {
+                    errors.Add($"Chunk references unknown disc id {discId}.");
+                    failedRecordIds.UnionWith(placements.Select(p => p.RecordId));
+                    continue;
+                }
+
+                progress?.Report(new RestoreProgress
+                {
+                    CurrentFile = $"Please insert disc: {chunkDisc.Label}",
+                    FilesCompleted = filesCompletedSoFar,
+                    TotalFiles = totalFiles,
+                    BytesCompleted = bytesCompletedSoFar,
+                    TotalBytes = totalBytes,
+                    Percentage = totalBytes > 0 ? (double)bytesCompletedSoFar / totalBytes * 100 : 0,
+                    RequiredDiscId = chunkDisc.Id,
+                    RequiredDiscLabel = chunkDisc.Label,
+                });
+
+                // FindDiscRoot passes over another disc itself; a root the
+                // callback gives is checked here.
+                string? discRoot;
+                bool sawAnother;
+                if (DiscInsertCallback is not null)
+                {
+                    discRoot = await DiscInsertCallback(chunkDisc.Label);
+                    sawAnother = discRoot is not null && !DiscIdentity.MayBe(chunkDisc.PhysicalDiscId, discRoot);
+                    if (sawAnother)
+                        discRoot = null;
+                }
+                else
+                {
+                    (discRoot, sawAnother) = FindDiscRoot(chunkDisc);
+                }
+                if (discRoot is null)
+                {
+                    errors.Add(sawAnother
+                        ? $"{new WrongDiscException(chunkDisc.Label).Message} Its split-file chunks are not restored."
+                        : $"Could not mount disc '{chunkDisc.Label}' holding split-file chunks.");
+                    failedRecordIds.UnionWith(placements.Select(p => p.RecordId));
+                    continue;
+                }
+
+                foreach (var (recordId, chunk) in placements)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!targets.TryGetValue(recordId, out var target))
+                        continue;
+                    string chunkPath = Path.Combine(discRoot, chunk.DiscFilename);
+                    try
+                    {
+                        if (!File.Exists(chunkPath))
+                            throw new FileNotFoundException($"Chunk file not found: {chunkPath}", chunkPath);
+
+                        await using var chunkStream = RestoredFiles.OpenRead(chunkPath);
+                        await using var destStream = new FileStream(
+                            target.Temp, FileMode.Open, FileAccess.Write, FileShare.ReadWrite,
+                            bufferSize: 81920, useAsync: true);
+                        destStream.Seek(chunk.Offset, SeekOrigin.Begin);
+                        await chunkStream.CopyToAsync(destStream, ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        errors.Add($"Failed to restore chunk {chunk.Sequence} from '{chunkDisc.Label}': {ex.Message}");
+                        failedRecordIds.Add(recordId);
+                    }
+                }
+            }
+
+            int filesRestored = 0;
+            long bytesRestored = 0;
+            foreach (var sf in splitFiles)
+            {
+                if (!targets.TryGetValue(sf.Record.Id, out var target) || failedRecordIds.Contains(sf.Record.Id))
+                    continue;
+                try
+                {
+                    // Written at offsets, in any order: hashed once whole.
+                    await RestoredFiles.MoveIntoPlaceIfRightAsync(target.Temp, target.Final, sf.Record.Hash ?? "", null, ct);
+                    filesRestored++;
+                    bytesRestored += sf.Record.SizeBytes;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    errors.Add($"Failed to restore '{sf.Record.SourcePath}': {ex.Message}");
+                }
+            }
+            return (filesRestored, bytesRestored);
         }
         finally
         {
-            DeleteTemporary(temp);
+            foreach (var (temp, _) in targets.Values)
+                RestoredFiles.DeleteTemporary(temp);
         }
     }
 
-    /// <summary>
-    /// Move the restored copy at <paramref name="temp"/> to
-    /// <paramref name="destPath"/>, replacing what is there, if its content is
-    /// <paramref name="hash"/> (the record's; empty for one seeded without
-    /// hashing, which is not checked). One that is not (a disc gone bad, a file of
-    /// another disc's) throws, and never replaces the file at the destination,
-    /// which may be the user's own.
-    /// </summary>
-    private static async Task MoveIntoPlaceIfRightAsync(string temp, string destPath, string hash, CancellationToken ct)
-    {
-        if (hash.Length > 0 && !string.Equals(await HashFileAsync(temp, ct), hash, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("its copy is not the content backed up (its hash differs); "
-                + "the file at the destination is left as it was.");
-        File.Move(temp, destPath, overwrite: true);
-    }
+    /// <summary>Reassemble the .dedup file at <paramref name="manifestPath"/>; returns the hash of what was written.</summary>
+    private static async Task<string> ReassembleDedupAsync(
+        string manifestPath, string blockStoreDir, string destPath, CancellationToken ct) =>
+        await RestoredFiles.ReassembleDedupAsync(
+            await RestoredFiles.ReadDedupManifestAsync(manifestPath, ct), blockStoreDir, destPath, ct);
 
     /// <summary>
-    /// The temporary file a restore of <paramref name="destPath"/> writes first:
-    /// its name with .lithic-part, which says whose it is, or for a name too long
-    /// to take that, a short name of the process's own.
+    /// Extract a single file from a zip archive to <paramref name="destPath"/>;
+    /// returns the hash of what was written.
     /// </summary>
-    internal static string TemporaryPath(string destPath)
-    {
-        const string suffix = ".lithic-part";
-        return Path.GetFileName(destPath).Length + suffix.Length <= 255
-            ? destPath + suffix
-            : Path.Combine(Path.GetDirectoryName(destPath) ?? "", $"{suffix}-{Environment.ProcessId:x}");
-    }
-
-    /// <summary>Delete a temporary file left by a restore, read-only as a copy off a disc can be.</summary>
-    private static void DeleteTemporary(string temp)
-    {
-        if (!File.Exists(temp))
-            return;
-        File.SetAttributes(temp, FileAttributes.Normal);
-        File.Delete(temp);
-    }
-
-    /// <summary>
-    /// Extract a single file from a zip archive.
-    /// </summary>
-    private static async Task UnzipFileAsync(
+    private static async Task<string> UnzipFileAsync(
         string zipPath,
         string destPath,
         CancellationToken ct)
@@ -834,22 +774,16 @@ public class RestoreService : IRestoreService
 
         // The zip should contain one file — the original.
         var entry = archive.Entries[0];
-
-        await using var entryStream = entry.Open();
-        await using var destStream = new FileStream(
-            destPath, FileMode.Create, FileAccess.Write, FileShare.None,
-            bufferSize: 81920, useAsync: true);
-
-        await entryStream.CopyToAsync(destStream, ct);
+        return await RestoredFiles.WriteHashingAsync(destPath, [entry.Open], ct);
     }
 
     /// <summary>
     /// Restore a file-level dedup reference. A <c>.fileref</c> stores no bytes;
     /// its content is held by a plain copy elsewhere in the same backup set's
     /// tree. Resolve <paramref name="hash"/> to that plain copy via the catalog
-    /// and copy it to the destination.
+    /// and copy it to the destination; returns the hash of what was written.
     /// </summary>
-    private async Task RestoreFileRefAsync(
+    private async Task<string> RestoreFileRefAsync(
         int backupSetId,
         string hash,
         string discRoot,
@@ -858,10 +792,7 @@ public class RestoreService : IRestoreService
     {
         var source = await PlainContent.LocateAsync(_catalog, backupSetId, hash, discRoot, ct);
         if (source.IsEmpty)
-        {
-            await File.WriteAllBytesAsync(destPath, [], ct); // empty content needs no copy
-            return;
-        }
+            return await RestoredFiles.WriteHashingAsync(destPath, [], ct); // empty content needs no copy
         if (source.FullPath is not { } sourcePath)
         {
             var recorded = await _catalog.GetActivePlainContentPathsByHashAsync(backupSetId, hash, ct);
@@ -873,41 +804,7 @@ public class RestoreService : IRestoreService
                     Path.Combine(discRoot, recorded[0]));
         }
 
-        File.Copy(sourcePath, destPath, overwrite: true);
-    }
-
-    /// <summary>
-    /// Read a .dedup manifest and reassemble the original file from the block store.
-    /// </summary>
-    private static async Task ReassembleDedupFileAsync(
-        string manifestPath,
-        string blockStoreDir,
-        string destPath,
-        CancellationToken ct)
-    {
-        string json = await File.ReadAllTextAsync(manifestPath, ct);
-        var manifest = JsonSerializer.Deserialize<DedupManifest>(json)
-            ?? throw new InvalidOperationException(
-                $"Failed to parse dedup manifest: {manifestPath}");
-
-        await using var destStream = new FileStream(
-            destPath, FileMode.Create, FileAccess.Write, FileShare.None,
-            bufferSize: 81920, useAsync: true);
-
-        foreach (string blockHash in manifest.BlockHashes)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            string blockPath = Path.Combine(blockStoreDir, blockHash + ".blk");
-            if (!File.Exists(blockPath))
-                throw new FileNotFoundException(
-                    $"Missing block in store: {blockHash}.blk", blockPath);
-
-            await using var blockStream = new FileStream(
-                blockPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                bufferSize: 81920, useAsync: true);
-            await blockStream.CopyToAsync(destStream, ct);
-        }
+        return await RestoredFiles.WriteHashingAsync(destPath, [() => RestoredFiles.OpenRead(sourcePath)], ct);
     }
 
     /// <summary>

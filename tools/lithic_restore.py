@@ -105,9 +105,12 @@ import json
 import ntpath
 import os
 import pathlib
+import errno
 import re
+import stat
 import sys
 import zipfile
+import zlib
 
 try:
     import sqlite3
@@ -395,13 +398,24 @@ def restore_to(dest_path, write):
     tmp = beside(dest_path, PART_SUFFIX) or os.path.join(
         os.path.dirname(dest_path), f"{PART_SUFFIX}-{os.getpid():x}")
     try:
+        remove_file(tmp)
         why = write(tmp)
         if why is None:
             os.replace(tmp, dest_path)
         return why
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        remove_file(tmp)
+
+
+def remove_file(path):
+    """
+    Remove the file at path, if there, read-only or not (a restore's file the
+    app left: a copy off a disc is read-only, and Windows removes no read-only
+    file).
+    """
+    if os.path.lexists(path):
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        os.remove(path)
 
 
 # --------------------------------------------------------------------------
@@ -675,24 +689,31 @@ class DiscFinder:
         return resolve_ci(root, disc_path, self._listings)
 
     def locate_all(self, disc_path, disc_id):
-        """Every root given that holds disc_path of the disc disc_id names (a disc, a copy of it), the likeliest first."""
+        """
+        Each root given that holds disc_path of the disc disc_id names (the
+        disc, a copy of it), the likeliest first, found as asked for.
+        """
         want = (self.discs.get(disc_id, {}).get("PhysicalDiscId") or "").lower() or None
-        roots = sorted(self.roots, key=lambda r: 0 if want and self._identity(r) == want else 1)
-        return [found for found in (self._find(root, disc_path, want) for root in roots) if found]
-
-    def locate(self, disc_path, disc_id, ask=True):
-        """
-        The file disc_path on the disc disc_id names, among the roots given, or,
-        with ask (and unless told not to ask), on a disc asked for; None if not
-        found.
-        """
-        disc = self.discs.get(disc_id, {})
-        want = (disc.get("PhysicalDiscId") or "").lower() or None
-        roots = sorted(self.roots, key=lambda r: 0 if want and self._identity(r) == want else 1)
-        for root in roots:
+        for root in sorted(self.roots, key=lambda r: 0 if want and self._identity(r) == want else 1):
             found = self._find(root, disc_path, want)
             if found:
-                return found
+                yield found
+
+    def locate(self, disc_path, disc_id, ask=True, choice=0):
+        """
+        The file disc_path on the disc disc_id names: among the roots given, the
+        choice-th that holds it (or the last, if fewer do); or, with ask (and
+        unless told not to ask), on a disc asked for; None if not found.
+        """
+        found = None
+        for n, candidate in enumerate(self.locate_all(disc_path, disc_id)):
+            found = candidate
+            if n == choice:
+                break
+        if found:
+            return found
+        disc = self.discs.get(disc_id, {})
+        want = (disc.get("PhysicalDiscId") or "").lower() or None
         label = disc.get("Label") or f"disc {disc_id}"
         if not ask or not self.interactive or label in self.declined:
             return None
@@ -730,39 +751,40 @@ def restore_version(rec, chunks, finder, by_hash, dest_path):
     holds it), then, asking, each copy whose disc was not given, the newest
     first. A copy that cannot be read, or whose content is not its version's, is
     passed over; when none is right, the last wrong one read is kept beside the
-    name as name.lithic-damaged, for what can be saved of it, unless a file has
-    that name already. Returns None, or why it could not.
+    name as name.lithic-damaged, for what can be saved of it, a name the
+    restore's own: a later restore of the file replaces it, or, restoring it,
+    removes it. An error of the destination's is raised, no other copy tried.
+    Returns None, or why it could not.
     """
     want = (rec["Hash"] or "").lower()
     copies = by_hash.get(want, []) if rec["IsFileRef"] else rec["Copies"]
     if not copies:
         return "no copy of its content is recorded"
     damaged = beside(dest_path, DAMAGED_SUFFIX)
-    kept = []  # damaged, once this restore has kept a wrong copy there
     unusable, not_found, missing = None, None, []
 
-    def attempt(copy, src, ask):
+    def attempt(copy, choice, ask):
         label = finder.discs.get(copy["DiscId"], {}).get("Label") or f"disc {copy['DiscId']}"
 
         def write(tmp):
-            reason = restore_disc_record(copy, chunks, finder, tmp, ask, src)
+            reason = restore_disc_record(copy, chunks, finder, tmp, ask, choice)
             if reason is None and want and sha256_file(tmp) != want:
                 note = ""
-                if damaged and (not os.path.exists(damaged) or kept):
+                if damaged:
                     try:
+                        remove_file(damaged)
                         os.replace(tmp, damaged)
-                        kept[:] = [damaged]
                         note = f"; kept as {os.path.basename(damaged)}"
                     except OSError:
                         pass
-                elif damaged:
-                    note = f"; not kept, {os.path.basename(damaged)} being there already"
                 return f"its copy on {label} is not the content backed up (its hash differs){note}"
             return reason
 
         try:
             return restore_to(dest_path, write)
-        except Exception as ex:  # noqa: BLE001 - an unreadable copy: try the next
+        except (OSError, zipfile.BadZipFile, EOFError, zlib.error) as ex:
+            if destination_error(ex, dest_path):
+                raise
             return f"its copy on {label} cannot be read ({ex})"
 
     def tried(copy, why):
@@ -774,38 +796,67 @@ def restore_version(rec, chunks, finder, by_hash, dest_path):
         else:
             unusable = why
 
-    attempts = []
-    for copy in copies:
-        sources = [None] if copy["IsSplit"] else finder.locate_all(copy["DiscPath"], copy["DiscId"])
-        if not sources:
-            tried(copy, NotGiven(f"{copy['DiscPath']} is on a disc not given"))
-        attempts += [(copy, src) for src in sources]
-    for copy, src in attempts:
-        why = attempt(copy, src, ask=False)
+    def attempts():
+        """Each copy on each root given that holds it (its every chunk, for a split one), found as tried."""
+        for copy in copies:
+            paths = ([p["DiscFilename"], p["DiscId"]] for p in chunks.get(copy["Id"], [])) if copy["IsSplit"] \
+                else iter([[copy["DiscPath"], copy["DiscId"]]])
+            # As many tries as the root most chunks are on: the k-th takes
+            # each chunk from the k-th root holding it.
+            held = [sum(1 for _ in finder.locate_all(*p)) for p in paths]
+            if not held:  # a split copy without its chunks recorded: it says so
+                yield copy, 0
+                continue
+            if min(held) == 0:
+                what = "a chunk of it" if copy["IsSplit"] else copy["DiscPath"]
+                tried(copy, NotGiven(f"{what} is on a disc not given"))
+                continue
+            for choice in range(max(held)):
+                yield copy, choice
+
+    why = "not restored"
+    for copy, choice in attempts():
+        why = attempt(copy, choice, ask=False)
         if why is None:
             break
         tried(copy, why)
     else:
-        why = "not restored"
         for copy in missing if finder.interactive else []:
-            why = attempt(copy, None, ask=True)
+            why = attempt(copy, 0, ask=True)
             if why is None:
                 break
             tried(copy, why)
     if why is None:
-        if kept:
-            os.remove(kept[0])
+        # Restored: a damaged copy kept before (this run's or an earlier one's,
+        # the name saying whose) has no more use.
+        if damaged:
+            remove_file(damaged)
         return None
     # A copy found but unusable says more than one not found.
-    return unusable or not_found
+    return unusable or not_found or why
 
 
-def restore_disc_record(rec, chunks, finder, dest_path, ask, src=None):
+def destination_error(ex, dest_path):
     """
-    Write the content of rec, a plain, zipped or split copy, to dest_path, a
-    whole file's from src when given (a root's copy of it); returns None, or
-    why it could not (a NotGiven when its disc is not given). With ask, a disc
-    not given is asked for.
+    Whether ex, raised restoring dest_path, is the destination's (full, or the
+    file or its folder refused) rather than the copy's: it is reported as it
+    is, and no other copy tried, the next being bound to fail the same way.
+    """
+    if not isinstance(ex, OSError):
+        return False
+    if ex.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return True
+    folder = os.path.normcase(os.path.dirname(os.path.abspath(dest_path)))
+    return any(name and os.path.normcase(os.path.dirname(os.path.abspath(name))) == folder
+               for name in (ex.filename, getattr(ex, "filename2", None)))
+
+
+def restore_disc_record(rec, chunks, finder, dest_path, ask, choice=0):
+    """
+    Write the content of rec, a plain, zipped or split copy, to dest_path, its
+    file (each chunk) from the choice-th root given that holds it, or the last
+    if fewer do; returns None, or why it could not (a NotGiven when its disc is
+    not given). With ask, a disc not given is asked for.
     """
     if rec["IsSplit"]:
         parts = chunks.get(rec["Id"], [])
@@ -819,7 +870,7 @@ def restore_disc_record(rec, chunks, finder, dest_path, ask, src=None):
                     return NotGiven(f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given")
         with open(dest_path, "wb") as out:
             for part in parts:
-                src = finder.locate(part["DiscFilename"], part["DiscId"], ask)
+                src = finder.locate(part["DiscFilename"], part["DiscId"], ask, choice)
                 if src is None:
                     return NotGiven(f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given")
                 out.seek(part["Offset"])
@@ -832,7 +883,7 @@ def restore_disc_record(rec, chunks, finder, dest_path, ask, src=None):
                         out.write(block)
                         remaining -= len(block)
         return None
-    src = src or finder.locate(rec["DiscPath"], rec["DiscId"], ask)
+    src = finder.locate(rec["DiscPath"], rec["DiscId"], ask, choice)
     if src is None:
         return NotGiven(f"{rec['DiscPath']} is on a disc not given")
     if rec["IsZipped"]:

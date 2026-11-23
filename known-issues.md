@@ -1,5 +1,45 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: files restored in the app came out read-only, and the catalog-free restore wrote unchecked over the destination (seen and fixed 2026-11-23)
+
+Found by the Opus review (xhigh) of c84187c..ed414c1, with the fixes to its
+other findings below. Files read off a disc carry the read-only attribute, and
+the in-app restore copied it (`File.Copy`), so every file restored from a disc
+set was read-only. Each file is now written fresh, hashing it as it goes
+(`RestoredFiles.WriteHashingAsync`), and put over a file already there with
+`File.Replace`, which keeps that file's creation time, security and other
+streams (`File.Move` replaced it with a new file)
+(an-in-app-restore-writes-over-a-stale-part-file-and-keeps-the-file-it-replaces).
+The catalog-free restore wrote each file straight over the destination's; it
+now goes through the same `RestoredFiles`, checking deduplicated and referenced
+files against their manifests' hashes
+(a-catalog-free-restore-replaces-no-file-with-a-damaged-copy).
+
+Also:
+
+- A stale `name.lithic-part`, read-only as a copy off a disc is, blocked the
+  next restore of that file (the app's and the script's); it is cleared first.
+- A split file's temporary files, pre-sized to the whole file, were left behind
+  by a cancelled restore (a-cancelled-in-app-restore-leaves-no-part-file); and
+  two split files with names too long for the suffix shared one, and the
+  restore threw (two-split-files-of-long-names-restore-in-one-folder).
+- A damaged copy found by the app was thrown away; it is kept as
+  `name.lithic-damaged`, as the script keeps it, and removed once a later
+  restore of the file succeeds (in both).
+- The split-file check swallowed a cancel, turning it into an error per file.
+- The script blamed a destination error (full, refused) on the copy, and went
+  on to read every other copy and ask for discs; it reports it as it is
+  (a-destination-error-is-not-blamed-on-the-copy). A split copy's chunks were
+  read from the first root holding them only
+  (a-split-copys-chunk-is-taken-from-the-next-root). Roots are searched as they
+  are reached, not every copy on every root first.
+- A held file's early failure was judged by when its run was recorded, so a
+  long scan that read it before its try fell due still spent the try; it is
+  judged by when the run began (D14).
+- The in-app restore read every restored file back to hash it, doubling its
+  reads; it hashes as it writes (a split file, written at offsets, is still
+  read back once whole).
+
 ## FIXED: the in-app restore copied a damaged file over the destination's, unchecked (seen and fixed 2026-11-23)
 
 Found by the Opus review (xhigh) of 5bc2408..c84187c. The restore copied each

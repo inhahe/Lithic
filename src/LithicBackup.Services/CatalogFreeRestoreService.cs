@@ -77,17 +77,23 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
             if (destDir is not null)
                 Directory.CreateDirectory(destDir);
 
+            // Each file is written beside its name and put there only once
+            // whole, and checked where a hash is recorded (a plain copy has
+            // none: there is no catalog), so a failed or damaged one never
+            // replaces what is at the destination (RestoredFiles).
             try
             {
                 switch (item.Kind)
                 {
                     case ItemKind.Plain:
-                        File.Copy(item.SourceAbsPath, destPath, overwrite: true);
+                        await RestoredFiles.RestoreVerifiedAsync(destPath, "", temp =>
+                            RestoredFiles.WriteHashingAsync(temp, [() => RestoredFiles.OpenRead(item.SourceAbsPath)], ct), ct);
                         break;
 
                     case ItemKind.Dedup:
-                        await ReassembleDedupFileAsync(
-                            item.SourceAbsPath, blockStoreDir, destPath, ct);
+                        var manifest = await RestoredFiles.ReadDedupManifestAsync(item.SourceAbsPath, ct);
+                        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.OriginalHash ?? "", temp =>
+                            RestoredFiles.ReassembleDedupAsync(manifest, blockStoreDir, temp, ct), ct);
                         break;
 
                     case ItemKind.FileRef:
@@ -101,7 +107,7 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
                 filesCompleted++;
                 bytesCompleted += item.Size;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 errors.Add($"Failed to restore '{item.OutputRelPath}': {ex.Message}");
             }
@@ -213,7 +219,8 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
         // Empty content needs no copy.
         if (EmptyContent.Is(manifest.Hash))
         {
-            await File.WriteAllBytesAsync(destPath, [], ct);
+            await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash,
+                temp => RestoredFiles.WriteHashingAsync(temp, [], ct), ct);
             return;
         }
 
@@ -243,42 +250,8 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
                 $"No plain copy found for referenced content {manifest.Hash} " +
                 $"(hint '{manifest.ContentPath}' missing or stale).");
 
-        File.Copy(contentPath, destPath, overwrite: true);
-    }
-
-    /// <summary>
-    /// Read a <c>.dedup</c> manifest and reassemble the original file from the
-    /// shared block store, identically to the catalog-based restore.
-    /// </summary>
-    private static async Task ReassembleDedupFileAsync(
-        string manifestPath,
-        string blockStoreDir,
-        string destPath,
-        CancellationToken ct)
-    {
-        string json = await File.ReadAllTextAsync(manifestPath, ct);
-        var manifest = JsonSerializer.Deserialize<DedupManifest>(json)
-            ?? throw new InvalidOperationException(
-                $"Failed to parse dedup manifest: {manifestPath}");
-
-        await using var destStream = new FileStream(
-            destPath, FileMode.Create, FileAccess.Write, FileShare.None,
-            bufferSize: 81920, useAsync: true);
-
-        foreach (string blockHash in manifest.BlockHashes)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            string blockPath = Path.Combine(blockStoreDir, blockHash + ".blk");
-            if (!File.Exists(blockPath))
-                throw new FileNotFoundException(
-                    $"Missing block in store: {blockHash}.blk", blockPath);
-
-            await using var blockStream = new FileStream(
-                blockPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                bufferSize: 81920, useAsync: true);
-            await blockStream.CopyToAsync(destStream, ct);
-        }
+        await RestoredFiles.RestoreVerifiedAsync(destPath, manifest.Hash ?? "", temp =>
+            RestoredFiles.WriteHashingAsync(temp, [() => RestoredFiles.OpenRead(contentPath)], ct), ct);
     }
 
     /// <summary>
