@@ -498,6 +498,9 @@ public class SqliteCatalogRepository : ICatalogRepository
     public Task<int> GetIncrementalDiscCountAsync(int backupSetId, CancellationToken ct = default)
         => GetSet(backupSetId).GetIncrementalDiscCountAsync(backupSetId, ct);
 
+    public Task<string> GetSetDiscIdentityAsync(int backupSetId, CancellationToken ct = default)
+        => GetSet(backupSetId).GetOrCreateIdentityAsync(ct);
+
     public async Task MarkDiscAsBadAsync(int discId, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

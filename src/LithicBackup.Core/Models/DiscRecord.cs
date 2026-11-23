@@ -36,6 +36,13 @@ public class DiscRecord
     public DateTime? LastWrittenUtc { get; set; }
 
     /// <summary>
+    /// The physical disc this record is a session of, as written on the disc
+    /// (LithicBackup-Disc.id): the same for every session appended to it. Null
+    /// for a disc burned before discs carried one.
+    /// </summary>
+    public string? PhysicalDiscId { get; set; }
+
+    /// <summary>
     /// Whether the disc counts among its set's discs in use: written, and neither
     /// bad nor retired. (The catalog's count of them, GetIncrementalDiscCountAsync,
     /// keeps the same rule in SQL.)

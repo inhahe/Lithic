@@ -12,6 +12,9 @@ public class JobOptions
     public bool VerifyAfterBurn { get; set; } = true;
     public bool VerifyAfterBackup { get; set; }
     public bool IncludeCatalogOnDisc { get; set; } = true;
+
+    /// <summary>Whether each fresh disc carries a copy of the app, to restore with on a computer without it.</summary>
+    public bool IncludeSoftwareOnDisc { get; set; }
     public bool AllowFileSplitting { get; set; } = true;
     public bool EnableFileDeduplication { get; set; }
     public bool EnableDeduplication { get; set; }

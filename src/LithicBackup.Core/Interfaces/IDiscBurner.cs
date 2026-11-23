@@ -35,6 +35,13 @@ public interface IDiscBurner
 
     /// <summary>Check whether the recorder supports multisession with the current media.</summary>
     Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default);
+
+    /// <summary>
+    /// The text of the small file at <paramref name="discPath"/> on the disc in
+    /// the drive <paramref name="recorderId"/>, its sessions' together; null when
+    /// the drive holds no such file, a blank disc, or nothing it can read.
+    /// </summary>
+    Task<string?> ReadDiscFileAsync(string recorderId, string discPath, CancellationToken ct = default);
 }
 
 /// <summary>

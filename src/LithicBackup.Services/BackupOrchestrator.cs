@@ -207,6 +207,15 @@ public class BackupOrchestrator : IBackupOrchestrator
             ? existingDiscsForSet.Max(d => d.SequenceNumber)
             : 0;
 
+        // The set's identity, written on each disc it burns fresh, and its open
+        // discs in use: the only discs a backup appends to (not another set's, one
+        // retired or bad, nor one burned before discs carried an identity).
+        string setIdentity = await _catalog.GetSetDiscIdentityAsync(backupSetId, ct);
+        var ownOpenDiscs = existingDiscsForSet
+            .Where(d => d.IsInUse && d.IsMultisession && d.PhysicalDiscId is not null)
+            .Select(d => d.PhysicalDiscId!)
+            .ToHashSet(StringComparer.Ordinal);
+
         // Build a lookup of max existing version per source path so we can
         // increment version numbers for changed files.  Uses a lightweight
         // SQL aggregate query instead of loading all FileRecord objects.
@@ -414,7 +423,13 @@ public class BackupOrchestrator : IBackupOrchestrator
                 bool anyLeft = carry is not null || overflowFiles.Count > 0 || reQueuedFiles.Count > 0
                     || allocations.Skip(discIndex).Any(a => a.Files.Any(f =>
                         !takenForward.Contains(f) && StillToBurn(f)));
-                bool appending = anyLeft && consolidating is null && discsWritten == 0 && !abandonedDisc
+                string? driveDisc = null;
+                if (anyLeft && consolidating is null && discsWritten == 0 && !abandonedDisc
+                    && DiscIdentity.Parse(await _burner.ReadDiscFileAsync(recorderId, DiscIdentity.FileName, ct))
+                        is { } named
+                    && named.Set == setIdentity && ownOpenDiscs.Contains(named.Disc))
+                    driveDisc = named.Disc;
+                bool appending = driveDisc is not null
                     && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? 0));
                 if (anyLeft && !appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
@@ -1072,6 +1087,16 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (plan.Job.IncludeSoftwareOnDisc && !appending)
                     CopySoftwareToStaging(stagingDir);
 
+                // The physical disc this session is on: the one appended to, or a
+                // fresh one, which its first session names (with the set).
+                string physicalDiscId = appending ? driveDisc! : DiscIdentity.NewDisc();
+                string? identityStagedPath = null;
+                if (!appending)
+                {
+                    identityStagedPath = Path.Combine(stagingDir, DiscIdentity.FileName);
+                    File.WriteAllText(identityStagedPath, DiscIdentity.Text(setIdentity, physicalDiscId));
+                }
+
                 // This disc's records: written to the catalog once it is burned
                 // (final), and before that to the history snapshot burned on it,
                 // which must know the disc it is on. Only the final writing changes
@@ -1084,6 +1109,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                         BackupSetId = backupSetId,
                         Label = discLabel,
                         SequenceNumber = discSequence,
+                        PhysicalDiscId = physicalDiscId,
                         MediaType = media?.MediaType ?? MediaType.Unknown,
                         FilesystemType = filesystemType,
                         // What the disc holds, as a fresh disc for the set is planned
@@ -1271,6 +1297,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 }
                 if (catalogStagedPath is not null)
                     burnItems.Add(new BurnItem(catalogName, catalogStagedPath));
+                if (identityStagedPath is not null)
+                    burnItems.Add(new BurnItem(DiscIdentity.FileName, identityStagedPath));
 
                 // Every file not yet on a recorded disc, packed again at capacity
                 // onto this slot and after it, the carry, put-off and gap state reset
@@ -1500,19 +1528,29 @@ public class BackupOrchestrator : IBackupOrchestrator
             }
         }
 
-        // The discs to retire: the open ones, all together (see DiscsToKeep), when
-        // none is pinned and their latest versions take fewer fresh discs than
-        // they are; and each closed one not pinned whose latest versions fill at
-        // most half of it. A fuller closed disc stays: moving its files would cost
-        // about the disc it frees.
+        // The discs to retire, each physical disc whole (PhysicalDiscOf): one not
+        // pinned whose latest versions fill at most half of it. A fuller one
+        // stays: moving its files would cost about the disc it frees. The open
+        // discs burned before discs carried an identity go together, and only
+        // when their latest versions take fewer fresh discs than they are records
+        // (each counts as a disc, not knowing which share one).
         var retiring = new HashSet<int>();
-        var open = inUse.Where(d => d.IsMultisession).ToList();
-        long openLive = open.Sum(d => liveBytes.GetValueOrDefault(d.Id));
-        if (open.Count > 0 && open.All(d => !pinned.Contains(d.Id)) && (openLive + fresh - 1) / fresh < open.Count)
-            retiring.UnionWith(open.Select(d => d.Id));
-        foreach (var disc in inUse.Where(d => !d.IsMultisession && !pinned.Contains(d.Id)))
-            if (liveBytes.GetValueOrDefault(disc.Id) * 2 <= (disc.Capacity > 0 ? disc.Capacity : fresh))
-                retiring.Add(disc.Id);
+        int discsToRetire = 0;
+        foreach (var physical in inUse.GroupBy(PhysicalDiscOf))
+        {
+            var sessions = physical.ToList();
+            if (sessions.Any(d => pinned.Contains(d.Id)))
+                continue;
+            long live = sessions.Sum(d => liveBytes.GetValueOrDefault(d.Id));
+            bool unidentifiedOpen = physical.Key == UnidentifiedOpenDiscs;
+            bool retire = unidentifiedOpen
+                ? (live + fresh - 1) / fresh < sessions.Count
+                : live * 2 <= DiscCapacityOf(sessions, fresh);
+            if (!retire)
+                continue;
+            retiring.UnionWith(sessions.Select(d => d.Id));
+            discsToRetire += unidentifiedOpen ? sessions.Count : 1;
+        }
 
         // What moves: the latest versions on the discs to retire; and, whatever
         // retires, each still at its source whose copy is on a disc no longer in
@@ -1556,8 +1594,8 @@ public class BackupOrchestrator : IBackupOrchestrator
             },
             ToMove = toMove,
             Staying = staying,
-            DiscsInUse = inUse.Count,
-            DiscsToRetire = retiring.Count,
+            DiscsInUse = inUse.GroupBy(d => d.PhysicalDiscId ?? $"record {d.Id}").Count(),
+            DiscsToRetire = discsToRetire,
             Rescued = rescues.Count,
         };
     }
@@ -1637,26 +1675,42 @@ public class BackupOrchestrator : IBackupOrchestrator
             olderVersions += activeByDisc[disc.Id].Count(f =>
                 f.Version < latestVersion.GetValueOrDefault(f.SourcePath, int.MaxValue));
         }
-        int openDiscsKept = discs.Count(d => d.IsInUse && d.IsMultisession && keep.Contains(d.Id) && !holding.Contains(d.Id));
+        int openDiscsKept = discs.Count(d => d.IsInUse && PhysicalDiscOf(d) == UnidentifiedOpenDiscs
+            && keep.Contains(d.Id) && !holding.Contains(d.Id));
         return (retired, olderVersions, openDiscsKept);
     }
 
     /// <summary>
     /// Of <paramref name="discs"/>, those in use that must stay so, given the
-    /// discs in <paramref name="holding"/> hold a version to keep: each closed
-    /// disc that does; and every open one (a disc backups append sessions to) if
-    /// any open one does. A disc record is a session, and the catalog cannot
-    /// tell which sessions share a physical disc, so retiring one open record
-    /// could tell the user to throw away a disc another needs.
+    /// discs in <paramref name="holding"/> hold a version to keep: every session
+    /// of a physical disc (<see cref="PhysicalDiscOf"/>) one of whose sessions
+    /// holds one. Retiring one session of a disc another needs would tell the
+    /// user to throw the disc away.
     /// </summary>
-    private static HashSet<int> DiscsToKeep(IEnumerable<DiscRecord> discs, IReadOnlySet<int> holding)
+    private static HashSet<int> DiscsToKeep(IEnumerable<DiscRecord> discs, IReadOnlySet<int> holding) =>
+        discs.Where(d => d.IsInUse)
+            .GroupBy(PhysicalDiscOf)
+            .Where(physical => physical.Any(d => holding.Contains(d.Id)))
+            .SelectMany(physical => physical.Select(d => d.Id))
+            .ToHashSet();
+
+    /// <summary>
+    /// Which physical disc a record is a session of, for retiring discs whole:
+    /// its identity; for an open disc burned before discs carried one,
+    /// <see cref="UnidentifiedOpenDiscs"/>, all such together (which of them share
+    /// a disc is not known); for a closed one without, itself.
+    /// </summary>
+    private static string PhysicalDiscOf(DiscRecord d) =>
+        d.PhysicalDiscId ?? (d.IsMultisession ? UnidentifiedOpenDiscs : $"record {d.Id}");
+
+    /// <summary>The open discs burned before discs carried an identity, as <see cref="PhysicalDiscOf"/> groups them.</summary>
+    private const string UnidentifiedOpenDiscs = "unidentified open discs";
+
+    /// <summary>What the physical disc of <paramref name="sessions"/> holds: as recorded, or a fresh disc's.</summary>
+    private static long DiscCapacityOf(IReadOnlyList<DiscRecord> sessions, long fresh)
     {
-        var inUse = discs.Where(d => d.IsInUse).ToList();
-        var keep = inUse.Where(d => !d.IsMultisession && holding.Contains(d.Id)).Select(d => d.Id).ToHashSet();
-        var open = inUse.Where(d => d.IsMultisession).ToList();
-        if (open.Any(d => holding.Contains(d.Id)))
-            keep.UnionWith(open.Select(d => d.Id));
-        return keep;
+        long recorded = sessions.Max(d => d.Capacity);
+        return recorded > 0 ? recorded : fresh;
     }
 
     /// <summary>
@@ -1709,6 +1763,9 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <summary>How many times a run re-queues a file found changed before failing it.</summary>
     private const int MaxRequeues = 3;
 
+    /// <summary>The room a disc's identity file takes: a sector.</summary>
+    private const long IdentityRoom = 2048;
+
     /// <summary>A BD-R's capacity: what a plan assumes when nothing else says.</summary>
     private const long DefaultDiscCapacity = 25L * 1024 * 1024 * 1024;
 
@@ -1757,15 +1814,20 @@ public class BackupOrchestrator : IBackupOrchestrator
         IReadOnlyList<ScannedFile> files, long firstCapacity, long freshCapacity, BackupJob job, int? backupSetId,
         int filesAdded)
     {
-        long everyDisc = job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0;
+        // Every fresh disc: its identity (a sector), and the software when wanted.
+        long everyDisc = IdentityRoom
+            + (job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0);
         long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, filesAdded) : 0;
         if (everyDisc * 2 > freshCapacity)
             everyDisc = 0;
         if ((everyDisc + lastDisc) * 2 > freshCapacity)
             lastDisc = 0;
 
-        IReadOnlyList<long> Capacities(long reserve) => firstCapacity < freshCapacity && firstCapacity > reserve
-            ? [firstCapacity - reserve, freshCapacity - reserve]
+        // An open disc's first slot is appended to, without the software (it
+        // goes on fresh discs only): no room is kept for it there.
+        bool openFirst = firstCapacity < freshCapacity;
+        IReadOnlyList<long> Capacities(long reserve) => openFirst && firstCapacity > reserve - everyDisc
+            ? [firstCapacity - (reserve - everyDisc), freshCapacity - reserve]
             : [freshCapacity - reserve];
         var packed = _packer.Pack(files, Capacities(everyDisc)).ToList();
         // The last disc keeps the catalog's room out of what its files may fill:
@@ -1803,7 +1865,8 @@ public class BackupOrchestrator : IBackupOrchestrator
             Files = a.Files,
             TotalBytes = a.TotalBytes,
             FreeBytes = a.FreeBytes,
-            ReservedBytes = everyDisc + (i == packed.Count - 1 ? keptOnLast : 0),
+            ReservedBytes = (i == 0 && openFirst && a.TotalBytes + a.FreeBytes < freshCapacity - everyDisc ? 0 : everyDisc)
+                + (i == packed.Count - 1 ? keptOnLast : 0),
         }).ToList();
     }
 
@@ -1863,9 +1926,10 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         // 3. Stage from live sources + burn a fresh disc (shared with the
         //    per-file repair path below).
+        string physicalDiscId = DiscIdentity.NewDisc();
         var staged = await StageFilesForReburnAsync(
             filesToReplace, badDisc.BackupSetId, recorderId, badDisc.FilesystemType, $"{badDisc.Label}-Replacement",
-            progress, requestBlankDisc, ct);
+            physicalDiscId, progress, requestBlankDisc, ct);
         if (staged is null)
             return;
 
@@ -1878,6 +1942,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         {
             BackupSetId = badDisc.BackupSetId,
             Label = $"{badDisc.Label}-Replacement",
+            PhysicalDiscId = physicalDiscId,
             SequenceNumber = badDisc.SequenceNumber,
             MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
             FilesystemType = badDisc.FilesystemType,
@@ -1939,9 +2004,10 @@ public class BackupOrchestrator : IBackupOrchestrator
             return 0;
 
         // Stage from live sources + burn a fresh supplementary disc.
+        string physicalDiscId = DiscIdentity.NewDisc();
         var staged = await StageFilesForReburnAsync(
             filesToReplace, disc.BackupSetId, recorderId, disc.FilesystemType, $"{disc.Label}-Repair",
-            progress, requestBlankDisc, ct);
+            physicalDiscId, progress, requestBlankDisc, ct);
         if (staged is null)
             return 0;
         var versions = await _catalog.GetLatestVersionInfoAsync(disc.BackupSetId, ct);
@@ -1957,6 +2023,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         {
             BackupSetId = disc.BackupSetId,
             Label = $"{disc.Label}-Repair",
+            PhysicalDiscId = physicalDiscId,
             SequenceNumber = nextSeq,
             MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
             FilesystemType = disc.FilesystemType,
@@ -2000,7 +2067,8 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// Stage each of <paramref name="files"/> from its live <see cref="FileRecord.SourcePath"/>
     /// into a temp folder and burn them to a fresh single-session disc via
     /// <paramref name="recorderId"/> (with post-burn verification), the disc to be
-    /// labelled <paramref name="label"/> (named when a blank one is asked for). Files
+    /// labelled <paramref name="label"/> (named when a blank one is asked for) and
+    /// identified as <paramref name="physicalDiscId"/>, written on it. Files
     /// whose source no longer exists on disk are skipped. Returns the staged
     /// (original record, disc-relative path, and the staged copy's size, hash and
     /// source last-write time) tuples, or <c>null</c> if nothing could be staged.
@@ -2013,6 +2081,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             string recorderId,
             FilesystemType filesystemType,
             string label,
+            string physicalDiscId,
             IProgress<BackupProgress>? progress,
             BlankDiscRequest? requestBlankDisc,
             CancellationToken ct)
@@ -2021,6 +2090,9 @@ public class BackupOrchestrator : IBackupOrchestrator
             Path.GetTempPath(), "LithicBackup", $"reburn-{backupSetId}-{Guid.NewGuid():N}");
         ForceDeleteDirectory(stagingDir);
         Directory.CreateDirectory(stagingDir);
+        // The disc's identity, burned with it (the staging folder is burned whole).
+        File.WriteAllText(Path.Combine(stagingDir, DiscIdentity.FileName),
+            DiscIdentity.Text(await _catalog.GetSetDiscIdentityAsync(backupSetId, ct), physicalDiscId));
 
         try
         {

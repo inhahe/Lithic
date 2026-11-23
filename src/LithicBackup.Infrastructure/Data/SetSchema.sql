@@ -42,7 +42,16 @@ CREATE TABLE IF NOT EXISTS Discs (
     IsBad               INTEGER NOT NULL DEFAULT 0,
     Status              INTEGER NOT NULL DEFAULT 0,
     CreatedUtc          TEXT    NOT NULL,
-    LastWrittenUtc      TEXT
+    LastWrittenUtc      TEXT,
+    -- The physical disc the record is a session of, as written on it
+    -- (LithicBackup-Disc.id); null for a disc burned before discs carried one.
+    PhysicalDiscId      TEXT
+);
+
+-- The set's identity on its discs (LithicBackup-Disc.id): one row, made when
+-- first needed, carried by a history snapshot.
+CREATE TABLE IF NOT EXISTS SetIdentity (
+    Id                  TEXT    NOT NULL PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS Files (

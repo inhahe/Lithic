@@ -25,38 +25,20 @@ when its source had changed since; repairing recorded it as that version plus
 one, which could collide with a version backed up since. `ReburnedVersion` now
 records the version the copy is.
 
-## OPEN (needs a decision): a disc record is a session, not a disc
+## FIXED: a disc record was a session, not a disc (seen 2026-11-22, fixed 2026-11-23)
 
-Each run appended to a multisession disc gets a disc record of its own, so the
-discs in use, the limit and consolidation count sessions: five small runs on
-one physical disc read as five discs over a limit of five. Nothing records
-which sessions share a physical disc, so consolidation retires open discs only
-all together (design.md, "A disc set"): a set built from backups keeps every
-open disc while any holds a version that stays, a deleted file's for one, which
-in practice is nearly always. Separately, `DiscSessionStrategy` appends to
-whatever open disc with room is in the drive, without knowing whether it is one
-of the set's, or another set's. Appended to another set's disc, a session
-meets that set's paths when both back up the same source file (a disc path is
-the source's path and version, nothing of the set), and IMAPI refuses the
-duplicate name: the backup fails until a blank disc goes in. (The catalogs no
-longer collide: each is named by the run.)
-
-Consolidation's rule for retiring the open discs suffers the same way: it
-retires them when their latest versions take fewer fresh discs than there are
-open records, which, counting sessions, can re-burn a full physical disc onto
-one fresh disc for no gain (five sessions on one full DVD); counting bytes
-instead would refuse to gather several nearly empty physical discs. With a disc
-identity it compares physical discs.
-
-The fix is a physical disc identity. The likely shape: each session written
-carries a small identity file (set id and the disc's first record id); before
-appending, the burner reads the disc in the drive (its volume, through the
-drive letter IMAPI reports) and the orchestrator refuses a disc of another set
-and records the new session against the disc it joins; the discs in use count
-physical discs, and retirement works per physical disc. Needs the user's
-decision: it changes what is written to every disc, discs burned before have no
-identity file (they would stay grouped as now), and reading the drive's volume
-is hardware-untested here.
+Each run appended to a multisession disc got a disc record of its own, and
+nothing said which records shared a physical disc: the discs in use, the limit
+and consolidation counted sessions, consolidation could retire open discs only
+all together, and a backup appended to whatever open disc was in the drive,
+another set's included, where it met that set's paths when both backed up the
+same file. Each fresh disc's first session now carries an identity file
+(`LithicBackup-Disc.id`) naming its set and itself; records carry the disc's
+identity, the count is of physical discs, each retires whole, and a backup
+appends only to an open disc of its own set (design.md, "A physical disc's
+identity"). Discs burned before carry none: they are not appended to (the next
+backup asks for a blank disc), count a record each, and retire together as
+before. Reading the disc's volume for the file is hardware-untested.
 
 ## FIXED: every incremental backup's catalog met the last one's on an open disc (seen and fixed 2026-11-23)
 
@@ -78,25 +60,20 @@ could not restore the files on the very disc it came from. The disc's records
 are now written into the copy before the burn (`OpenHistorySnapshot`), by the
 same code that records them in the catalog after it.
 
-## OPEN (needs a decision): "include the software on each disc" has no way to be turned on (seen 2026-11-23)
+## FIXED: "include the software on each disc" had no way to be turned on (seen and fixed 2026-11-23)
 
-`BackupJob.IncludeSoftwareOnDisc` copies the app's folder onto every disc
-(`CopySoftwareToStaging`), and the plan keeps room for it, but nothing sets it:
-no option in the GUI, none in `JobOptions`. Either expose it (a set option,
-saved with the set) or remove it. Exposed, the plan's room for it must leave out
-an appended first disc, which the software is not burned on (it is kept on
-every disc now, so a run asks for a blank disc where the session would fit).
+`BackupJob.IncludeSoftwareOnDisc` was never set. It is now a set option,
+"Include the app" (`JobOptions.IncludeSoftwareOnDisc`), and the open disc's
+first slot, appended to without the software, keeps no room for it.
 
-## OPEN: a staged path past MAX_PATH fails the burn (seen 2026-11-23)
+## FIXED: a staged path past MAX_PATH failed the burn (seen and fixed 2026-11-23)
 
-In copy-to-temp mode a deep source path, under
-`%TEMP%\LithicBackup\set12-disc-7\C\...`, can exceed 260 characters:
-`File.Copy` copes, but `Imapi2DiscBurner` opens each staged file with
-`SHCreateStreamOnFileEx`, and the app declares no `longPathAware`, so the burn
-fails at `AddFile`. Older than the consolidation batch. The fix: declare
-`longPathAware` in the app manifest and confirm `SHCreateStreamOnFileEx` takes
-the long path (or pass it `\\?\`-prefixed), on a machine with long paths
-enabled.
+`Imapi2DiscBurner` opened each staged file with `SHCreateStreamOnFileEx`, which
+refuses a path past 260 characters in a process with .NET's default manifest,
+long paths enabled on the system or not (tried on this machine, where they are).
+It is now given the `\\?\`-prefixed path, which it opens
+(a-staged-path-past-max-path-opens-for-the-burner). IMAPI's `AddFile` with such a
+stream is hardware-untested.
 
 ## FIXED: a disc's plan kept no room for the catalog, and split files the open disc could not hold (seen and fixed 2026-11-23)
 

@@ -46,6 +46,7 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     private string _capacityOverrideGb = "";
     private bool _verifyAfterBurn = true;
     private bool _includeCatalogOnDisc = true;
+    private bool _includeSoftwareOnDisc = false;
     private bool _allowFileSplitting = true;
     private bool _scheduleEnabled;
     private ScheduleMode _scheduleMode = ScheduleMode.Interval;
@@ -824,6 +825,12 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     {
         get => _includeCatalogOnDisc;
         set => SetProperty(ref _includeCatalogOnDisc, value);
+    }
+
+    public bool IncludeSoftwareOnDisc
+    {
+        get => _includeSoftwareOnDisc;
+        set => SetProperty(ref _includeSoftwareOnDisc, value);
     }
 
     public bool AllowFileSplitting

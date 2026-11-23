@@ -112,6 +112,7 @@ public class SimulatedDiscBurner : IDiscBurner
         state.BytesUsed = 0;
         state.Closed = false;
         state.PathsOnDisc.Clear();
+        state.SessionShelfDiscs.Clear();
     }
 
     /// <summary>
@@ -269,7 +270,10 @@ public class SimulatedDiscBurner : IDiscBurner
             if (destDir is not null)
                 Directory.CreateDirectory(destDir);
 
-            if (StoreFileContents)
+            // A small file is kept whole even in metadata-only mode: it costs
+            // nothing, and what reads a disc's own files back (its identity)
+            // needs them.
+            if (StoreFileContents || fileSize <= SmallFileBytes)
             {
                 File.Copy(fullPath, destPath, overwrite: true);
             }
@@ -366,6 +370,7 @@ public class SimulatedDiscBurner : IDiscBurner
         state.Closed = !options.Multisession;
         foreach (var item in items)
             state.PathsOnDisc.Add(item.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'));
+        state.SessionShelfDiscs.Add(discNumber);
         OnSessionWritten?.Invoke();
 
         // Post-burn read-back verification, as the real burner does it: of a
@@ -406,6 +411,23 @@ public class SimulatedDiscBurner : IDiscBurner
                 throw new ReadBackIncompleteException("The read-back after the burn was cancelled.", cancelled: true);
             }
         }
+    }
+
+    /// <summary>Files no bigger than this are stored whole on the shelf, metadata-only mode or not.</summary>
+    private const long SmallFileBytes = 4096;
+
+    public Task<string?> ReadDiscFileAsync(string recorderId, string discPath, CancellationToken ct = default)
+    {
+        if (SimulateNoMedia)
+            return Task.FromResult<string?>(null);
+        var state = GetRecorderState(recorderId);
+        for (int i = state.SessionShelfDiscs.Count - 1; i >= 0; i--)
+        {
+            string path = Path.Combine(GetDiscPath(recorderId, state.SessionShelfDiscs[i]), discPath);
+            if (File.Exists(path))
+                return Task.FromResult<string?>(File.ReadAllText(path));
+        }
+        return Task.FromResult<string?>(null);
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
@@ -455,6 +477,9 @@ public class SimulatedDiscBurner : IDiscBurner
 
         /// <summary>The paths the disc in the drive holds, its sessions' together, with '/' between names.</summary>
         public HashSet<string> PathsOnDisc { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The shelf's disc numbers of the sessions on the disc in the drive, oldest first.</summary>
+        public List<int> SessionShelfDiscs { get; } = [];
 
         /// <summary>
         /// Burns so far, each a numbered disc on the shelf (see GetDiscPath),

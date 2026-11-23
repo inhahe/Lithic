@@ -109,6 +109,15 @@ internal sealed class SqliteSetDatabase : IDisposable
             Execute(reader.ReadToEnd());
         }
 
+        // Discs.PhysicalDiscId, added to a database made before it: read first,
+        // written once.
+        using (var cols = _connection.CreateCommand())
+        {
+            cols.CommandText = "SELECT COUNT(*) FROM pragma_table_info('Discs') WHERE name = 'PhysicalDiscId'";
+            if (Convert.ToInt64(cols.ExecuteScalar()) == 0)
+                Execute("ALTER TABLE Discs ADD COLUMN PhysicalDiscId TEXT");
+        }
+
         // Stamp a new database's schema version. Checked with a read first: an
         // INSERT takes SQLite's write lock even when it inserts nothing, so doing it
         // unconditionally made every open of an existing set wait for the other
@@ -524,12 +533,13 @@ internal sealed class SqliteSetDatabase : IDisposable
             INSERT INTO Discs
                 (Id, BackupSetId, Label, SequenceNumber, MediaType, FilesystemType,
                  Capacity, BytesUsed, IsMultisession, IsBad, Status,
-                 CreatedUtc, LastWrittenUtc)
+                 CreatedUtc, LastWrittenUtc, PhysicalDiscId)
             VALUES
                 ($id, $setId, $label, $seq, $mediaType, $fsType,
                  $capacity, $used, $multi, $isBad, $status,
-                 $created, $lastWritten)
+                 $created, $lastWritten, $physical)
             """;
+        cmd.Parameters.AddWithValue("$physical", (object?)disc.PhysicalDiscId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$id", disc.Id);
         cmd.Parameters.AddWithValue("$setId", disc.BackupSetId);
         cmd.Parameters.AddWithValue("$label", disc.Label);
@@ -592,9 +602,11 @@ internal sealed class SqliteSetDatabase : IDisposable
                 IsMultisession = $multi,
                 IsBad = $isBad,
                 Status = $status,
-                LastWrittenUtc = $lastWritten
+                LastWrittenUtc = $lastWritten,
+                PhysicalDiscId = $physical
             WHERE Id = $id
             """;
+        cmd.Parameters.AddWithValue("$physical", (object?)disc.PhysicalDiscId ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$id", disc.Id);
         cmd.Parameters.AddWithValue("$label", disc.Label);
         cmd.Parameters.AddWithValue("$seq", disc.SequenceNumber);
@@ -617,13 +629,39 @@ internal sealed class SqliteSetDatabase : IDisposable
 
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = """
-            SELECT COUNT(*) FROM Discs
+            SELECT COUNT(DISTINCT COALESCE(PhysicalDiscId, 'record ' || Id)) FROM Discs
             WHERE BackupSetId = $setId AND IsBad = 0 AND Status IN ($completed, $partly)
             """;
         cmd.Parameters.AddWithValue("$setId", backupSetId);
         cmd.Parameters.AddWithValue("$completed", (int)BurnSessionStatus.Completed);
         cmd.Parameters.AddWithValue("$partly", (int)BurnSessionStatus.PartiallyCompleted);
         return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    /// <summary>
+    /// The set's identity on its discs, written on each (LithicBackup-Disc.id):
+    /// made, and kept, the first time it is asked for.
+    /// </summary>
+    public async Task<string> GetOrCreateIdentityAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using (var _ = await LockAsync(ct).ConfigureAwait(false))
+        {
+            using var read = _connection.CreateCommand();
+            read.CommandText = "SELECT Id FROM SetIdentity LIMIT 1";
+            if (read.ExecuteScalar() is string existing)
+                return existing;
+        }
+        using (var _ = await WriteLockAsync(ct).ConfigureAwait(false))
+        {
+            using var write = _connection.CreateCommand();
+            write.CommandText = """
+                INSERT INTO SetIdentity (Id) SELECT $id WHERE NOT EXISTS (SELECT 1 FROM SetIdentity);
+                SELECT Id FROM SetIdentity LIMIT 1;
+                """;
+            write.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+            return (string)write.ExecuteScalar()!;
+        }
     }
 
     public async Task MarkDiscAsBadAsync(int discId, CancellationToken ct = default)
@@ -679,6 +717,7 @@ internal sealed class SqliteSetDatabase : IDisposable
         CreatedUtc = DateTime.Parse(r.GetString(r.GetOrdinal("CreatedUtc")), null, DateTimeStyles.RoundtripKind),
         LastWrittenUtc = r.IsDBNull(r.GetOrdinal("LastWrittenUtc"))
             ? null : DateTime.Parse(r.GetString(r.GetOrdinal("LastWrittenUtc")), null, DateTimeStyles.RoundtripKind),
+        PhysicalDiscId = r.IsDBNull(r.GetOrdinal("PhysicalDiscId")) ? null : r.GetString(r.GetOrdinal("PhysicalDiscId")),
     };
 
     // ---------------------------------------------------------------
@@ -2500,22 +2539,36 @@ internal sealed class SqliteSetDatabase : IDisposable
 
                 // Explicit column lists on both sides, here and below, so an export
                 // from a build whose tables carry extra columns still imports.
+                // A snapshot from before discs carried an identity has no
+                // PhysicalDiscId, nor a SetIdentity: its discs stay unidentified,
+                // and the set is given an identity when it first burns.
+                bool HasColumn(string table, string column)
+                {
+                    using var q = _connection.CreateCommand();
+                    q.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table, 'src') WHERE name = $column";
+                    q.Parameters.AddWithValue("$table", table);
+                    q.Parameters.AddWithValue("$column", column);
+                    return Convert.ToInt64(q.ExecuteScalar()) > 0;
+                }
+                string physical = HasColumn("Discs", "PhysicalDiscId") ? "d.PhysicalDiscId" : "NULL";
                 using (var cmd = _connection.CreateCommand())
                 {
-                    cmd.CommandText = """
+                    cmd.CommandText = $"""
                         INSERT INTO main.Discs
                             (Id, BackupSetId, Label, SequenceNumber, MediaType, FilesystemType,
                              Capacity, BytesUsed, RewriteCount, IsMultisession, IsBad, Status,
-                             CreatedUtc, LastWrittenUtc)
+                             CreatedUtc, LastWrittenUtc, PhysicalDiscId)
                         SELECT m.NewId, $setId, d.Label, d.SequenceNumber, d.MediaType, d.FilesystemType,
                                d.Capacity, d.BytesUsed, d.RewriteCount, d.IsMultisession, d.IsBad, d.Status,
-                               d.CreatedUtc, d.LastWrittenUtc
+                               d.CreatedUtc, d.LastWrittenUtc, {physical}
                         FROM src.Discs d
                         INNER JOIN temp.DiscIdMap m ON m.OldId = d.Id
                         """;
                     cmd.Parameters.AddWithValue("$setId", SetId);
                     cmd.ExecuteNonQuery();
                 }
+                if (HasColumn("SetIdentity", "Id"))
+                    Execute("INSERT OR IGNORE INTO main.SetIdentity (Id) SELECT Id FROM src.SetIdentity LIMIT 1");
 
                 // The bulk of a history, copied a range of source row ids at a time
                 // so the count can be reported and a cancel lands between batches.

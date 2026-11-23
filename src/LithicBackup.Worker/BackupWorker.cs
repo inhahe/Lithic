@@ -2957,6 +2957,7 @@ public sealed class BackupWorker : BackgroundService
             CapacityOverrideBytes = opts.CapacityOverrideBytes,
             VerifyAfterBurn = opts.VerifyAfterBurn,
             IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc,
+            IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc,
             AllowFileSplitting = opts.AllowFileSplitting,
             TargetDirectory = targetDir,
             EnableFileDeduplication = opts.EnableFileDeduplication,

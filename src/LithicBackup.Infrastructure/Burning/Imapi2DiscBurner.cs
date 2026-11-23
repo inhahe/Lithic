@@ -243,7 +243,7 @@ public class Imapi2DiscBurner : IDiscBurner
             {
                 ct.ThrowIfCancellationRequested();
                 var stream = SHCreateStreamOnFileEx(
-                    item.SourceAbsolutePath,
+                    Win32LongPath(item.SourceAbsolutePath),
                     STGM_READ | STGM_SHARE_DENY_WRITE,
                     0, false, null);
                 addedStreams.Add(stream);
@@ -397,6 +397,23 @@ public class Imapi2DiscBurner : IDiscBurner
     // directly over a source file so IMAPI can read it during the burn.
     // -------------------------------------------------------------------
 
+    /// <summary>
+    /// <paramref name="path"/> as Win32 takes it past MAX_PATH: <c>\\?\</c>-prefixed
+    /// (<c>\\?\UNC\</c> for a share). <c>SHCreateStreamOnFileEx</c> refuses a long
+    /// plain path in a process with .NET's default manifest, whatever the
+    /// system's long-path setting; a staged copy's path, under the staging
+    /// folder, can run long.
+    /// </summary>
+    internal static string Win32LongPath(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return full;
+        return full.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + full[2..]
+            : @"\\?\" + full;
+    }
+
     private const uint STGM_READ = 0x00000000;
     private const uint STGM_SHARE_DENY_WRITE = 0x00000020;
 
@@ -437,6 +454,30 @@ public class Imapi2DiscBurner : IDiscBurner
     // -------------------------------------------------------------------
     // CanMultisessionAsync
     // -------------------------------------------------------------------
+
+    public Task<string?> ReadDiscFileAsync(string recorderId, string discPath, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // Read through the volume the disc is mounted as, which shows every
+        // session's files together.
+        return StaThread.RunAsync<string?>(() =>
+        {
+            dynamic recorder = new MsftDiscRecorder2();
+            recorder.InitializeDiscRecorder(recorderId);
+            if (TryGetVolumePath(recorder) is not string volume)
+                return null;
+            try
+            {
+                string path = Path.Combine(volume, discPath);
+                return File.Exists(path) ? File.ReadAllText(path) : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        });
+    }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
     {

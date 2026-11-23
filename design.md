@@ -2604,7 +2604,23 @@ is planned for it, so that a wait for a blank disc holds no source file
 (in-place staging locks each file it stages until the burn), and checked again
 once it is staged, before the software and the catalog, which go by it: the
 disc settled on is then read once, for its type in the records and its room for
-the catalog. A backup's first disc appends a session to the disc in the
+the catalog. A backup appends only to an open disc of its own set still in use:
+the disc in the drive names its set and itself in its identity file
+(`DiscIdentity`, `LithicBackup-Disc.id`, read through
+`IDiscBurner.ReadDiscFileAsync`). Another set's disc, one written by other
+software or before discs carried an identity, and one retired or bad, are not
+appended to: a blank disc is asked for.
+
+**A physical disc's identity.** Each fresh disc's first session carries the
+identity file: the set's identity (`GetSetDiscIdentityAsync`, kept in the set's
+own database, `SetIdentity`, and so carried by its history snapshot and import)
+and the disc's own (`DiscRecord.PhysicalDiscId`, recorded on every session of
+it, the appended ones taking the identity read off the disc). Consolidated,
+replacement and repair discs are fresh, so they carry one too. The plan keeps a
+sector for it on every fresh disc. The discs in use, and so the set's limit,
+count physical discs (`GetIncrementalDiscCountAsync`); a record without an
+identity, from before, counts as a disc of its own. A set database made before
+the column gets it on opening. A backup's first disc appends a session to the disc in the
 drive when that disc is open (multisession) and has room for it, the room kept
 for the catalog included (`DiscSessionStrategy.DecideAsync`, given the bytes).
 Every other disc must be fresh: a backup's later discs (the plan fills each),
@@ -2719,11 +2735,12 @@ what was retired, and what the retired discs still hold, is said nowhere else.
 
 - It retires discs, and moves only what is on them. A disc is pinned when it
   holds a file's latest version (its record, or a split chunk of it) whose
-  source no longer holds it, by size and time (`Staying`: changed or gone). The
-  open discs, those backups append sessions to, retire all together, when none
-  is pinned (see below) and their latest versions take fewer fresh discs than
-  they are; a closed disc retires when not pinned and its latest versions fill
-  at most half of it. A fuller closed disc stays: moving it
+  source no longer holds it, by size and time (`Staying`: changed or gone). Each
+  physical disc (`PhysicalDiscOf`: its sessions together) retires whole when no
+  session of it is pinned and its latest versions fill at most half of it. The
+  open discs burned before discs carried an identity, which of them share a disc
+  unknown, go together, and only when their latest versions take fewer fresh
+  discs than they are records. A fuller closed disc stays: moving it
   would cost about the disc it frees. `ToMove` is the latest versions on the
   discs to retire, and, whatever retires, each whose copy is on a disc no
   longer in use (marked bad, its replacement never made) while its source
@@ -2748,14 +2765,12 @@ what was retired, and what the retired discs still hold, is said nowhere else.
   of the highest version, the fresh disc's.
 - After the burn, which a cancel can stop, the catalog work runs to the end:
   each disc in use that need not stay is retired, `Superseded` (`DiscsToKeep`,
-  given the discs holding a latest version). A closed disc stays when it holds
-  one. The open discs all stay when any of them holds one: a disc record is a
-  session, and the catalog cannot tell which sessions share a physical disc
-  (known-issues.md, "a disc record is a session"), so retiring one open record
-  could tell the user to throw away a disc another needs. A set built only
-  from backups therefore retires its open discs only when none holds a version
-  that stays, a deleted file's for one. The result counts the open discs kept
-  so (`OpenDiscsKept`).
+  given the discs holding a latest version): every session of a physical disc
+  stays when any of them holds one, since retiring one session of a disc
+  another needs would tell the user to throw the disc away. The unidentified
+  open discs stay all together likewise, and the result counts those kept so
+  (`OpenDiscsKept`). The app names a retired disc once, by its first session's
+  label.
 - The result says how many older versions the retired discs still hold:
   restorable only while they are kept.
 - Chosen (2026-11-23) over consolidating from the old discs themselves, each
@@ -2802,8 +2817,25 @@ another-sets-session-does-not-meet-this-ones-catalog,
 full-open-discs-are-not-moved-for-nothing,
 the-software-goes-only-on-a-fresh-disc,
 an-open-disc-without-room-for-the-catalog-is-not-packed-onto,
-a-consolidation-cancelled-in-its-read-back-retires-nothing, and
-a-disc-failing-its-read-back-is-burned-again.
+a-consolidation-cancelled-in-its-read-back-retires-nothing,
+a-disc-failing-its-read-back-is-burned-again,
+a-backup-appends-only-to-a-disc-of-its-own, the-sessions-of-one-disc-count-once,
+a-disc-without-an-identity-is-not-appended-to,
+consolidation-retires-one-physical-disc-of-several,
+consolidation-keeps-a-disc-while-one-of-its-sessions-is-needed, and
+a-staged-path-past-max-path-opens-for-the-burner.
+
+**The app on disc** (`JobOptions.IncludeSoftwareOnDisc`, "Include the app" in
+the set's options): each fresh disc carries a copy of the app's folder
+(`CopySoftwareToStaging`), room kept for it. An appended session does not (its
+paths would meet the earlier session's), so the open disc's first slot keeps no
+room for it.
+
+**Long paths.** `Imapi2DiscBurner` opens each file it burns with
+`SHCreateStreamOnFileEx`, which in a process with .NET's default manifest
+refuses a path past MAX_PATH whatever the system's long-path setting, so it is
+given the `\\?\`-prefixed path (`Win32LongPath`): a staged copy under a deep
+source runs long.
 
 ## Threading rules that bite
 

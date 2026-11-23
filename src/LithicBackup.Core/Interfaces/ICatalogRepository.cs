@@ -82,12 +82,20 @@ public interface ICatalogRepository : IDiscRecordSink, IDisposable
     Task UpdateDiscAsync(DiscRecord disc, CancellationToken ct = default);
 
     /// <summary>
-    /// How many of a backup set's discs are in use, for enforcing the
-    /// <see cref="BackupSet.MaxIncrementalDiscs"/> limit: written, and neither
-    /// bad nor retired by a consolidation. (A disc record is a session, so a
-    /// multisession disc with several counts as several.)
+    /// How many of a backup set's physical discs are in use, for enforcing the
+    /// <see cref="BackupSet.MaxIncrementalDiscs"/> limit: with a record written,
+    /// neither bad nor retired by a consolidation. The sessions of one disc
+    /// (<see cref="DiscRecord.PhysicalDiscId"/>) count once; a record without an
+    /// identity, burned before discs carried one, counts as a disc of its own.
     /// </summary>
     Task<int> GetIncrementalDiscCountAsync(int backupSetId, CancellationToken ct = default);
+
+    /// <summary>
+    /// The set's identity, written on each of its discs (with the disc's own) so
+    /// that a run appends only to a disc of the set: made the first time it is
+    /// asked for, and carried by a history snapshot.
+    /// </summary>
+    Task<string> GetSetDiscIdentityAsync(int backupSetId, CancellationToken ct = default);
 
     // --- Files (CreateFileRecordAsync, UpdateFileRecordAsync: IDiscRecordSink) ---
     Task<IReadOnlyList<FileRecord>> GetFilesOnDiscAsync(int discId, CancellationToken ct = default);

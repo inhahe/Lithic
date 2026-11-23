@@ -3212,6 +3212,7 @@ public class MainViewModel : ViewModelBase
                     copiedOptions.VerifyAfterBurn = src.JobOptions.VerifyAfterBurn;
                     copiedOptions.VerifyAfterBackup = src.JobOptions.VerifyAfterBackup;
                     copiedOptions.IncludeCatalogOnDisc = src.JobOptions.IncludeCatalogOnDisc;
+                    copiedOptions.IncludeSoftwareOnDisc = src.JobOptions.IncludeSoftwareOnDisc;
                     copiedOptions.AllowFileSplitting = src.JobOptions.AllowFileSplitting;
                     copiedOptions.EnableFileDeduplication = src.JobOptions.EnableFileDeduplication;
                     copiedOptions.EnableDeduplication = src.JobOptions.EnableDeduplication;
@@ -3524,6 +3525,7 @@ public class MainViewModel : ViewModelBase
             VerifyAfterBurn = opts.VerifyAfterBurn,
             VerifyAfterBackup = opts.VerifyAfterBackup,
             IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc,
+            IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc,
             AllowFileSplitting = opts.AllowFileSplitting,
             TargetDirectory = targetDir,
             EnableFileDeduplication = opts.EnableFileDeduplication,
@@ -4456,6 +4458,7 @@ public class MainViewModel : ViewModelBase
         vm.FilesystemType = opts.FilesystemType;
         vm.VerifyAfterBurn = opts.VerifyAfterBurn;
         vm.IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc;
+        vm.IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc;
         vm.AllowFileSplitting = opts.AllowFileSplitting;
         if (opts.CapacityOverrideBytes.HasValue)
         {
@@ -4615,6 +4618,7 @@ public class MainViewModel : ViewModelBase
         opts.FilesystemType = vm.FilesystemType;
         opts.VerifyAfterBurn = vm.VerifyAfterBurn;
         opts.IncludeCatalogOnDisc = vm.IncludeCatalogOnDisc;
+        opts.IncludeSoftwareOnDisc = vm.IncludeSoftwareOnDisc;
         opts.AllowFileSplitting = vm.AllowFileSplitting;
         if (double.TryParse(vm.CapacityOverrideGb,
                 System.Globalization.NumberStyles.Float,
@@ -5489,14 +5493,24 @@ public class MainViewModel : ViewModelBase
             string detail = $"Files moved: {result.FilesMoved:N0}"
                 + (result.FilesLeft > 0 ? $" ({result.FilesLeft:N0} stayed: changed meanwhile, or failed)" : "")
                 + $"\nDiscs written: {result.Burn.DiscsWritten:N0}";
-            if (result.Retired.Count > 0)
-                detail += $"\nRetired: {string.Join(", ", result.Retired.Select(d => d.Label))}"
+            // A physical disc retired is named once, by its first session's label
+            // (the one written on it), whatever sessions it holds.
+            var retiredDiscs = result.Retired
+                .GroupBy(d => d.PhysicalDiscId ?? $"record {d.Id}")
+                .Select(physical => physical.OrderBy(d => d.SequenceNumber).ToList())
+                .Select(sessions => sessions.Count == 1
+                    ? sessions[0].Label
+                    : $"{sessions[0].Label} (and its sessions {string.Join(", ", sessions.Skip(1).Select(d => d.Label))})")
+                .ToList();
+            if (retiredDiscs.Count > 0)
+                detail += $"\nRetired: {string.Join("; ", retiredDiscs)}"
                     + (result.OlderVersionsOnRetired > 0
                         ? $". They still hold {result.OlderVersionsOnRetired:N0} older version(s): keep them if you may want those."
                         : ". No file needs them any more.");
             if (result.OpenDiscsKept > 0)
-                detail += $"\nKept: {result.OpenDiscsKept:N0} open disc(s) that hold no latest version, "
-                    + "because another open disc does, and which of them share a physical disc is not recorded.";
+                detail += $"\nKept: {result.OpenDiscsKept:N0} open disc(s), burned before discs carried an "
+                    + "identity, that hold no latest version: another such disc does, and which of them share "
+                    + "a physical disc is not known.";
             detail += $"\nDiscs in use now: {result.DiscsInUse:N0}";
             // After a backup, the panel reports the backup, which succeeded: the
             // consolidation's failed items are told in its detail, not as the

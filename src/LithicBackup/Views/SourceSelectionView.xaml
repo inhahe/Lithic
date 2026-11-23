@@ -852,6 +852,10 @@
                         <CheckBox Content="Include catalog on disc"
                                   IsChecked="{Binding IncludeCatalogOnDisc}"
                                   Margin="0,0,16,0" />
+                        <CheckBox Content="Include the app"
+                                  IsChecked="{Binding IncludeSoftwareOnDisc}"
+                                  ToolTip="Put a copy of Lithic Backup on each fresh disc, to restore with on a computer that does not have it"
+                                  Margin="0,0,16,0" />
                         <CheckBox Content="Allow file splitting"
                                   IsChecked="{Binding AllowFileSplitting}" />
                     </StackPanel>
