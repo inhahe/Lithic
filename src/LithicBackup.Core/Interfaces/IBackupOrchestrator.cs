@@ -152,6 +152,14 @@ public class FailedFile
     public string Path { get; init; } = string.Empty;
     public string Error { get; init; } = string.Empty;
     public BurnFailureAction ActionTaken { get; init; }
+
+    /// <summary>
+    /// What kind of failure it was (<see cref="BackupErrorClassifier"/>), where a
+    /// file's own read or write failed; <see cref="BackupErrorCategory.Other"/>
+    /// otherwise. The Worker tries a <see cref="BackupErrorCategory.Locked"/> one
+    /// again later.
+    /// </summary>
+    public BackupErrorCategory Category { get; init; }
 }
 
 /// <summary>Overall progress of a backup execution.</summary>

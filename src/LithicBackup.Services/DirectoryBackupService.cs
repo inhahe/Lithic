@@ -724,8 +724,8 @@ public class DirectoryBackupService
         // A file whose read was let go so that its program could have it
         // (SourceFileWantedException) is started again from a fresh look at it,
         // SourceFile.MaxStartsOver times at most in one run. After that it fails
-        // like any unreadable file: the Worker drops it, and it is backed up by
-        // the run its next change starts, or else by the next whole-tree scan.
+        // as a file another program holds (BackupErrorCategory.Locked), which the
+        // Worker tries again later.
         var startedOverWhenWanted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < filesToBackup.Count; i++)
@@ -1692,6 +1692,7 @@ public class DirectoryBackupService
                     {
                         Path = file.FullPath,
                         Error = errorDetail,
+                        Category = category,
                         ActionTaken = BurnFailureAction.Abort,
                     });
                     bytesProcessed += file.SizeBytes;
@@ -1717,6 +1718,7 @@ public class DirectoryBackupService
                     {
                         Path = file.FullPath,
                         Error = errorDetail,
+                        Category = category,
                         ActionTaken = BurnFailureAction.Skip,
                     });
                     bytesProcessed += file.SizeBytes;
@@ -1737,6 +1739,7 @@ public class DirectoryBackupService
                     {
                         Path = file.FullPath,
                         Error = errorDetail,
+                        Category = category,
                         ActionTaken = BurnFailureAction.Skip,
                     });
                     bytesProcessed += file.SizeBytes;
@@ -1755,6 +1758,7 @@ public class DirectoryBackupService
                         {
                             Path = file.FullPath,
                             Error = errorDetail,
+                            Category = category,
                             ActionTaken = BurnFailureAction.Abort,
                         });
                         throw new OperationCanceledException(
@@ -1770,6 +1774,7 @@ public class DirectoryBackupService
                         {
                             Path = file.FullPath,
                             Error = errorDetail,
+                            Category = category,
                             ActionTaken = decision.Action,
                         });
                         bytesProcessed += file.SizeBytes;

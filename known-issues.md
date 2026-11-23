@@ -2,6 +2,14 @@
 
 ## OPEN (needs a decision): consolidation re-burns live sources under their recorded versions (seen 2026-11-22)
 
+**Nothing calls it.** `ConsolidateAsync` is in the orchestrator and its
+interface only: no command, setting or trigger starts it, though the README
+advertises "Automatic consolidation". It has never run for a user. Read on
+2026-11-23, it also writes every new record as version 1 (it sets no
+`Version`), and marks the old discs `Superseded`, a status restore does not
+look at: for a file whose latest version is above 1, the catalog still points
+at the old disc, which the user would think retired.
+
 **What.** `BackupOrchestrator.ConsolidateAsync` re-burns "the latest version of
 each file" by copying each file's *live* source, not the content that version
 recorded, and writes the new record with that version's number and source

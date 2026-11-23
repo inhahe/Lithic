@@ -29,6 +29,7 @@
 //      C12-C14 a set with live records outside its backup folder is refused and
 //         held by the full backup, a continuous one and a rename.
 //      C15 two sets that back up to one folder are refused and held.
+//      C16 a file another program keeps to itself is tried again later.
 //
 // Build with -p:OldCode=true to compile only what also builds against the code
 // before the change (A2 and C), and watch it fail there.
@@ -1015,6 +1016,44 @@ async Task PartC()
         await rig.DisposeAsync();
     }
 #endif
+
+    // C16 -------------------------------------------------------------------
+    // A file the continuous backup can't read, because another program keeps it
+    // to itself, is tried again later. Nothing else would bring it back: the
+    // program, closing it unchanged, leaves no journal record.
+    {
+        string dir = Path.Combine(root, "c16");
+        string src = Path.Combine(dir, "src");
+        string dst = Path.Combine(dir, "dst");
+        Directory.CreateDirectory(src);
+        Directory.CreateDirectory(dst);
+        File.WriteAllText(Path.Combine(src, "one.txt"), "one");
+        var rig = await Rig.CreateAsync(Path.Combine(dir, "catalog.db"), stampedSetIds, set =>
+        {
+            set.SourceSelections = [ new SourceSelection { Path = src, IsDirectory = true, IsSelected = true, AutoIncludeNewSubdirectories = true } ];
+            set.SourceRoots = [src];
+            set.JobOptions!.TargetDirectory = dst;
+        });
+        rig.Destination.Connected = true;
+        await rig.Worker.StartAsync(CancellationToken.None);
+        bool scanned = await WaitUntil(() => FindFile(dst, "one.txt") is not null, TimeSpan.FromSeconds(60));
+        Check(scanned, "C16 the Worker's full backup ran");
+
+        string held = Path.Combine(src, "held.txt");
+        File.WriteAllText(held, "kept to itself for a while");
+        bool failed;
+        using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            failed = await WaitUntil(
+                () => rig.Log.Count("held by another program; trying again in 00:00:30") > 0,
+                TimeSpan.FromSeconds(60));
+        }
+        Check(failed, "C16 a file another program keeps to itself fails, to be tried again in 30 s");
+        Check(FindFile(dst, "held.txt") is null, "C16 and is not in the backup yet");
+        bool retried = await WaitUntil(() => FindFile(dst, "held.txt") is not null, TimeSpan.FromSeconds(75));
+        Check(retried, "C16 let go unchanged, it is backed up by the retry");
+        await rig.DisposeAsync();
+    }
 }
 
 // ---------------------------------------------------------------------------

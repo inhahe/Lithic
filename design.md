@@ -2141,10 +2141,24 @@ the scan *ran*, failures included — leaving it set starts another whole-tree s
 on the next poll, and one permanently unreadable file then loops forever. Failed
 files are recovered by keeping their queued deltas, which costs one targeted retry.
 
+**A file another program held is tried again.** A run that fails a file because
+another program kept it to itself (a sharing or lock violation, or let go at
+every read: `FailedFile.Category` is `Locked`) has the Worker try it again after
+30 s, 2 min, 10 min and 1 h (`HeldFileRetryDelays`, `SetState.HeldRetries`),
+queued like a change when each falls due and ready at once. Nothing else would:
+a program that keeps a file it has just saved, then closes it unchanged, leaves
+no journal record. A run that backs the file up, or fails it otherwise, ends the
+tries; after the last, it waits for its next change or the next whole-tree scan.
+Continuous sets only, after their targeted runs and their full ones alike; the
+schedule is kept in memory, so a restart of the service forgets it, and the
+whole-tree scan is the net. `worker_idle_test` C16 holds a new file
+exclusively until the Worker has failed it, lets it go unchanged, and waits for
+the retry to back it up.
+
 **Continuous sets still need a periodic whole-tree scan.** They were given none,
 on the reasoning that the journal reports everything. It does not: a plain
 single-file delete is skipped by `ExecuteTargetedAsync`, a file that failed is
-dropped after its retry, and a journal that silently stops advancing looks exactly
+dropped after its retry (or, held by another program, after its last try), and a journal that silently stops advancing looks exactly
 like "nothing changed". Time it from the last **full scan**, never from the last
 run — every targeted continuous backup bumps the latter, so the busiest sets would
 be the ones that never qualified.
@@ -2525,8 +2539,9 @@ had run, and a program saving in steps (the file renamed away, a new one renamed
 into place) would be caught between them, the file looking gone. Each starts a
 file over `SourceFile.MaxStartsOver` (3) times at most; after that
 the let-go is a failure like an unreadable file's, so a big file its program
-saves every few seconds cannot hold a run for ever. The Worker drops such a
-file: its next change, or else the next whole-tree scan, backs it up. A let-go
+saves every few seconds cannot hold a run for ever. The Worker tries such a
+file again later, as it does any file another program held (see "A file another
+program held is tried again"). A let-go
 costs a restart even when the program will be refused anyway by another
 program's handle; Lithic can't tell.
 
