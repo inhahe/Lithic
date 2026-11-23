@@ -8,11 +8,16 @@ namespace LithicBackup.Worker;
 /// leaves no journal record.
 /// </summary>
 /// <remarks>
-/// A file held at every try is given up, and not tried again until a run gets
-/// through it (backs it up, or fails it otherwise), or the service restarts: a
-/// file some program always holds, a registry hive say, costs four tries once,
-/// not four at every change. The schedule is not persisted; the whole-tree scan
-/// is the net.
+/// <para>
+/// A file failing at every try since it last changed is given up until it
+/// changes again, or a run gets through it. A change always starts its tries
+/// over: a document saved while its program holds it must be tried until that
+/// program lets go. The price is paid by a file some program always holds and
+/// often writes (a registry hive, a mailbox, a virtual disk): a failing try or
+/// two at each change. Such a file, once given up, is <see cref="Scheduled.Chronic"/>,
+/// so that its tries can be logged quietly.
+/// </para>
+/// <para>The schedule is not persisted; the whole-tree scan is the net.</para>
 /// </remarks>
 public sealed class HeldFileRetries
 {
@@ -28,79 +33,99 @@ public sealed class HeldFileRetries
     private readonly Dictionary<string, (int Failures, DateTime DueUtc)> _scheduled =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _givenUp = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _chronic = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// What a failure did: how many files are tried again after each delay, and
-    /// which were given up.
+    /// A try scheduled: of <paramref name="Path"/>, after <paramref name="Delay"/>,
+    /// because another program held it (<paramref name="Held"/>) or because it
+    /// failed otherwise with a try already due; <paramref name="Chronic"/> when it
+    /// has been given up before.
     /// </summary>
-    public sealed record Outcome(IReadOnlyDictionary<TimeSpan, int> Scheduled, IReadOnlyList<string> GivenUp);
+    public sealed record Scheduled(string Path, TimeSpan Delay, bool Held, bool Chronic);
+
+    /// <summary>What a run's outcome did: the tries it scheduled, and the files it gave up (each with whether it was given up before).</summary>
+    public sealed record Outcome(IReadOnlyList<Scheduled> Tries, IReadOnlyList<(string Path, bool Chronic)> GivenUp);
 
     /// <summary>
-    /// A run got through <paramref name="tried"/>, backing each up or failing
-    /// it, and failed <paramref name="held"/> because another program held them.
-    /// Each held file is tried again after its next delay, or given up; a file
-    /// tried and not held ends its tries. <paramref name="stoppedEarly"/>: the
-    /// run stopped before it got through all of them (the destination full), so
-    /// only the held are known, and no file's tries end.
+    /// A run got through <paramref name="tried"/>, backing each up or failing it;
+    /// <paramref name="failed"/> maps the files it failed to whether another
+    /// program held them. A file it got through and did not fail ends its tries.
+    /// One it failed is tried again after its next delay, or given up, if another
+    /// program held it, or if it had a try scheduled already (whatever failed it
+    /// now: a destination unplugged, say, which the next try may find back).
+    /// <paramref name="stoppedEarly"/>: the run stopped before it got through all
+    /// of them (the destination full), so no file's tries end.
     /// </summary>
-    public Outcome Record(IEnumerable<string> tried, IReadOnlySet<string> held, bool stoppedEarly, DateTime now)
+    public Outcome Record(
+        IEnumerable<string> tried, IReadOnlyDictionary<string, bool> failed, bool stoppedEarly, DateTime now)
     {
-        if (!stoppedEarly)
+        if (!stoppedEarly && (_scheduled.Count > 0 || _givenUp.Count > 0))
         {
             foreach (var path in tried)
             {
-                if (held.Contains(path))
+                if (failed.ContainsKey(path))
                     continue;
                 _scheduled.Remove(path);
                 _givenUp.Remove(path);
             }
         }
-        return Fail(held, now);
-    }
 
-    /// <summary>
-    /// A run of <paramref name="paths"/> threw, or was refused, before saying how
-    /// each went: each of them that has a try scheduled counts it as failed, so
-    /// that a fault that persists cannot keep its tries falling due.
-    /// </summary>
-    public Outcome Postpone(IEnumerable<string> paths, DateTime now) =>
-        Fail(paths.Where(_scheduled.ContainsKey).ToList(), now);
-
-    private Outcome Fail(IEnumerable<string> paths, DateTime now)
-    {
-        var scheduled = new SortedDictionary<TimeSpan, int>();
-        var givenUp = new List<string>();
-        foreach (var path in paths)
+        var tries = new List<Scheduled>();
+        var givenUp = new List<(string, bool)>();
+        foreach (var (path, held) in failed)
         {
+            if (!held && !_scheduled.ContainsKey(path))
+                continue;   // a failure of its own, none of the tries' business
             if (_givenUp.Contains(path))
                 continue;
             int failures = _scheduled.TryGetValue(path, out var entry) ? entry.Failures + 1 : 1;
+            bool chronic = _chronic.Contains(path);
             if (failures > Delays.Count)
             {
                 _scheduled.Remove(path);
                 _givenUp.Add(path);
-                givenUp.Add(path);
+                _chronic.Add(path);
+                givenUp.Add((path, chronic));
                 continue;
             }
             var delay = Delays[failures - 1];
             _scheduled[path] = (failures, now + delay);
-            scheduled[delay] = scheduled.GetValueOrDefault(delay) + 1;
+            tries.Add(new Scheduled(path, delay, held, chronic));
         }
-        return new Outcome(scheduled, givenUp);
+        return new Outcome(tries, givenUp);
     }
 
     /// <summary>
-    /// The file at <paramref name="path"/> changed (a journal record): a run
-    /// that fails it now starts its tries over, from the first delay. One given
-    /// up stays given up.
+    /// A run of <paramref name="paths"/> threw, or was refused, before saying how
+    /// each went: each of them that has a try scheduled is put off by its current
+    /// delay, not counted, since nothing was learnt of the file; so a fault that
+    /// persists cannot keep a try falling due.
     /// </summary>
-    public void Changed(string path) => _scheduled.Remove(path);
+    public void Postpone(IEnumerable<string> paths, DateTime now)
+    {
+        foreach (var path in paths)
+        {
+            if (_scheduled.TryGetValue(path, out var entry))
+                _scheduled[path] = (entry.Failures, now + Delays[entry.Failures - 1]);
+        }
+    }
+
+    /// <summary>
+    /// The file at <paramref name="path"/> changed (a journal record): a run that
+    /// fails it now starts its tries over, from the first delay, given up or not.
+    /// </summary>
+    public void Changed(string path)
+    {
+        _scheduled.Remove(path);
+        _givenUp.Remove(path);
+    }
 
     /// <summary>Forget <paramref name="path"/>, which is no longer the set's to back up.</summary>
     public void Remove(string path)
     {
         _scheduled.Remove(path);
         _givenUp.Remove(path);
+        _chronic.Remove(path);
     }
 
     /// <summary>The files whose next try is due by <paramref name="now"/>.</summary>
@@ -125,6 +150,6 @@ public sealed class HeldFileRetries
     /// <summary>When the next try of <paramref name="path"/> is due; null when it has none.</summary>
     public DateTime? DueUtc(string path) => _scheduled.TryGetValue(path, out var e) ? e.DueUtc : null;
 
-    /// <summary>Whether <paramref name="path"/> was given up.</summary>
+    /// <summary>Whether <paramref name="path"/> is given up.</summary>
     public bool IsGivenUp(string path) => _givenUp.Contains(path);
 }

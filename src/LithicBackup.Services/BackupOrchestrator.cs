@@ -387,6 +387,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 Path = file.FullPath,
                                 Error = "File no longer exists.",
                                 ActionTaken = BurnFailureAction.Skip,
+                                Category = BackupErrorCategory.NotFound,
                             });
                             // Try to fill gap with a pending file.
                             TryFillGapFromPending(filesToProcess, pendingQueue,
@@ -410,7 +411,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             continue;
                         }
                     }
-                    catch (IOException)
+                    catch (IOException ex)
                     {
                         // Can't check file — skip and try to fill gap.
                         failedFiles.Add(new FailedFile
@@ -418,6 +419,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             Path = file.FullPath,
                             Error = "File is inaccessible during staging.",
                             ActionTaken = BurnFailureAction.Skip,
+                            Category = BackupErrorClassifier.Classify(ex),
                         });
                         continue;
                     }
@@ -483,6 +485,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 Path = file.FullPath,
                                 Error = $"Split failed: {ex.Message}",
                                 ActionTaken = BurnFailureAction.Skip,
+                                Category = BackupErrorClassifier.Classify(ex),
                             });
                             continue;
                         }

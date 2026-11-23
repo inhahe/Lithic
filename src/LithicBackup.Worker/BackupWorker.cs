@@ -1201,10 +1201,9 @@ public sealed class BackupWorker : BackgroundService
     }
 
     /// <summary>
-    /// Queue each file held by another program at its last try whose next try is
-    /// due (<see cref="SetState.HeldRetries"/>), ready at once: it was not
-    /// written, but kept. It stays scheduled until a run of it says how it went
-    /// (<see cref="ScheduleHeldRetries"/>).
+    /// Queue each file whose next try is due (<see cref="SetState.HeldRetries"/>),
+    /// ready at once: it was not written, but kept. It stays scheduled until a
+    /// run of it says how it went (<see cref="RecordHeldRetries"/>).
     /// </summary>
     private static void QueueDueHeldRetries(SetState state, DateTime now)
     {
@@ -1221,53 +1220,54 @@ public sealed class BackupWorker : BackgroundService
     /// <summary>
     /// After a run of a continuous set got through <paramref name="tried"/> and
     /// failed <paramref name="failed"/>: record it with the set's
-    /// <see cref="SetState.HeldRetries"/>, which schedules the next try of each
-    /// file another program held, and log what it scheduled.
+    /// <see cref="SetState.HeldRetries"/>, which schedules the next tries, and log
+    /// what that did.
     /// </summary>
     private void RecordHeldRetries(SetState state, IEnumerable<string> tried, IReadOnlyList<FailedFile> failed)
     {
         if (state.BackupSet.JobOptions?.Schedule is not { Mode: ScheduleMode.Continuous })
             return;
-        var held = failed.Where(f => f.Category == BackupErrorCategory.Locked)
-            .Select(f => f.Path)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var byPath = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in failed)
+            byPath[f.Path] = byPath.GetValueOrDefault(f.Path) || f.Category == BackupErrorCategory.Locked;
         // A full destination stops the run where it is, before the rest.
         bool stoppedEarly = failed.Any(f => f.Category == BackupErrorCategory.DiskFull);
-        LogHeldRetries(state, state.HeldRetries.Record(tried, held, stoppedEarly, DateTime.UtcNow));
-    }
+        var outcome = state.HeldRetries.Record(tried, byPath, stoppedEarly, DateTime.UtcNow);
 
-    private void LogHeldRetries(SetState state, HeldFileRetries.Outcome outcome)
-    {
-        foreach (var (delay, count) in outcome.Scheduled)
-            _logger.LogInformation(
-                "Continuous backup for \"{Name}\": {Count} file(s) held by another program; trying again in {Delay}.",
-                state.BackupSet.Name, count, delay);
-        foreach (var path in outcome.GivenUp)
-            _logger.LogInformation(
-                "Continuous backup for \"{Name}\": \"{Path}\" was held by another program at {Tries} tries in a "
-                + "row, and is not tried again until a run gets through it: at its next change, or the next full scan.",
+        // A file given up before is one some program always holds: quietly.
+        foreach (var group in outcome.Tries.GroupBy(t => (t.Delay, t.Held, t.Chronic)))
+        {
+            var (delay, held, chronic) = group.Key;
+            _logger.Log(chronic ? LogLevel.Debug : LogLevel.Information,
+                held
+                    ? "Continuous backup for \"{Name}\": {Count} file(s) held by another program; trying again in {Delay}."
+                    : "Continuous backup for \"{Name}\": {Count} file(s) held by another program before, and failing "
+                      + "now; trying again in {Delay}.",
+                state.BackupSet.Name, group.Count(), delay);
+        }
+        foreach (var (path, chronic) in outcome.GivenUp)
+            _logger.Log(chronic ? LogLevel.Debug : LogLevel.Information,
+                "Continuous backup for \"{Name}\": \"{Path}\" failed at {Tries} tries in a row, held by another "
+                + "program; it is tried again when it next changes, or at the next full scan.",
                 state.BackupSet.Name, path, HeldFileRetries.Delays.Count + 1);
     }
 
     /// <summary>
-    /// After a full run of a continuous set, planned as <paramref name="planned"/>
-    /// (null: it stopped before planning, so it got through nothing), which began
-    /// at <paramref name="startedUtc"/>: record it. It got through the files of its
-    /// plan; the tries scheduled meanwhile for others, by the targeted runs its
-    /// journal drain made, stand. A queued change it tried and found held is now
-    /// its tries': kept, it would run at once, a try spent on a file just found
-    /// held.
+    /// After a full run of a continuous set, planned as <paramref name="planned"/>,
+    /// which began at <paramref name="startedUtc"/>: record it. It got through the
+    /// files of its plan; the tries scheduled meanwhile for others, by the
+    /// targeted runs its journal drain made, stand. A queued change it tried and
+    /// found held, now with a try scheduled, is left to that try: kept, it would
+    /// run at once, a try spent on a file just found held.
     /// </summary>
     private void RecordFullRunHeldRetries(
-        SetState state, BackupDiff? planned, IReadOnlyList<FailedFile> failed, DateTime startedUtc)
+        SetState state, BackupDiff planned, IReadOnlyList<FailedFile> failed, DateTime startedUtc)
     {
-        var tried = planned is null
-            ? []
-            : planned.NewFiles.Concat(planned.ChangedFiles).Select(f => f.FullPath).ToList();
-        RecordHeldRetries(state, tried, failed);
+        RecordHeldRetries(state,
+            planned.NewFiles.Concat(planned.ChangedFiles).Select(f => f.FullPath), failed);
         foreach (var f in failed)
         {
-            if (f.Category == BackupErrorCategory.Locked
+            if (state.HeldRetries.DueUtc(f.Path) is not null
                 && state.Pending.TryGetValue(f.Path, out var queued) && queued.Last < startedUtc)
                 state.Pending.Remove(f.Path);
         }
@@ -1553,7 +1553,8 @@ public sealed class BackupWorker : BackgroundService
         {
             ct.ThrowIfCancellationRequested();
 
-            QueueDueHeldRetries(state, now);
+            if (!state.NeedsReconcile)
+                QueueDueHeldRetries(state, now);
             if (state.Pending.Count == 0)
                 continue;
 
@@ -2104,7 +2105,7 @@ public sealed class BackupWorker : BackgroundService
             if (await RefuseUnusableBackupFolderAsync(state, targetDir, ct)
                 || await RefuseUntrackedDestinationAsync(state, targetDir, ct))
             {
-                LogHeldRetries(state, state.HeldRetries.Postpone(paths, DateTime.UtcNow));
+                state.HeldRetries.Postpone(paths, DateTime.UtcNow);
                 return;
             }
 
@@ -2160,7 +2161,7 @@ public sealed class BackupWorker : BackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Continuous backup failed for \"{Name}\".", state.BackupSet.Name);
-            LogHeldRetries(state, state.HeldRetries.Postpone(paths, DateTime.UtcNow));
+            state.HeldRetries.Postpone(paths, DateTime.UtcNow);
         }
         finally
         {
@@ -2674,7 +2675,7 @@ public sealed class BackupWorker : BackgroundService
                     set.Name));
 
             state.LastRunUtc = DateTime.UtcNow;
-            RecordFullRunHeldRetries(state, planned, result.FailedFiles, startedUtc);
+            RecordFullRunHeldRetries(state, diff, result.FailedFiles, startedUtc);
 
             if (result.Success)
             {
@@ -2715,7 +2716,8 @@ public sealed class BackupWorker : BackgroundService
             state.LastRunUtc = DateTime.UtcNow;
             state.ConsecutiveFailures = 0;
             MarkFullScanCompleted(state);
-            RecordFullRunHeldRetries(state, planned, ex.FailedFiles, startedUtc);
+            // (Planned: CopyFinished comes from the copy, which follows the plan.)
+            RecordFullRunHeldRetries(state, planned!, ex.FailedFiles, startedUtc);
             return ex.FailedFiles.Count == 0
                 ? ReconcileOutcome.RanClean
                 : ReconcileOutcome.RanWithFailures;

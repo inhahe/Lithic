@@ -2149,19 +2149,28 @@ every read: `FailedFile.Category` is `Locked`) has the Worker try it again after
 just saved, then closes it unchanged, leaves no journal record. A due try is
 queued like a change, ready at once, unless the file has left the selection;
 the loop wakes for it, and so does the journal drain inside another set's long
-full scan. A run that gets through the file (backs it up, or fails it
-otherwise) ends its tries; a change of it starts them over; a run stopped by a
-full destination ends none, not knowing which files it reached; a run that
-throws, or is refused, counts as a try, so that a persisting fault can't keep a
-try falling due. A full run ends only the tries of the files in its plan, not
-those its drain scheduled meanwhile, and a queued change it found held is left
-to the tries. Held at every try, a file is given up, and not tried again until
-a run gets through it or the service restarts: a file some program always holds
-(a registry hive) costs four tries once. Continuous sets only. The schedule is in
-memory; the whole-tree scan is the net. `worker_idle_test` C16 holds a new file
-exclusively until a targeted run has failed it, C17 through the first full
-scan; each then lets it go unchanged and waits for the retry to back it up.
-Part D tests the schedule's rules.
+full scan (not for a set waiting to reconcile, as the loop does not).
+
+- A run that backs the file up ends its tries. One that fails it again
+  schedules the next, whatever failed it, once it has a try scheduled: a
+  destination unplugged during the try is found back by the next.
+- A change of the file starts its tries over, even once given up: a document
+  saved while its program holds it must be tried until that program lets go.
+- A run stopped by a full destination ends no file's tries, not knowing which
+  it reached. A run that throws, or is refused, puts each try off by its delay
+  without counting it, so that a persisting fault can't keep it falling due.
+- A full run ends only the tries of the files in its plan, not those its drain
+  scheduled meanwhile; a queued change it found held, now with a try, is left
+  to that try.
+- Failing at every try since its last change, a file is given up until it
+  changes again. The cost falls on a file some program always holds and often
+  writes (a registry hive, a mailbox, a virtual disk): a failing try or two at
+  each change. Given up once, it is logged quietly (Debug) after that.
+
+Continuous sets only. The schedule is in memory; the whole-tree scan is the
+net. `worker_idle_test` C16 holds a new file exclusively until a targeted run
+has failed it, C17 through the first full scan; each then lets it go unchanged
+and waits for the retry to back it up. Part D tests the schedule's rules.
 
 **Continuous sets still need a periodic whole-tree scan.** They were given none,
 on the reasoning that the journal reports everything. It does not: a plain

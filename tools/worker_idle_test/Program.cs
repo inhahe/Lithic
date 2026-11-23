@@ -33,7 +33,7 @@
 //          is one held during a full scan.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
 //      a change starting the tries over, a run ending them, a full
-//      destination ending none, a run that throws counting as a try.
+//      destination ending none, a run that throws putting them off.
 //
 // Build with -p:OldCode=true to compile only what also builds against the code
 // before the change (A2 and C), and watch it fail there.
@@ -1058,7 +1058,7 @@ async Task PartC()
         }
         Check(failed, "C16 a file another program keeps to itself fails, to be tried again in 30 s");
         Check(FindFile(dst, "held.txt") is null, "C16 and is not in the backup yet");
-        bool retried = await WaitUntil(() => FindFile(dst, "held.txt") is not null, TimeSpan.FromSeconds(75));
+        bool retried = await WaitUntil(() => FindFile(dst, "held.txt") is not null, UntilLastTry(rig));
         Check(retried, "C16 let go unchanged, it is backed up by the retry");
         await rig.DisposeAsync();
     }
@@ -1092,7 +1092,7 @@ async Task PartC()
                 TimeSpan.FromSeconds(60));
         }
         Check(failed, "C17 the full scan backs the rest up, and fails the held file, to be tried again in 30 s");
-        bool retried = await WaitUntil(() => FindFile(dst, "held.txt") is not null, TimeSpan.FromSeconds(75));
+        bool retried = await WaitUntil(() => FindFile(dst, "held.txt") is not null, UntilLastTry(rig));
         Check(retried, "C17 let go unchanged, it is backed up by the retry");
         await rig.DisposeAsync();
     }
@@ -1108,64 +1108,81 @@ void PartD()
     Console.WriteLine("== D. HeldFileRetries ==");
     var t0 = new DateTime(2026, 11, 23, 12, 0, 0, DateTimeKind.Utc);
     var delays = HeldFileRetries.Delays;
-    HashSet<string> Held(params string[] paths) => new(paths, StringComparer.OrdinalIgnoreCase);
+    // What a run failed: each path, and whether another program held it.
+    Dictionary<string, bool> Failed(params (string Path, bool Held)[] files) =>
+        files.ToDictionary(f => f.Path, f => f.Held, StringComparer.OrdinalIgnoreCase);
     const string a = @"C:\src\a.doc", b = @"C:\src\b.doc", c = @"C:\src\c.doc";
 
     var r = new HeldFileRetries();
-    var first = r.Record([a], Held(a), stoppedEarly: false, t0);
-    Check(r.DueUtc(a) == t0 + delays[0] && first.Scheduled.GetValueOrDefault(delays[0]) == 1,
+    var first = r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    Check(r.DueUtc(a) == t0 + delays[0] && first.Tries.Single() is { Held: true, Chronic: false } t1 && t1.Delay == delays[0],
         $"D1 held once, a file is tried again after {delays[0]}");
     var times = new List<TimeSpan?> { r.DueUtc(a) - t0 };
     for (int i = 1; i < delays.Count; i++)
     {
-        r.Record([a], Held(a), stoppedEarly: false, t0);
+        r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
         times.Add(r.DueUtc(a) - t0);
     }
     Check(times.SequenceEqual(delays.Select(d => (TimeSpan?)d)),
         $"D2 held again, after each delay in turn ({string.Join(", ", times)})");
-    var last = r.Record([a], Held(a), stoppedEarly: false, t0);
-    Check(r.DueUtc(a) is null && r.IsGivenUp(a) && last.GivenUp.SequenceEqual([a]),
+    var last = r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    Check(r.DueUtc(a) is null && r.IsGivenUp(a) && last.GivenUp.Single() == (a, false),
         $"D3 held at all {delays.Count + 1} tries, it is given up");
-    r.Record([a], Held(a), stoppedEarly: false, t0);
+    r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    Check(r.DueUtc(a) is null, "D4 given up, a run that finds it held again schedules nothing");
     r.Changed(a);
-    r.Record([a], Held(a), stoppedEarly: false, t0);
-    Check(r.DueUtc(a) is null && r.IsGivenUp(a), "D4 given up, it is not tried again, changed or not");
-    r.Record([a], Held(), stoppedEarly: false, t0);
-    Check(!r.IsGivenUp(a), "D5 a run that gets through it ends that");
-    r.Record([a], Held(a), stoppedEarly: false, t0);
-    Check(r.DueUtc(a) == t0 + delays[0], "D5 and its tries start from the first delay again");
-
-    var s2 = new HeldFileRetries();
-    s2.Record([b], Held(b), stoppedEarly: false, t0);
-    s2.Record([b], Held(b), stoppedEarly: false, t0);
-    s2.Changed(b);
-    Check(s2.DueUtc(b) is null, "D6 a change of a held file drops its scheduled try");
-    s2.Record([b], Held(b), stoppedEarly: false, t0);
-    Check(s2.DueUtc(b) == t0 + delays[0], "D6 and a run that then fails it starts its tries over");
-
-    var s3 = new HeldFileRetries();
-    s3.Record([b, c], Held(b, c), stoppedEarly: false, t0);
-    s3.Record([b, c], Held(c), stoppedEarly: true, t0);
-    Check(s3.DueUtc(b) == t0 + delays[0], "D7 a run stopped by a full destination ends no file's tries");
-    s3.Record([b, c], Held(c), stoppedEarly: false, t0);
-    Check(s3.DueUtc(b) is null && s3.DueUtc(c) is not null, "D7 one that got through all its files ends those not held");
-    s3.Record([c], Held(), stoppedEarly: false, t0);
-    Check(s3.DueUtc(b) is null, "D8 a run ends only the tries of the files it tried");
-
-    var s4 = new HeldFileRetries();
-    s4.Record([a], Held(a), stoppedEarly: false, t0);
-    s4.Postpone([a, b], t0);
-    Check(s4.DueUtc(a) == t0 + delays[1] && s4.DueUtc(b) is null,
-        "D9 a run that throws counts as a try of the scheduled files, and schedules no other");
+    var again = r.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    Check(r.DueUtc(a) == t0 + delays[0] && !r.IsGivenUp(a) && again.Tries.Single().Chronic,
+        "D4 but a change starts its tries over, now marked as a file held before");
 
     var s5 = new HeldFileRetries();
-    s5.Record([a, b], Held(a, b), stoppedEarly: false, t0);
-    s5.Record([b], Held(b), stoppedEarly: false, t0);
-    Check(s5.Due(t0 + delays[0]).SequenceEqual([a]) && s5.NextDueUtc(_ => true) == t0 + delays[0]
-          && s5.NextDueUtc(p => p != a) == t0 + delays[1],
-        "D10 Due and NextDueUtc say which tries fall due when, of the files asked about");
-    s5.Remove(a);
-    Check(s5.DueUtc(a) is null, "D11 a file no longer the set's is forgotten");
+    s5.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    s5.Record([a], Failed(), stoppedEarly: false, t0);
+    Check(s5.DueUtc(a) is null, "D5 a run that gets through it ends its tries");
+
+    var s6 = new HeldFileRetries();
+    s6.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    s6.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    s6.Changed(b);
+    Check(s6.DueUtc(b) is null, "D6 a change of a held file drops its scheduled try");
+    s6.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    Check(s6.DueUtc(b) == t0 + delays[0], "D6 and a run that then fails it starts its tries over");
+
+    var s7 = new HeldFileRetries();
+    s7.Record([b, c], Failed((b, true), (c, true)), stoppedEarly: false, t0);
+    s7.Record([b, c], Failed((c, true)), stoppedEarly: true, t0);
+    Check(s7.DueUtc(b) == t0 + delays[0], "D7 a run stopped by a full destination ends no file's tries");
+    s7.Record([b, c], Failed((c, true)), stoppedEarly: false, t0);
+    Check(s7.DueUtc(b) is null && s7.DueUtc(c) is not null, "D7 one that got through all its files ends those it did not fail");
+
+    var s8 = new HeldFileRetries();
+    s8.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    s8.Record([c], Failed(), stoppedEarly: false, t0);
+    Check(s8.DueUtc(b) == t0 + delays[0], "D8 a run leaves the tries of the files it did not try");
+
+    var s9 = new HeldFileRetries();
+    s9.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    var t9 = t0 + TimeSpan.FromMinutes(5);
+    s9.Postpone([a, b], t9);
+    Check(s9.DueUtc(a) == t9 + delays[0] && s9.DueUtc(b) is null,
+        "D9 a run that throws puts a scheduled try off by its delay, and schedules no other");
+    s9.Record([a], Failed((a, true)), stoppedEarly: false, t9);
+    Check(s9.DueUtc(a) == t9 + delays[1], "D9 without counting it as a failure");
+
+    var s10 = new HeldFileRetries();
+    s10.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    var other = s10.Record([a, b], Failed((a, false), (b, false)), stoppedEarly: false, t0);
+    Check(s10.DueUtc(a) == t0 + delays[1] && s10.DueUtc(b) is null && other.Tries.Single() is { Held: false },
+        "D10 a scheduled file failing otherwise (its destination gone) is tried again; one never held is not");
+
+    var s11 = new HeldFileRetries();
+    s11.Record([a, b], Failed((a, true), (b, true)), stoppedEarly: false, t0);
+    s11.Record([b], Failed((b, true)), stoppedEarly: false, t0);
+    Check(s11.Due(t0 + delays[0]).SequenceEqual([a]) && s11.NextDueUtc(_ => true) == t0 + delays[0]
+          && s11.NextDueUtc(p => p != a) == t0 + delays[1],
+        "D11 Due and NextDueUtc say which tries fall due when, of the files asked about");
+    s11.Remove(a);
+    Check(s11.DueUtc(a) is null, "D12 a file no longer the set's is forgotten");
 }
 #endif
 
@@ -1207,6 +1224,21 @@ static string? FindFile(string dir, string name)
     {
         return null;
     }
+}
+
+// How long to wait for the try a test's held file was given last, and then
+// some. More than one run may find it held before the test lets it go: without
+// the journal (the harness is not elevated) the Worker's file-system watcher
+// starts with a full scan of its own, just after the first, and each run that
+// finds the file held puts its next try further off.
+static TimeSpan UntilLastTry(Rig rig)
+{
+    string? last = rig.Log.Last("trying again in ");
+    var delay = last is not null
+                && TimeSpan.TryParse(last[(last.LastIndexOf("trying again in ", StringComparison.Ordinal) + 16)..].TrimEnd('.'), out var d)
+        ? d
+        : TimeSpan.FromSeconds(30);
+    return delay + TimeSpan.FromSeconds(45);
 }
 
 static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan timeout)
@@ -1448,6 +1480,10 @@ sealed class ListLogger<T> : ILogger<T>
 
     public int Count(string fragment)
         => _entries.Count(e => e.Message.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The last message containing <paramref name="fragment"/>, or null.</summary>
+    public string? Last(string fragment)
+        => _entries.LastOrDefault(e => e.Message.Contains(fragment, StringComparison.OrdinalIgnoreCase)).Message;
 
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
     public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
