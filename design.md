@@ -2698,7 +2698,7 @@ it), then those asked for through the `DiscInsertRequest` the caller gives
 holding only chunks of split files already given up is not asked for. Whether
 a drive or folder is the disc is one rule, `DiscIdentity.Holds`, the restore's
 and the prompt's alike: the identity file says, else the file read off it,
-else a drive's volume label. A disc given that names another, or cannot be
+else a drive's volume name (`DiscVolumeName.Names`). A disc given that names another, or cannot be
 read, is asked for again, saying so (the same wrong one twice, and it is given
 up). A disc skipped, or not to be found, is not looked for again in that
 restore. A target whose copy is not had, or not right (unreadable, its hash
@@ -2722,7 +2722,7 @@ goes on without the disc, the window closed too, and Stop stops the restore.
 `tools\disc_prompt_test` drives it. A run stages in a folder
 named by the set's identity and the disc number.
 
-On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
+Each disc is burned with its label as its volume name (`BurnOptions.VolumeName`, `DiscVolumeName.For`: upper case, any other character `_`, at most 15, the characters IMAPI takes for every file system, so Disc-001 is DISC_001); a session appended to a disc keeps its first session's, the label written on it. A name its file system does not take is refused before anything is written, by the simulated burner as by the real one. A drive's volume label names a disc when it is that volume name, or the label itself (`DiscVolumeName.Names`: Test Disc's pick and warning, the restore's last resort for a disc without an identity). On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
 identity `LBDISC.ID`, the catalog `LBC00007.DB` (by the disc's number), the
 restore script `LBRESTOR.PY`, and the app as one zip, `LBAPP.ZIP`. A file that
 cannot be read back off the disc is a read-back failure, as a mismatch is. A backup's first disc appends a session to the disc in the

@@ -559,7 +559,7 @@ public class RestoreService : IRestoreService
             && DiscIdentity.Holds(disc.PhysicalDiscId, label, aFile, given, volumeLabel: null) is null
             && (aFile is null || File.Exists(Path.Combine(given, aFile))))
             return (given, null);
-        var (root, sawAnother) = await FindDiscRootAsync(disc, aFile, run.CurrentDestinations, run.Ct);
+        var (root, sawAnother) = await FindDiscRootAsync(disc, label, aFile, run.CurrentDestinations, run.Ct);
         if (root is not null)
             return (root, null);
         bool askable = run.RequestDisc is not null
@@ -1038,9 +1038,9 @@ public class RestoreService : IRestoreService
     /// path being changed from. The label still wins whenever its folder exists.
     /// </remarks>
     private async Task<(string? Root, bool SawAnother)> FindDiscRootAsync(
-        DiscRecord disc, string? aFile, Dictionary<int, string?> currentDestinations, CancellationToken ct)
+        DiscRecord disc, string label, string? aFile, Dictionary<int, string?> currentDestinations, CancellationToken ct)
     {
-        var (root, sawAnother) = FindDiscRoot(disc, aFile);
+        var (root, sawAnother) = FindDiscRoot(disc, label, aFile);
         if (root is not null || sawAnother)
             return (root, sawAnother);
         if (disc.MediaType != MediaType.Directory && !LooksLikeDirectoryPath(disc.Label))
@@ -1068,10 +1068,10 @@ public class RestoreService : IRestoreService
     /// The mounted disc, or directory backup target, <paramref name="disc"/>
     /// records: a drive's whose disc holds it (<see cref="DiscIdentity.Holds"/>:
     /// its identity names it; with none, it holds <paramref name="aFile"/>, a file
-    /// read off it, or has its label); and whether a disc with its label was
-    /// passed over, being another.
+    /// read off it, or has its <paramref name="label"/>, the one the disc
+    /// carries); and whether a disc with that label was passed over, being another.
     /// </summary>
-    private static (string? Root, bool SawAnother) FindDiscRoot(DiscRecord disc, string? aFile)
+    private static (string? Root, bool SawAnother) FindDiscRoot(DiscRecord disc, string label, string? aFile)
     {
         // For directory-mode backups, the label IS the target directory path.
         if (Directory.Exists(disc.Label))
@@ -1080,9 +1080,9 @@ public class RestoreService : IRestoreService
         bool sawAnother = false;
         foreach (var (root, volumeLabel) in DiscIdentity.MountedDiscs())
         {
-            if (DiscIdentity.Holds(disc.PhysicalDiscId, disc.Label, aFile, root, volumeLabel) is null)
+            if (DiscIdentity.Holds(disc.PhysicalDiscId, label, aFile, root, volumeLabel) is null)
                 return (root, false);
-            sawAnother |= string.Equals(volumeLabel, disc.Label, StringComparison.OrdinalIgnoreCase);
+            sawAnother |= DiscVolumeName.Names(volumeLabel, label);
         }
         return (null, sawAnother);
     }

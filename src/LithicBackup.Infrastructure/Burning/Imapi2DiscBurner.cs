@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using LithicBackup.Core;
 using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
@@ -177,6 +178,12 @@ public class Imapi2DiscBurner : IDiscBurner
                     $"Burn source file does not exist: {item.SourceAbsolutePath}");
         }
 
+        // A name IMAPI would refuse (IMAPI_E_INVALID_VOLUME_NAME) fails before
+        // the recorder is touched.
+        if (options.VolumeName is { Length: > 0 } volumeName
+            && DiscVolumeName.Invalid(volumeName, options.FilesystemType) is { } invalid)
+            throw new BurnException($"Cannot burn the disc: {invalid}.");
+
         return StaThread.RunAsync(() =>
         {
             var stopwatch = Stopwatch.StartNew();
@@ -196,7 +203,6 @@ public class Imapi2DiscBurner : IDiscBurner
             // 3. Build the file system image.
             dynamic fsi = new MsftFileSystemImage();
             fsi.FileSystemsToCreate = (int)MapFsiFileSystems(options.FilesystemType);
-            fsi.VolumeName = "DISCBURN";
 
             // Set media capacity from the device so the image doesn't exceed it.
             try { fsi.SetMaxMediaBlocksFromDevice((object)recorder); }
@@ -230,6 +236,9 @@ public class Imapi2DiscBurner : IDiscBurner
                     // Blank media or nothing to import — start a fresh image.
                 }
             }
+
+            // Named after the import, which could carry the earlier session's name in.
+            fsi.VolumeName = options.VolumeName is { Length: > 0 } named ? named : "DISCBURN";
 
             // Add each file individually by its disc-relative path, reading its
             // bytes from an IStream over the source. AddFile creates any missing

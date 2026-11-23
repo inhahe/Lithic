@@ -1284,11 +1284,19 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // A backup leaves the disc open (multisession) so later backups can
                 // append to it until it is full. A consolidated disc is closed, and
                 // always read back: the discs it replaces are retired on its word.
+                // Named as the label written on the disc: its first session's,
+                // which a session appended to it keeps.
+                string discName = appending
+                    ? existingDiscsForSet
+                        .Where(d => string.Equals(d.PhysicalDiscId, driveDisc, StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault() ?? discLabel
+                    : discLabel;
                 var burnOptions = new BurnOptions
                 {
                     FilesystemType = filesystemType,
                     Multisession = consolidating is null,
                     VerifyAfterBurn = consolidating is not null || plan.Job.VerifyAfterBurn,
+                    VolumeName = DiscVolumeName.For(discName),
                 };
 
                 // Build the burn item list. Plain files staged in-place point at
@@ -2274,6 +2282,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 FilesystemType = filesystemType,
                 Multisession = false,
                 VerifyAfterBurn = true,
+                VolumeName = DiscVolumeName.For(label),
             };
 
             var burnProgress = progress is not null

@@ -1,17 +1,22 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## OPEN: every real disc is burned with the volume name DISCBURN (seen 2026-11-23)
+## FIXED: every real disc was burned with the volume name DISCBURN (seen and fixed 2026-11-23)
 
-`Imapi2DiscBurner` sets `fsi.VolumeName = "DISCBURN"` for every burn;
-`BurnOptions` carries no label. Explorer shows every disc as DISCBURN, and
-every rule that tells a disc by its volume label never matches a real one:
+`Imapi2DiscBurner` set `fsi.VolumeName = "DISCBURN"` for every burn;
+`BurnOptions` carried no label. Explorer showed every disc as DISCBURN, and
+no rule that tells a disc by its volume label ever matched a real one:
 `DiscIdentity.Holds`' last resort (a disc with no identity file, and no file to
 look for), the restore's "the disc labelled Disc-002 in the drive is another
-disc", and Test Disc's label warning, which fires for every disc without an
-identity. Discs with an identity file are told by it and unaffected. The fix:
-burn each disc with its label (an appended session with its disc's first
-session's label, the one the disc carries), within what each file system
-allows a volume name, and compare labels as the file system stores them.
+disc", Test Disc's drive pick and its label warning, which fired for every
+disc without an identity. Discs with an identity file were told by it. Each
+disc is now burned with its label as its volume name, in the characters IMAPI
+takes for every file system (Disc-001 as DISC_001: at most 15 of A to Z, 0 to
+9 and _), a session appended to a disc with its first session's; a name its
+file system does not take is refused before the burn, by the simulated burner
+too; and every comparison goes through `DiscVolumeName.Names`
+(each-disc-is-burned-with-its-label-as-its-volume-name). Discs burned before
+keep DISCBURN: told by their identity file, or the files on them. The real
+burner's naming is untested on hardware, as its other IMAPI calls are.
 
 ## FIXED: the in-app restore asked for a multisession disc by labels it never carried, and fell back to no zipped or split copy (seen and fixed 2026-11-23)
 

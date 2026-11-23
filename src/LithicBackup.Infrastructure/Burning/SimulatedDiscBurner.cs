@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using LithicBackup.Core;
 using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
@@ -100,6 +101,16 @@ public class SimulatedDiscBurner : IDiscBurner
     // Per-recorder state: tracks session count and which disc is "loaded".
     private readonly Dictionary<string, RecorderState> _recorders = new();
 
+    private readonly Dictionary<(string Recorder, int Disc), string?> _volumeNames = new();
+
+    /// <summary>
+    /// The volume name the session burned as shelf disc
+    /// <paramref name="discNumber"/> of <paramref name="recorderId"/> was given
+    /// (null for none given, the burner's own); null too for a disc not burned.
+    /// </summary>
+    public string? VolumeNameOf(string recorderId, int discNumber) =>
+        _volumeNames.GetValueOrDefault((recorderId, discNumber));
+
     /// <summary>
     /// Take the disc out of <paramref name="recorderId"/>'s drive and put a blank
     /// one in, as a user asked for one does. What was burned stays on the shelf,
@@ -179,6 +190,10 @@ public class SimulatedDiscBurner : IDiscBurner
         BurnsAttempted++;
         if (state.Closed)
             throw new BurnException("Simulated: the disc in the drive is closed and takes no more sessions.");
+        // As IMAPI refuses a volume name its file system does not take.
+        if (options.VolumeName is { Length: > 0 } volumeName
+            && DiscVolumeName.Invalid(volumeName, options.FilesystemType) is { } invalid)
+            throw new BurnException($"Simulated: {invalid}.");
         // A session sees the disc's earlier ones (a drive imports their file
         // system first), so a path one of them holds cannot be added again.
         var taken = items.Select(i => i.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'))
@@ -371,6 +386,7 @@ public class SimulatedDiscBurner : IDiscBurner
         foreach (var item in items)
             state.PathsOnDisc.Add(item.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'));
         state.SessionShelfDiscs.Add(discNumber);
+        _volumeNames[(recorderId, discNumber)] = options.VolumeName;
         OnSessionWritten?.Invoke();
 
         // Post-burn read-back verification, as the real burner does it: of a

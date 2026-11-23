@@ -1,3 +1,4 @@
+using LithicBackup.Core;
 using LithicBackup.Core.Models;
 
 namespace LithicBackup.Services;
@@ -71,8 +72,10 @@ public static class DiscIdentity
     /// to without it, a simulated disc's later session, a disc burned before
     /// discs carried one): it holds <paramref name="aFile"/>, a file the restore
     /// reads off the disc, when one is named; else a drive's
-    /// <paramref name="volumeLabel"/> is the disc's label; a folder (no volume
-    /// label) with nothing to tell it by is taken for it.
+    /// <paramref name="volumeLabel"/> names the disc's label
+    /// (<see cref="DiscVolumeName.Names"/>); a folder (no volume label) with
+    /// nothing to tell it by is taken for it. <paramref name="label"/> is the one
+    /// the disc carries: a multisession disc's first session's.
     /// </summary>
     public static string? Holds(string? physicalDiscId, string label, string? aFile, string root, string? volumeLabel)
     {
@@ -84,7 +87,7 @@ public static class DiscIdentity
             return File.Exists(Path.Combine(root, aFile))
                 ? null
                 : $"{root} does not hold {label}'s files: there is no {aFile} in it.";
-        return volumeLabel is null || string.Equals(volumeLabel, label, StringComparison.OrdinalIgnoreCase)
+        return volumeLabel is null || DiscVolumeName.Names(volumeLabel, label)
             ? null
             : $"{root} is not {label}.";
     }

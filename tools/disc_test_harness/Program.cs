@@ -773,6 +773,48 @@ await runner.Run("multisession-append-restores-both-sessions", async ws =>
     ws.Assert(r.Restored == all.Count, $"restored {r.Restored}/{all.Count} files");
 });
 
+await runner.Run("each-disc-is-burned-with-its-label-as-its-volume-name", async ws =>
+{
+    // Disc-001 burned, a session appended to it, Disc-003 on a fresh disc, a
+    // repair of Disc-001's a: each disc named by the label written on it, in
+    // the characters a volume name takes (the session appended to Disc-001
+    // keeps its name). An ISO 9660 disc is named so too.
+    ws.Assert(DiscVolumeName.For("Disc-001") == "DISC_001" && DiscVolumeName.For("Disc-003-Replacement") == "DISC_003_REPLAC",
+        $"a label's volume name ({DiscVolumeName.For("Disc-001")}, {DiscVolumeName.For("Disc-003-Replacement")})");
+    ws.Assert(DiscVolumeName.Invalid("Disc-001", FilesystemType.UDF) is not null
+              && DiscVolumeName.Invalid("DISC_001", FilesystemType.ISO9660) is null
+              && DiscVolumeName.Invalid("disc.001", FilesystemType.UDF) is null
+              && DiscVolumeName.Invalid("disc.001", FilesystemType.Joliet) is not null
+              && DiscVolumeName.Invalid(new string('A', 16), FilesystemType.UDF) is not null,
+        "a volume name in the characters, and of the length, each file system takes");
+    ws.Assert(DiscVolumeName.Names("DISC_001", "Disc-001") && DiscVolumeName.Names("disc-001", "Disc-001")
+              && !DiscVolumeName.Names("DISCBURN", "Disc-001") && !DiscVolumeName.Names("", "Disc-001"),
+        "a drive's volume label names a label by its volume name, or as it is");
+
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("vn/a.bin", 30_000));
+    await ws.Backup(a, burner: burner);
+    await ws.Backup(a.Concat(ws.MakeTree(("vn/b.bin", 30_000))).ToList(), burner: burner, existingSetId: ws.BackupSetId);
+    burner.InsertBlankDisc(Workspace.RecorderId);
+    await ws.Backup(a.Concat(ws.MakeTree(("vn/c.bin", 30_000))).ToList(), burner: burner, existingSetId: ws.BackupSetId);
+    var discs = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).ToList();
+    var aRecord = (await ws.Catalog.GetFilesOnDiscAsync(discs[0].Id)).Single();
+    await ws.BuildOrchestrator(burner).ReplaceDiscFilesAsync(discs[0].Id, [aRecord.Id], Workspace.RecorderId,
+        requestBlankDisc: ws.BlankDiscs(burner));
+    discs = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).ToList();
+    string Names() => string.Join(", ", Enumerable.Range(1, 4).Select(n => burner.VolumeNameOf(Workspace.RecorderId, n) ?? "-"));
+    ws.Assert(string.Join(", ", discs.Select(d => d.Label)) == "Disc-001, Disc-002, Disc-003, Disc-001-Repair"
+              && discs[1].PhysicalDiscId == discs[0].PhysicalDiscId,
+        $"set-up: Disc-001, a session appended to it, Disc-003, a repair ({string.Join(", ", discs.Select(d => d.Label))})");
+    ws.Assert(Names() == "DISC_001, DISC_001, DISC_003, DISC_001_REPAIR",
+        $"each disc named by its label, the appended session by its disc's ({Names()})");
+
+    burner.InsertBlankDisc(Workspace.RecorderId);
+    var (_, iso) = await ws.Backup(ws.MakeTree(("vn/iso.bin", 30_000)), burner: burner, filesystemType: FilesystemType.ISO9660);
+    ws.Assert(iso.Success && burner.VolumeNameOf(Workspace.RecorderId, 5) == "DISC_001",
+        $"an ISO 9660 disc is named so too ({burner.VolumeNameOf(Workspace.RecorderId, 5) ?? "-"}; {iso.FailedFiles.Count} failed)");
+});
+
 await runner.Run("staging-paths-stay-inside-and-apart", ws =>
 {
     // A network path's rest begins with a separator: combined as it was, it

@@ -102,6 +102,13 @@ public class BurnOptions
 
     /// <summary>Burn speed multiplier (0 = auto/max).</summary>
     public int Speed { get; init; }
+
+    /// <summary>
+    /// The name the disc's file system carries, which a drive shows as its
+    /// label (<see cref="DiscVolumeName.For"/>, one valid for
+    /// <see cref="FilesystemType"/>); null for the burner's own.
+    /// </summary>
+    public string? VolumeName { get; init; }
 }
 
 /// <summary>Progress update during a burn.</summary>

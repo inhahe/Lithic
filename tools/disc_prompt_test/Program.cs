@@ -141,9 +141,10 @@ internal static class Program
             Check(DiscPrompting.Holds(needed, empty, volumeLabel: null)?.Contains(File1) == true,
                 "one that does not hold it does not, and says which file it lacks");
             var unnamed = needed with { PhysicalDiscId = null, AFile = null };
-            Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "Disc-002") is null
-                  && DiscPrompting.Holds(unnamed, empty, volumeLabel: "Disc-003") is not null,
-                "a disc from before discs carried an identity, with no file to name, by its label");
+            Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_002") is null
+                  && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_003") is not null
+                  && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISCBURN") is not null,
+                "a disc from before discs carried an identity, with no file to name, by its volume name");
         }
 
         Console.WriteLine();

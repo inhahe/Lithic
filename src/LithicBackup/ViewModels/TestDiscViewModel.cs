@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows.Input;
+using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 using LithicBackup.Services;
@@ -352,9 +353,9 @@ public class TestDiscViewModel : ViewModelBase
 
     /// <summary>
     /// Pick the mounted drive holding the selected disc: the one whose identity
-    /// file names it, else one with its volume label whose identity names no
-    /// other disc (every set's discs are numbered from Disc-001, and a
-    /// multisession disc's label can be a later session's).
+    /// file names it, else one with no identity whose volume label names the
+    /// label the disc carries (<see cref="CarriedLabel"/>; every set's discs are
+    /// numbered from Disc-001, so an identity naming another disc settles it).
     /// </summary>
     private void AutoSelectDrive()
     {
@@ -362,9 +363,9 @@ public class TestDiscViewModel : ViewModelBase
             return;
 
         string? id = _selectedDisc.Disc.PhysicalDiscId;
+        string label = CarriedLabel(_selectedDisc.Disc);
         var match = Drives.FirstOrDefault(d => d.Names(id))
-            ?? Drives.FirstOrDefault(d => d.DiscId is null
-                && string.Equals(d.Label, _selectedDisc.Disc.Label, StringComparison.OrdinalIgnoreCase));
+            ?? Drives.FirstOrDefault(d => d.DiscId is null && DiscVolumeName.Names(d.Label, label));
         if (match is not null)
         {
             _selectedDrive = match;
@@ -378,6 +379,17 @@ public class TestDiscViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// The label written on the disc <paramref name="disc"/> (a session) is on,
+    /// and burned as its volume name: its first session's.
+    /// </summary>
+    private string CarriedLabel(DiscRecord disc) =>
+        disc.PhysicalDiscId is { Length: > 0 } id
+            ? Discs.Select(o => o.Disc)
+                .Where(d => string.Equals(d.PhysicalDiscId, id, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault() ?? disc.Label
+            : disc.Label;
+
     private async Task RunTestAsync()
     {
         if (!CanTest || _selectedDisc is null || _selectedDrive is null)
@@ -390,10 +402,10 @@ public class TestDiscViewModel : ViewModelBase
         // Warn but let the user proceed (labels can be edited/blank). Its
         // identity, naming this disc, settles it.
         string labelWarning = "";
-        if (!drive.Names(disc.PhysicalDiscId)
-            && !string.Equals(drive.Label, disc.Label, StringComparison.OrdinalIgnoreCase))
+        string carried = CarriedLabel(disc);
+        if (!drive.Names(disc.PhysicalDiscId) && !DiscVolumeName.Names(drive.Label, carried))
             labelWarning = $" (warning: inserted disc is labelled \"{drive.Label}\", "
-                + $"expected \"{disc.Label}\")";
+                + $"expected \"{DiscVolumeName.For(carried)}\")";
 
         ResetResults();
         IsTesting = true;
