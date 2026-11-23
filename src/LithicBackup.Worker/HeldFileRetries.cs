@@ -58,9 +58,14 @@ public sealed class HeldFileRetries
     /// reconciling scan straight after it) cannot spend a file's tries in seconds.
     /// <paramref name="stoppedEarly"/>: the run stopped before it got through all
     /// of them (the destination full), so no file's tries end.
+    /// <paramref name="now"/>: when it is recorded, from which the next tries are
+    /// timed. <paramref name="startedUtc"/>: when the run began (by default, now),
+    /// by which a failure is judged before its try fell due: a long scan reads a
+    /// file well before it ends.
     /// </summary>
     public Outcome Record(
-        IEnumerable<string> tried, IReadOnlyDictionary<string, bool> failed, bool stoppedEarly, DateTime now)
+        IEnumerable<string> tried, IReadOnlyDictionary<string, bool> failed, bool stoppedEarly, DateTime now,
+        DateTime? startedUtc = null)
     {
         if (!stoppedEarly && (_scheduled.Count > 0 || _givenUp.Count > 0))
         {
@@ -82,7 +87,7 @@ public sealed class HeldFileRetries
             if (_givenUp.Contains(path))
                 continue;
             bool isScheduled = _scheduled.TryGetValue(path, out var entry);
-            if (isScheduled && now < entry.DueUtc)
+            if (isScheduled && (startedUtc ?? now) < entry.DueUtc)
                 continue;
             int failures = isScheduled ? entry.Failures + 1 : 1;
             bool chronic = _chronic.Contains(path);

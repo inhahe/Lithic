@@ -1195,6 +1195,15 @@ void PartD()
         "D13 a failure before its try falls due (a scan's, another run's) leaves the try as it is");
     s13.Record([a], Failed((a, true)), stoppedEarly: false, t0 + delays[0]);
     Check(s13.DueUtc(a) == t0 + delays[0] + delays[1], "D13 and the try, failing, counts");
+
+    // A long scan, begun before the try fell due and recorded after: judged by
+    // when it began, so it is not the try.
+    var s14 = new HeldFileRetries();
+    s14.Record([a], Failed((a, true)), stoppedEarly: false, t0);
+    var late = s14.Record([a], Failed((a, true)), stoppedEarly: false,
+        t0 + TimeSpan.FromMinutes(2), startedUtc: t0 + TimeSpan.FromSeconds(1));
+    Check(s14.DueUtc(a) == t0 + delays[0] && late.Tries.Count == 0,
+        "D14 a run begun before the try fell due is judged by its start, however long it took");
 }
 #endif
 

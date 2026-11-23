@@ -1218,12 +1218,13 @@ public sealed class BackupWorker : BackgroundService
     }
 
     /// <summary>
-    /// After a run of a continuous set got through <paramref name="tried"/> and
-    /// failed <paramref name="failed"/>: record it with the set's
-    /// <see cref="SetState.HeldRetries"/>, which schedules the next tries, and log
-    /// what that did.
+    /// After a run of a continuous set, begun at <paramref name="startedUtc"/>,
+    /// got through <paramref name="tried"/> and failed <paramref name="failed"/>:
+    /// record it with the set's <see cref="SetState.HeldRetries"/>, which
+    /// schedules the next tries, and log what that did.
     /// </summary>
-    private void RecordHeldRetries(SetState state, IEnumerable<string> tried, IReadOnlyList<FailedFile> failed)
+    private void RecordHeldRetries(
+        SetState state, IEnumerable<string> tried, IReadOnlyList<FailedFile> failed, DateTime startedUtc)
     {
         if (state.BackupSet.JobOptions?.Schedule is not { Mode: ScheduleMode.Continuous })
             return;
@@ -1232,7 +1233,7 @@ public sealed class BackupWorker : BackgroundService
             byPath[f.Path] = byPath.GetValueOrDefault(f.Path) || f.Category == BackupErrorCategory.Locked;
         // A full destination stops the run where it is, before the rest.
         bool stoppedEarly = failed.Any(f => f.Category == BackupErrorCategory.DiskFull);
-        var outcome = state.HeldRetries.Record(tried, byPath, stoppedEarly, DateTime.UtcNow);
+        var outcome = state.HeldRetries.Record(tried, byPath, stoppedEarly, DateTime.UtcNow, startedUtc);
 
         // A file given up before is one some program always holds: quietly.
         foreach (var group in outcome.Tries.GroupBy(t => (t.Delay, t.Held, t.Chronic)))
@@ -1264,7 +1265,7 @@ public sealed class BackupWorker : BackgroundService
         SetState state, BackupDiff planned, IReadOnlyList<FailedFile> failed, DateTime startedUtc)
     {
         RecordHeldRetries(state,
-            planned.NewFiles.Concat(planned.ChangedFiles).Select(f => f.FullPath), failed);
+            planned.NewFiles.Concat(planned.ChangedFiles).Select(f => f.FullPath), failed, startedUtc);
         foreach (var f in failed)
         {
             if (state.HeldRetries.DueUtc(f.Path) is not null
@@ -2118,11 +2119,12 @@ public sealed class BackupWorker : BackgroundService
             _logger.LogInformation(
                 "Continuous backup for \"{Name}\": {Count} changed file(s).", set.Name, paths.Count);
 
+            var startedUtc = DateTime.UtcNow;
             var result = await _directoryBackup.ExecuteTargetedAsync(
                 job, targetDir, paths, retentionTiers, ct);
 
             state.LastRunUtc = DateTime.UtcNow;
-            RecordHeldRetries(state, paths, result.FailedFiles);
+            RecordHeldRetries(state, paths, result.FailedFiles, startedUtc);
 
             if (result.Success)
             {
