@@ -399,11 +399,6 @@ public class MainViewModel : ViewModelBase
         get => _simulatedBurner?.SimulateNoMedia ?? false;
         set { if (_simulatedBurner is not null) { _simulatedBurner.SimulateNoMedia = value; OnPropertyChanged(); } }
     }
-    public bool SimEraseFail
-    {
-        get => _simulatedBurner?.SimulateEraseFail ?? false;
-        set { if (_simulatedBurner is not null) { _simulatedBurner.SimulateEraseFail = value; OnPropertyChanged(); } }
-    }
 
     /// <summary>
     /// When on, the simulated burner recreates the real directory tree and
@@ -4833,9 +4828,9 @@ public class MainViewModel : ViewModelBase
     {
         // Reset the *while-burning* triggers so each burn starts clean — these
         // are meant to be pressed live during the burn, not carried over from a
-        // previous run. The *pre-burn* toggles (no recorder / no media / erase
-        // fails) are intentionally left untouched: the user arms them ahead of
-        // time and they must survive into this run to fire.
+        // previous run. The *pre-burn* toggles (no recorder / no media) are
+        // intentionally left untouched: the user arms them ahead of time and they
+        // must survive into this run to fire.
         if (_simulatedBurner is not null)
         {
             _simulatedBurner.FileFailureProbability = 0;
@@ -5354,11 +5349,25 @@ public class MainViewModel : ViewModelBase
         }
         if (!plan.Worthwhile)
             return null;
-        var answer = MessageBox.Show(
+        var answer = AskOverApp(
             $"\"{set.Name}\" now has {plan.DiscsInUse:N0} discs in use, over its limit of "
             + $"{set.MaxIncrementalDiscs:N0}.\n\n" + DescribeConsolidation(plan) + "\n\nConsolidate now?",
-            "Consolidate discs", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            MessageBoxButton.YesNo, MessageBoxImage.Question);
         return answer == MessageBoxResult.Yes ? plan : null;
+    }
+
+    /// <summary>
+    /// A consolidation question, owned by (and activated over) the main window:
+    /// an ownerless message box can open behind the app and never take focus,
+    /// leaving the row running on a question nobody sees.
+    /// </summary>
+    private static MessageBoxResult AskOverApp(string message, MessageBoxButton buttons, MessageBoxImage image)
+    {
+        var owner = Application.Current.MainWindow;
+        owner?.Activate();
+        return owner is not null
+            ? MessageBox.Show(owner, message, "Consolidate discs", buttons, image)
+            : MessageBox.Show(message, "Consolidate discs", buttons, image);
     }
 
     /// <summary>
@@ -5400,20 +5409,20 @@ public class MainViewModel : ViewModelBase
             StatusText = $"Could not plan a consolidation of \"{set.Name}\": {ex.Message}";
             return;
         }
-        if (plan.ToMove.Count == 0)
+        if (plan.DiscsToRetire == 0)
         {
-            MessageBox.Show(
-                $"Nothing in \"{set.Name}\" can be consolidated: no file's source still holds its "
-                + "latest backed-up version.",
-                "Consolidate discs", MessageBoxButton.OK, MessageBoxImage.Information);
+            AskOverApp(
+                $"Nothing in \"{set.Name}\" can be consolidated: every disc in use holds a file's latest "
+                + "version that changed or is gone since it was backed up, or is more than half full of "
+                + "latest versions. (The discs backups append to retire only all together.)",
+                MessageBoxButton.OK, MessageBoxImage.Information);
             Abandon();
             return;
         }
         string question = DescribeConsolidation(plan) + (plan.Worthwhile
             ? "\n\nConsolidate now?"
             : $"\n\nThat would not leave fewer than the {plan.DiscsInUse:N0} disc(s) in use now. Consolidate anyway?");
-        if (MessageBox.Show(question, "Consolidate discs", MessageBoxButton.YesNo, MessageBoxImage.Question)
-            != MessageBoxResult.Yes)
+        if (AskOverApp(question, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
         {
             Abandon();
             return;
@@ -5433,13 +5442,15 @@ public class MainViewModel : ViewModelBase
     /// <summary>What a consolidation would do, for the question that asks for it.</summary>
     private static string DescribeConsolidation(ConsolidationPlan plan)
     {
-        string text = $"Consolidating copies the latest version of {plan.ToMove.Count:N0} file(s) "
-            + $"({FormatBytes(plan.Burn.TotalBytes)}) from your drive onto {plan.DiscsNeeded:N0} "
-            + "fresh disc(s), keeping each its version, and retires the discs no longer needed "
-            + "for any file's latest version.";
+        string text = plan.ToMove.Count > 0
+            ? $"Consolidating copies the latest version of {plan.ToMove.Count:N0} file(s) "
+                + $"({FormatBytes(plan.Burn.TotalBytes)}) from your drive onto {plan.DiscsNeeded:N0} "
+                + $"fresh disc(s), keeping each its version, and retires the {plan.DiscsToRetire:N0} "
+                + "disc(s) they are on."
+            : $"Consolidating retires {plan.DiscsToRetire:N0} disc(s) that no file's latest version is on.";
         if (plan.Staying.Count > 0)
             text += $" {plan.Staying.Count:N0} file(s) changed or gone since they were backed up stay "
-                + "on their discs.";
+                + "on their discs, which stay in use.";
         return text;
     }
 
@@ -5447,7 +5458,10 @@ public class MainViewModel : ViewModelBase
     /// Consolidate <paramref name="set"/> as <paramref name="plan"/> says, in
     /// <paramref name="progressVm"/>, asking for blank discs and about failures,
     /// and say how it went there, after <paramref name="before"/> (what the panel
-    /// did first, if anything: the panel is then left up unless all went well).
+    /// did first, if anything: a backup that succeeded, which the panel still
+    /// reports so, however the consolidation ends). The panel stays up until
+    /// dismissed: what was retired, and what the retired discs still hold, is
+    /// said nowhere else.
     /// </summary>
     private async Task ConsolidateAsync(
         BackupSet set, ConsolidationPlan plan, BurnProgressViewModel progressVm, string before = "")
@@ -5483,20 +5497,26 @@ public class MainViewModel : ViewModelBase
             CrashLogger.Log(null,
                 $"GUI: consolidated \"{set.Name}\": {result.FilesMoved:N0} file(s) moved, "
                 + $"{result.Retired.Count:N0} disc(s) retired, {result.DiscsInUse:N0} in use.");
-            if (result.Burn.Success && result.Burn.FailedFiles.Count == 0)
-                progressVm.RequestDone();
         }
         catch (OperationCanceledException)
         {
-            progressVm.CompleteBurn(false, "Cancelled.", before + "Cancelled.", cancelled: true);
-            StatusText = "Consolidation cancelled.";
-            if (!progressVm.HasFailedFiles && before.Length == 0)
+            if (before.Length > 0)
+                progressVm.CompleteBurn(true, "", before + "Cancelled: no disc was retired.");
+            else
+            {
+                progressVm.CompleteBurn(false, "Cancelled.", "No disc was retired.", cancelled: true);
                 progressVm.RequestDone();
+            }
+            StatusText = "Consolidation cancelled.";
         }
         catch (Exception ex)
         {
-            progressVm.CompleteBurn(false, ex.Message, before + ex.Message);
+            if (before.Length > 0)
+                progressVm.CompleteBurn(true, "", before + $"Failed: {ex.Message}");
+            else
+                progressVm.CompleteBurn(false, ex.Message, ex.Message);
             StatusText = $"Consolidation failed: {ex.Message}";
+            CrashLogger.Log(null, $"GUI: consolidating \"{set.Name}\" failed: {ex.Message}");
         }
     }
 

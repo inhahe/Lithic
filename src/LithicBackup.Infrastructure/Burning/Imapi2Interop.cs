@@ -34,9 +34,6 @@ internal class MsftDiscRecorder2 { }
 [ComImport, Guid("2735412A-7F64-5B0F-8F00-5D77AFBE261E")]
 internal class MsftDiscFormat2Data { }
 
-[ComImport, Guid("2735412B-7F64-5B0F-8F00-5D77AFBE261E")]
-internal class MsftDiscFormat2Erase { }
-
 [ComImport, Guid("2C941FC5-975B-59BE-A960-9A2A262853A5")]
 internal class MsftFileSystemImage { }
 
@@ -54,20 +51,6 @@ internal interface DDiscFormat2DataEvents
     void Update(
         [MarshalAs(UnmanagedType.IDispatch)] object sender,
         [MarshalAs(UnmanagedType.IDispatch)] object args);
-}
-
-/// <summary>
-/// Connection point interface for IDiscFormat2Erase progress.
-/// </summary>
-[ComImport, Guid("2735413A-7F64-5B0F-8F00-5D77AFBE261E")]
-[InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
-internal interface DDiscFormat2EraseEvents
-{
-    [DispId(0x200)]
-    void Update(
-        [MarshalAs(UnmanagedType.IDispatch)] object sender,
-        int elapsedSeconds,
-        int estimatedTotalSeconds);
 }
 
 // --- Enums ---

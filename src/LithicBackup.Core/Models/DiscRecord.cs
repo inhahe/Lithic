@@ -25,9 +25,6 @@ public class DiscRecord
     /// <summary>Bytes used so far.</summary>
     public long BytesUsed { get; set; }
 
-    /// <summary>Number of times this disc has been erased and rewritten.</summary>
-    public int RewriteCount { get; set; }
-
     /// <summary>Whether this is a multisession disc with room for more sessions.</summary>
     public bool IsMultisession { get; set; }
 

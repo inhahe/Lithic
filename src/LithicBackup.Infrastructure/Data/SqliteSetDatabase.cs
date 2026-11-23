@@ -523,11 +523,11 @@ internal sealed class SqliteSetDatabase : IDisposable
         cmd.CommandText = """
             INSERT INTO Discs
                 (Id, BackupSetId, Label, SequenceNumber, MediaType, FilesystemType,
-                 Capacity, BytesUsed, RewriteCount, IsMultisession, IsBad, Status,
+                 Capacity, BytesUsed, IsMultisession, IsBad, Status,
                  CreatedUtc, LastWrittenUtc)
             VALUES
                 ($id, $setId, $label, $seq, $mediaType, $fsType,
-                 $capacity, $used, $rewrites, $multi, $isBad, $status,
+                 $capacity, $used, $multi, $isBad, $status,
                  $created, $lastWritten)
             """;
         cmd.Parameters.AddWithValue("$id", disc.Id);
@@ -538,7 +538,6 @@ internal sealed class SqliteSetDatabase : IDisposable
         cmd.Parameters.AddWithValue("$fsType", (int)disc.FilesystemType);
         cmd.Parameters.AddWithValue("$capacity", disc.Capacity);
         cmd.Parameters.AddWithValue("$used", disc.BytesUsed);
-        cmd.Parameters.AddWithValue("$rewrites", disc.RewriteCount);
         cmd.Parameters.AddWithValue("$multi", disc.IsMultisession ? 1 : 0);
         cmd.Parameters.AddWithValue("$isBad", disc.IsBad ? 1 : 0);
         cmd.Parameters.AddWithValue("$status", (int)disc.Status);
@@ -590,7 +589,6 @@ internal sealed class SqliteSetDatabase : IDisposable
                 FilesystemType = $fsType,
                 Capacity = $capacity,
                 BytesUsed = $used,
-                RewriteCount = $rewrites,
                 IsMultisession = $multi,
                 IsBad = $isBad,
                 Status = $status,
@@ -604,7 +602,6 @@ internal sealed class SqliteSetDatabase : IDisposable
         cmd.Parameters.AddWithValue("$fsType", (int)disc.FilesystemType);
         cmd.Parameters.AddWithValue("$capacity", disc.Capacity);
         cmd.Parameters.AddWithValue("$used", disc.BytesUsed);
-        cmd.Parameters.AddWithValue("$rewrites", disc.RewriteCount);
         cmd.Parameters.AddWithValue("$multi", disc.IsMultisession ? 1 : 0);
         cmd.Parameters.AddWithValue("$isBad", disc.IsBad ? 1 : 0);
         cmd.Parameters.AddWithValue("$status", (int)disc.Status);
@@ -676,7 +673,6 @@ internal sealed class SqliteSetDatabase : IDisposable
         FilesystemType = (FilesystemType)r.GetInt32(r.GetOrdinal("FilesystemType")),
         Capacity = r.GetInt64(r.GetOrdinal("Capacity")),
         BytesUsed = r.GetInt64(r.GetOrdinal("BytesUsed")),
-        RewriteCount = r.GetInt32(r.GetOrdinal("RewriteCount")),
         IsMultisession = r.GetInt32(r.GetOrdinal("IsMultisession")) != 0,
         IsBad = r.GetInt32(r.GetOrdinal("IsBad")) != 0,
         Status = (BurnSessionStatus)r.GetInt32(r.GetOrdinal("Status")),
@@ -2670,11 +2666,11 @@ internal sealed class SqliteSetDatabase : IDisposable
                 cmd.CommandText = """
                     INSERT OR IGNORE INTO Discs
                         (Id, BackupSetId, Label, SequenceNumber, MediaType, FilesystemType,
-                         Capacity, BytesUsed, RewriteCount, IsMultisession, IsBad, Status,
+                         Capacity, BytesUsed, IsMultisession, IsBad, Status,
                          CreatedUtc, LastWrittenUtc)
                     VALUES
                         ($id, $setId, $label, $seq, $mediaType, $fsType,
-                         $capacity, $used, $rewrites, $multi, $isBad, $status,
+                         $capacity, $used, $multi, $isBad, $status,
                          $created, $lastWritten)
                     """;
                 cmd.Parameters.AddWithValue("$id", disc.Id);
@@ -2685,7 +2681,6 @@ internal sealed class SqliteSetDatabase : IDisposable
                 cmd.Parameters.AddWithValue("$fsType", (int)disc.FilesystemType);
                 cmd.Parameters.AddWithValue("$capacity", disc.Capacity);
                 cmd.Parameters.AddWithValue("$used", disc.BytesUsed);
-                cmd.Parameters.AddWithValue("$rewrites", disc.RewriteCount);
                 cmd.Parameters.AddWithValue("$multi", disc.IsMultisession ? 1 : 0);
                 cmd.Parameters.AddWithValue("$isBad", disc.IsBad ? 1 : 0);
                 cmd.Parameters.AddWithValue("$status", (int)disc.Status);

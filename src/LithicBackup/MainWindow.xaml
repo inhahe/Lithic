@@ -670,10 +670,6 @@
                                         <ToggleButton Content="No media"
                                                       IsChecked="{Binding DataContext.SimNoMedia,
                                                                   RelativeSource={RelativeSource AncestorType=Window}}"
-                                                      Padding="10,4" Margin="0,0,6,0" Cursor="Hand" FontSize="11" />
-                                        <ToggleButton Content="Erase fails"
-                                                      IsChecked="{Binding DataContext.SimEraseFail,
-                                                                  RelativeSource={RelativeSource AncestorType=Window}}"
                                                       Padding="10,4" Cursor="Hand" FontSize="11" />
                                     </StackPanel>
                                     <TextBlock Foreground="{StaticResource TextSecondaryBrush}"

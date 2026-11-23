@@ -1375,7 +1375,6 @@ public class SqliteCatalogRepository : ICatalogRepository
                 FilesystemType = (FilesystemType)r.GetInt32(r.GetOrdinal("FilesystemType")),
                 Capacity = r.GetInt64(r.GetOrdinal("Capacity")),
                 BytesUsed = r.GetInt64(r.GetOrdinal("BytesUsed")),
-                RewriteCount = r.GetInt32(r.GetOrdinal("RewriteCount")),
                 IsMultisession = r.GetInt32(r.GetOrdinal("IsMultisession")) != 0,
                 IsBad = r.GetInt32(r.GetOrdinal("IsBad")) != 0,
                 Status = (BurnSessionStatus)r.GetInt32(r.GetOrdinal("Status")),

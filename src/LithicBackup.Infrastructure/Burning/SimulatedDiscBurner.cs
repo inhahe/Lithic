@@ -53,9 +53,6 @@ public class SimulatedDiscBurner : IDiscBurner
     /// laser failure mid-burn.</summary>
     public double? CatastrophicFailureAtPercent { get; set; }
 
-    /// <summary>If true, <see cref="EraseAsync"/> simulates failure.</summary>
-    public bool SimulateEraseFail { get; set; }
-
     /// <summary>If true, <see cref="GetRecorderIds"/> reports no drives, so a
     /// backup fails at start with "No disc recorder detected." (pre-burn).</summary>
     public bool SimulateNoRecorder { get; set; }
@@ -156,7 +153,6 @@ public class SimulatedDiscBurner : IDiscBurner
         {
             MediaType = SimulatedMediaType,
             IsBlank = state.SessionCount == 0,
-            IsRewritable = true,
             TotalCapacityBytes = DiscCapacityBytes,
             FreeSpaceBytes = state.Closed ? 0 : Math.Max(0, DiscCapacityBytes - used),
             SessionCount = state.SessionCount,
@@ -386,25 +382,6 @@ public class SimulatedDiscBurner : IDiscBurner
         state.DiscsBurned++;
         state.BytesUsed += totalBytes;
         state.Closed = !options.Multisession;
-    }
-
-    public async Task EraseAsync(string recorderId, bool fullErase = false,
-        CancellationToken ct = default)
-    {
-        if (SimulateEraseFail)
-            throw new IOException("Simulated erase failure: disc may be write-protected.");
-
-        // Delete the shelf content for this recorder.
-        string recorderDir = Path.Combine(ShelfDirectory, recorderId);
-        if (Directory.Exists(recorderDir))
-            Directory.Delete(recorderDir, true);
-
-        await Task.Delay(fullErase ? 3000 : 1000, ct);
-        var state = GetRecorderState(recorderId);
-        state.SessionCount = 0;
-        state.DiscsBurned = 0;
-        state.BytesUsed = 0;
-        state.Closed = false;
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)

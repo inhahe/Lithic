@@ -26,9 +26,6 @@ public interface IDiscBurner
         IProgress<BurnProgress>? progress = null,
         CancellationToken ct = default);
 
-    /// <summary>Erase a rewritable disc.</summary>
-    Task EraseAsync(string recorderId, bool fullErase = false, CancellationToken ct = default);
-
     /// <summary>Check whether the recorder supports multisession with the current media.</summary>
     Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default);
 }
@@ -76,7 +73,6 @@ public class MediaInfo
 {
     public MediaType MediaType { get; init; }
     public bool IsBlank { get; init; }
-    public bool IsRewritable { get; init; }
     public long TotalCapacityBytes { get; init; }
     public long FreeSpaceBytes { get; init; }
     public int SessionCount { get; init; }

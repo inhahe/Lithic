@@ -18,7 +18,12 @@ public interface IBinPacker
 
     /// <summary>
     /// Pack files into disc allocations using per-disc capacities.
-    /// When more discs are needed than capacities supplied, the last capacity is repeated.
+    /// When more discs are needed than capacities supplied, the last capacity is
+    /// repeated. A file no disc has room for opens the next disc whose capacity
+    /// holds it (one bigger than every capacity, a disc of the last, to be
+    /// split); a disc that ends with no file is dropped, so an allocation's
+    /// capacity is its <see cref="DiscAllocation.TotalBytes"/> +
+    /// <see cref="DiscAllocation.FreeBytes"/>, not its position's.
     /// </summary>
     /// <param name="files">Files to allocate.</param>
     /// <param name="discCapacities">Available bytes for each disc (at least one required).</param>
@@ -42,4 +47,11 @@ public class DiscAllocation
 
     /// <summary>Remaining free bytes on this disc.</summary>
     public long FreeBytes { get; init; }
+
+    /// <summary>
+    /// Room kept on the disc beyond <see cref="TotalBytes"/> +
+    /// <see cref="FreeBytes"/>, for what is burned beside the files: the
+    /// software, and on the run's last disc the catalog.
+    /// </summary>
+    public long ReservedBytes { get; init; }
 }

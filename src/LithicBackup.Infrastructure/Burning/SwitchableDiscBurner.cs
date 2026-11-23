@@ -45,9 +45,6 @@ public sealed class SwitchableDiscBurner : IDiscBurner
         IProgress<BurnProgress>? progress = null, CancellationToken ct = default)
         => Active.BurnAsync(recorderId, items, options, progress, ct);
 
-    public Task EraseAsync(string recorderId, bool fullErase = false, CancellationToken ct = default)
-        => Active.EraseAsync(recorderId, fullErase, ct);
-
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
         => Active.CanMultisessionAsync(recorderId, ct);
 }

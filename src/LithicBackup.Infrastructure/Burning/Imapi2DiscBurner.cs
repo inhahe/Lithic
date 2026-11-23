@@ -146,7 +146,6 @@ public class Imapi2DiscBurner : IDiscBurner
             {
                 MediaType = MapMediaType(physicalType),
                 IsBlank = isBlank,
-                IsRewritable = IsRewritable(physicalType),
                 TotalCapacityBytes = (long)totalSectors * Imapi2Constants.SectorSize,
                 FreeSpaceBytes = (long)freeSectors * Imapi2Constants.SectorSize,
                 SessionCount = sessionCount,
@@ -427,29 +426,6 @@ public class Imapi2DiscBurner : IDiscBurner
     }
 
     // -------------------------------------------------------------------
-    // EraseAsync
-    // -------------------------------------------------------------------
-
-    public Task EraseAsync(string recorderId, bool fullErase = false, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-
-        return StaThread.RunAsync(() =>
-        {
-            dynamic recorder = new MsftDiscRecorder2();
-            recorder.InitializeDiscRecorder(recorderId);
-
-            dynamic eraser = new MsftDiscFormat2Erase();
-            eraser.Recorder = (object)recorder;
-            eraser.FullErase = fullErase;
-            eraser.ClientName = "LithicBackup";
-
-            // Erase is synchronous and can take several minutes for a full erase.
-            eraser.EraseMedia();
-        });
-    }
-
-    // -------------------------------------------------------------------
     // CanMultisessionAsync
     // -------------------------------------------------------------------
 
@@ -530,19 +506,6 @@ public class Imapi2DiscBurner : IDiscBurner
         // underlying media type.
 
         _ => MediaType.Unknown,
-    };
-
-    private static bool IsRewritable(ImapiMediaPhysicalType physicalType) => physicalType switch
-    {
-        ImapiMediaPhysicalType.CdRw or
-        ImapiMediaPhysicalType.DvdRam or
-        ImapiMediaPhysicalType.DvdPlusRw or
-        ImapiMediaPhysicalType.DvdDashRw or
-        ImapiMediaPhysicalType.DvdPlusRwDualLayer or
-        ImapiMediaPhysicalType.HdDvdRam or
-        ImapiMediaPhysicalType.BdRe
-            => true,
-        _ => false,
     };
 
     private static FsiFileSystems MapFsiFileSystems(FilesystemType type) => type switch

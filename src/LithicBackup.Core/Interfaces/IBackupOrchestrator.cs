@@ -7,13 +7,14 @@ public delegate Task<FailureDecision> FailureCallback(
     string filePath, string error, BackupErrorCategory category);
 
 /// <summary>
-/// Ask the user to put a blank disc in the drive, for the disc numbered
-/// <paramref name="discNumber"/> of a run that needs about
-/// <paramref name="discsInRun"/>; <paramref name="reason"/> says what the drive
-/// holds now. Completes once the user says the disc is in (the burner looks
-/// again), or with false when the user cancels the run.
+/// Ask the user to put a blank disc in the drive for the disc to be labelled
+/// <paramref name="label"/> (the set's numbering), disc
+/// <paramref name="discOfRun"/> of about <paramref name="discsInRun"/> the run
+/// burns; <paramref name="reason"/> says why the disc in the drive will not do.
+/// Completes once the user says the disc is in (the burner looks again), or
+/// with false when the user cancels the run.
 /// </summary>
-public delegate Task<bool> BlankDiscRequest(int discNumber, int discsInRun, string reason);
+public delegate Task<bool> BlankDiscRequest(string label, int discOfRun, int discsInRun, string reason);
 
 /// <summary>
 /// Invoked at a backup's periodic commit boundary — the only moment during a
@@ -71,9 +72,10 @@ public interface IBackupOrchestrator
 
     /// <summary>
     /// Execute the backup plan with a per-file failure callback, and
-    /// <paramref name="requestBlankDisc"/> to ask for each disc after the run's
-    /// first (each is a fresh one: the plan filled the one before); without it,
-    /// whatever disc is in the drive is written.
+    /// <paramref name="requestBlankDisc"/> to ask for a blank disc whenever a
+    /// disc must be fresh: every disc after the run's first (the plan filled the
+    /// one before), and the first unless the disc in the drive is an open one
+    /// with room for it. Without it, whatever disc is in the drive is written.
     /// </summary>
     Task<BackupResult> ExecuteAsync(
         BackupPlan plan,
@@ -147,6 +149,13 @@ public class BackupPlan
     public long TotalBytes { get; init; }
 
     /// <summary>
+    /// The capacity of a fresh disc for this plan: what a disc the run opens
+    /// beyond its allocations (to finish a split, or for files put off) holds.
+    /// 0 when unknown: the largest allocation's.
+    /// </summary>
+    public long FreshDiscCapacityBytes { get; init; }
+
+    /// <summary>
     /// Set for a consolidation: the recorded versions the plan re-burns, by
     /// source path. Each keeps its version number, its hash and when it was
     /// backed up; a file whose copy does not hash to its record, or that has
@@ -164,20 +173,29 @@ public sealed class ConsolidationPlan
     /// <summary>The burn that re-burns the files to move (<see cref="BackupPlan.Consolidating"/>).</summary>
     public required BackupPlan Burn { get; init; }
 
-    /// <summary>The latest recorded versions whose sources still hold them (by size and time), to move.</summary>
+    /// <summary>
+    /// The latest recorded versions to move: those on the discs to retire,
+    /// whose sources still hold them (by size and time).
+    /// </summary>
     public required IReadOnlyList<FileRecord> ToMove { get; init; }
 
-    /// <summary>The latest recorded versions that stay on their discs, each with why.</summary>
+    /// <summary>
+    /// The latest recorded versions whose sources no longer hold them, each with
+    /// why: they stay on their discs, and keep those in use.
+    /// </summary>
     public required IReadOnlyList<(FileRecord Record, string Why)> Staying { get; init; }
 
     /// <summary>The set's discs in use now (<see cref="ICatalogRepository.GetIncrementalDiscCountAsync"/>).</summary>
     public required int DiscsInUse { get; init; }
 
+    /// <summary>The discs in use the consolidation would retire, once the files on them are moved.</summary>
+    public required int DiscsToRetire { get; init; }
+
     /// <summary>Fresh discs the files to move take.</summary>
     public int DiscsNeeded => Burn.TotalDiscsRequired;
 
     /// <summary>Whether consolidating would leave the set fewer discs in use than it has.</summary>
-    public bool Worthwhile { get; init; }
+    public bool Worthwhile => DiscsToRetire > DiscsNeeded;
 }
 
 /// <summary>What a consolidation did.</summary>

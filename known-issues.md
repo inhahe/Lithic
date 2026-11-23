@@ -47,6 +47,32 @@ decision: it changes what is written to every disc, discs burned before have no
 identity file (they would stay grouped as now), and reading the drive's volume
 is hardware-untested here.
 
+## OPEN: the catalog on a run's last disc leaves out that disc's own files (seen 2026-11-23)
+
+`ExecuteAsync` exports the set's history (`ExportSetHistoryAsync`) while it
+stages the run's last disc, before the burn, and records that disc's files
+only after the burn: the copy burned on the disc knows every disc but itself.
+Imported on another computer (`ImportSetHistoryAsync`), it cannot restore the
+files on the very disc it came from. The fix: add the disc's own disc and file
+records to the exported copy before it is burned, as they will be recorded.
+
+## OPEN (needs a decision): "include the software on each disc" has no way to be turned on (seen 2026-11-23)
+
+`BackupJob.IncludeSoftwareOnDisc` copies the app's folder onto every disc
+(`CopySoftwareToStaging`), and the plan keeps room for it, but nothing sets it:
+no option in the GUI, none in `JobOptions`. Either expose it (a set option,
+saved with the set) or remove it.
+
+## FIXED: a disc's plan kept no room for the catalog, and split files the open disc could not hold (seen and fixed 2026-11-23)
+
+Found by a review of the consolidation batch, both older than it. The catalog
+burned on a run's last disc was never counted, so a full disc overflowed (on a
+real drive, a disc abandoned and the run re-planned at the observed capacity,
+over and over). `PlanAsync` packed every disc at what the disc in the drive had
+free, so any file bigger than that was split, splitting allowed or not. The
+plan now keeps room for the catalog and the software, and packs only the first
+disc at the free space.
+
 ## FIXED: a full rewritable disc was erased automatically (seen and fixed 2026-11-23)
 
 `DiscSessionStrategy` chose `EraseAndRewrite` for a full rewritable disc in the

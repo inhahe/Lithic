@@ -1,6 +1,7 @@
 using System.Windows;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Infrastructure.Burning;
+using LithicBackup.Views;
 
 namespace LithicBackup.Services;
 
@@ -8,12 +9,13 @@ namespace LithicBackup.Services;
 public static class BlankDiscPrompt
 {
     /// <summary>
-    /// A <see cref="BlankDiscRequest"/> that asks in a message box on the UI
-    /// thread: OK once the disc is in, Cancel to stop the run. When
-    /// <paramref name="burner"/> (the run's) is the simulated one, OK puts a blank
-    /// disc in each of its drives, there being no disc for the user to insert.
+    /// A <see cref="BlankDiscRequest"/> that asks in a <see cref="BlankDiscDialog"/>
+    /// on the UI thread, over the app's active window: OK once the disc is in,
+    /// Cancel to stop the run. When <paramref name="burner"/> (the run's) is the
+    /// simulated one, OK puts a blank disc in each of its drives, there being no
+    /// disc for the user to insert.
     /// </summary>
-    public static BlankDiscRequest Create(IDiscBurner burner) => async (discNumber, discsInRun, reason) =>
+    public static BlankDiscRequest Create(IDiscBurner burner) => async (label, discOfRun, discsInRun, reason) =>
     {
         var simulated = burner switch
         {
@@ -21,16 +23,23 @@ public static class BlankDiscPrompt
             SimulatedDiscBurner sim => sim,
             _ => null,
         };
-        string message = $"{reason}\n\nPut a blank disc in the drive for disc {discNumber}"
-            + (discsInRun > 1 ? $" of {discsInRun}" : "") + ", then press OK."
-            + (simulated is not null ? "\n\n(Simulated burner: OK inserts a blank simulated disc.)" : "");
-        bool ok = await Application.Current.Dispatcher.InvokeAsync(() =>
-            MessageBox.Show(
-                Application.Current.MainWindow!,
-                message,
-                "Blank disc needed",
-                MessageBoxButton.OKCancel,
-                MessageBoxImage.Information) == MessageBoxResult.OK).Task;
+        string ask = $"Put a blank disc in the drive for {label}"
+            + (discsInRun > 1 ? $" (disc {discOfRun} of {discsInRun} this run burns)" : "")
+            + ", then press OK.";
+
+        var answered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Application.Current.Dispatcher.InvokeAsync(() =>
+        {
+            var owner = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
+                ?? Application.Current.MainWindow;
+            var dialog = new BlankDiscDialog(reason, ask, simulated is not null);
+            if (owner is not null && owner.IsVisible)
+                dialog.Owner = owner;
+            dialog.Answered += ok => answered.TrySetResult(ok);
+            dialog.Show();
+            dialog.Activate();
+        });
+        bool ok = await answered.Task;
         if (ok && simulated is not null)
             foreach (var recorderId in simulated.GetRecorderIds())
                 simulated.InsertBlankDisc(recorderId);

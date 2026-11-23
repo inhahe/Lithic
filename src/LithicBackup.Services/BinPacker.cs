@@ -46,23 +46,26 @@ public class BinPacker : IBinPacker
                 }
             }
 
-            if (target is null)
+            // Open discs in turn until one holds the file: a small first disc (what
+            // an open disc has free) is no place for a file a fresh one holds
+            // whole. A file bigger than every capacity takes a disc of the last.
+            while (target is null)
             {
-                // Need a new disc — use the per-disc capacity or repeat the last one.
                 int discIndex = bins.Count;
                 long capacity = discIndex < discCapacities.Count
                     ? discCapacities[discIndex]
                     : discCapacities[^1];
-
-                target = new Bin { Capacity = capacity };
-                bins.Add(target);
+                var bin = new Bin { Capacity = capacity };
+                bins.Add(bin);
+                if (capacity >= file.SizeBytes || discIndex >= discCapacities.Count - 1)
+                    target = bin;
             }
 
             target.Files.Add(file);
             target.Used += file.SizeBytes;
         }
 
-        return bins.Select((b, i) => new DiscAllocation
+        return bins.Where(b => b.Files.Count > 0).Select((b, i) => new DiscAllocation
         {
             DiscSequence = i + 1,
             Files = b.Files,
