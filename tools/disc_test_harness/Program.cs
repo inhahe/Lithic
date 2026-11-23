@@ -1884,6 +1884,61 @@ await runner.Run("an-iso9660-disc-carries-8.3-names", async ws =>
     ws.Assert(second.Success && media.SessionCount == 2, $"the second run appends ({media.SessionCount} sessions)");
 });
 
+await runner.Run("the-restore-script-restores-a-disc-set", async ws =>
+{
+    // Two runs with the catalog and the restore script: a and b zipped; then a
+    // changed (version 2) and c, too big for a disc, split across three. The
+    // script burned on the discs, given them all and nothing else, restores
+    // each file's latest version.
+    var burner = ws.NewBurner();
+    var ab = ws.MakeTree(("rs/a.bin", 50_000), ("rs/b.bin", 50_000));
+    await ws.Backup(ab, burner: burner, zipMode: ZipMode.All, capacityBytes: 4_700_000, includeCatalog: true,
+        includeScript: true);
+    string script = Path.Combine(burner.GetDiscPath(Workspace.RecorderId, 1), "lithic_restore.py");
+    ws.Assert(File.Exists(script), "the script is on the first disc");
+    var aV2 = TestRunner.Gen(6161, 60_000);
+    ws.MakeTreeBytes(("rs/a.bin", aV2));
+    var c = ws.MakeTree(("rs/c.bin", 2_500_000));
+    var all = ab.Concat(c).ToList();
+    var (_, second) = await ws.Backup(all, burner: burner, capacityBytes: 1_000_000, allowSplitting: true,
+        includeCatalog: true, includeScript: true, existingSetId: ws.BackupSetId);
+    long over = ws.MaxDiscOverflowBytes(burner, 1_000_000);
+    ws.Assert(over <= 0, $"no disc of 1 MB holds more ({over:N0} bytes over)");
+    ws.Assert(second.Success && second.DiscsWritten >= 3,
+        $"c split across discs ({second.DiscsWritten} discs; {string.Join("; ", second.FailedFiles.Select(f => f.Path + ": " + f.Error))})");
+
+    string output = Path.Combine(Path.GetTempPath(), "LithicBackup", "script-restore-" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        var python = new System.Diagnostics.ProcessStartInfo("python")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        python.ArgumentList.Add(script);
+        foreach (var disc in burner.GetAllDiscPaths())
+            python.ArgumentList.Add(disc);
+        python.ArgumentList.Add("--map");
+        python.ArgumentList.Add($"C={output}");
+        python.ArgumentList.Add("--no-prompt");
+        using var run = System.Diagnostics.Process.Start(python)!;
+        string said = await run.StandardOutput.ReadToEndAsync() + await run.StandardError.ReadToEndAsync();
+        await run.WaitForExitAsync();
+        ws.Assert(run.ExitCode == 0, $"the script succeeds (exit {run.ExitCode}): {said[..Math.Min(400, said.Length)]}");
+        string Restored(string source) => Path.Combine(output, source[3..]);
+        bool Same(string path, byte[] bytes) => File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes);
+        ws.Assert(Same(Restored(ab[0]), aV2), "a restored as its second version");
+        ws.Assert(Same(Restored(ab[1]), File.ReadAllBytes(ab[1])), "b restored from its zip");
+        ws.Assert(Same(Restored(c[0]), File.ReadAllBytes(c[0])), "c restored from its chunks");
+    }
+    finally
+    {
+        if (Directory.Exists(output))
+            Directory.Delete(output, recursive: true);
+    }
+});
+
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);
 return runner.Report();
 
@@ -1906,6 +1961,10 @@ sealed class TestRunner
 
     public async Task Run(string name, Func<Workspace, Task> body)
     {
+        // HARNESS_ONLY=<part of a name> runs only the cases whose names hold it.
+        if (Environment.GetEnvironmentVariable("HARNESS_ONLY") is { Length: > 0 } only
+            && !name.Contains(only, StringComparison.OrdinalIgnoreCase))
+            return;
         Console.WriteLine($"\n=== {name} ===");
         Workspace? ws = null;
         try
@@ -2083,7 +2142,8 @@ sealed class Workspace : IDisposable
         Func<Task>? betweenPlanAndExecute = null,
         DiscStagingMode stagingMode = DiscStagingMode.TemporaryCopy,
         int? existingSetId = null,
-        bool includeCatalog = false)
+        bool includeCatalog = false,
+        bool includeScript = false)
     {
         burner ??= NewBurner(configure);
 
@@ -2108,7 +2168,7 @@ sealed class Workspace : IDisposable
         var orchestrator = BuildOrchestrator(burner);
 
         var job = JobFor(sources, capacityBytes, useCapacityOverride, fileDedup, zipMode, allowSplitting,
-            filesystemType, stagingMode, includeCatalog);
+            filesystemType, stagingMode, includeCatalog, includeScript);
 
         var plan = await orchestrator.PlanAsync(job);
         Console.WriteLine($"  [plan] cap={job.CapacityOverrideBytes} allocs={plan.DiscAllocations.Count} " +
@@ -2147,7 +2207,8 @@ sealed class Workspace : IDisposable
         bool allowSplitting = false,
         FilesystemType filesystemType = FilesystemType.UDF,
         DiscStagingMode stagingMode = DiscStagingMode.TemporaryCopy,
-        bool includeCatalog = false) =>
+        bool includeCatalog = false,
+        bool includeScript = false) =>
         new BackupJob
         {
             BackupSetId = BackupSetId,
@@ -2158,6 +2219,7 @@ sealed class Workspace : IDisposable
                 IsSelected = true,
             }).ToList(),
             IncludeCatalogOnDisc = includeCatalog,
+            IncludeRestoreScriptOnDisc = includeScript,
             EnableFileDeduplication = fileDedup,
             EnableDeduplication = false,
             ZipMode = zipMode,

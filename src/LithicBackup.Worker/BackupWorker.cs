@@ -2958,6 +2958,7 @@ public sealed class BackupWorker : BackgroundService
             VerifyAfterBurn = opts.VerifyAfterBurn,
             IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc,
             IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc,
+            IncludeRestoreScriptOnDisc = opts.IncludeRestoreScriptOnDisc,
             AllowFileSplitting = opts.AllowFileSplitting,
             TargetDirectory = targetDir,
             EnableFileDeduplication = opts.EnableFileDeduplication,

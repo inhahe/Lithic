@@ -2,10 +2,24 @@
 """
 lithic_restore.py - Standalone disaster-recovery restore for LithicBackup.
 
-Rebuilds your files directly from a LithicBackup *directory* backup, without
-LithicBackup itself and without its SQLite catalog. It needs nothing but the
-Python standard library, so you can drop this one file on any machine with
-Python 3.8+ and recover your data.
+Rebuilds your files from a LithicBackup backup without LithicBackup itself:
+a *directory* backup, without its catalog, or a *disc set*, through the
+catalog its discs carry. It needs nothing but the Python standard library, so
+you can drop this one file on any machine with Python 3.8+ and recover your
+data. (A disc set burned with "Include the restore script" carries this file
+on each disc, as lithic_restore.py, or LBRESTOR.PY on an ISO 9660-only disc.)
+
+DISC SETS
+  Give the discs' folders: where each is mounted, or a folder its files were
+  copied to. The newest catalog among them (LithicBackup-Catalog-*.db, on each
+  backup's last disc) says what to restore: each file's latest version, from
+  whichever disc given holds it. A disc not given is asked for by its label
+  (put it in, give its folder), unless --no-prompt.
+
+      python lithic_restore.py E:\\ --map C=D:\\restored
+      python lithic_restore.py F:\\disc1 F:\\disc2 F:\\disc3 --map C=D:\\restored
+
+  Every file restored is checked against its recorded SHA-256.
 
 It works because a LithicBackup destination tree is fully self-describing:
 
@@ -70,6 +84,10 @@ OPTIONS
   --verify            Re-hash reassembled .dedup files against their recorded
                       hash and report mismatches.
   --list              List the drives and file counts found, then exit.
+  --catalog PATH      (Disc sets) Restore through this catalog, not the newest
+                      found on the discs.
+  --no-prompt         (Disc sets) Report a file on a disc not given, rather
+                      than asking for that disc.
   --dry-run           Show what would be restored without writing files.
   --overwrite         Overwrite existing files at the destination (default:
                       skip files that already exist).
@@ -380,6 +398,273 @@ def prompt_for_mapping(drives):
 
 
 # --------------------------------------------------------------------------
+# Disc sets: restore through the catalog burned on the discs
+# --------------------------------------------------------------------------
+#
+# A disc set is not self-describing as a directory backup is: a version past
+# the first sits beside the current one as name.v{N}.ext, a file the disc's
+# filesystem could not take is zipped ({hash}.zip), and a file too big for one
+# disc is cut into chunks ({hash}.{seq}.discburn-split) on several. The
+# catalog each backup burns on its last disc (LithicBackup-Catalog-*.db, an
+# SQLite database) says what each is; this restores through the newest one
+# found, reading each file from whichever disc given holds it.
+
+# The catalog as each backup names it: by disc and time; 8.3 on an ISO 9660-only
+# disc (LBC00007.DB); and as burned before discs were named apart.
+CATALOG_GLOBS = ("LithicBackup-Catalog-*.db", "LBC*.DB", "lbc*.db", "LithicBackup-Catalog.db")
+
+
+def find_catalogs(roots):
+    """Every catalog burned on the given discs (their roots)."""
+    import glob
+    found = set()
+    for root in roots:
+        for pattern in CATALOG_GLOBS:
+            found.update(os.path.normcase(f) for f in glob.glob(os.path.join(root, pattern)))
+    return sorted(found)
+
+
+def open_catalog(path):
+    """A catalog opened read-only and immutable: a disc is read-only media."""
+    import pathlib
+    import sqlite3
+    return sqlite3.connect(pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def catalog_freshness(path):
+    """How recent a catalog is: its latest disc's creation time, then its file count."""
+    con = open_catalog(path)
+    try:
+        latest = con.execute("SELECT MAX(CreatedUtc) FROM Discs").fetchone()[0] or ""
+        files = con.execute("SELECT COUNT(*) FROM Files").fetchone()[0]
+        return (latest, files)
+    finally:
+        con.close()
+
+
+def fold_ascii(s):
+    """A source path's case folded as the catalog (SQLite NOCASE) folds it: ASCII only."""
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def read_disc_catalog(path, include_prev):
+    """
+    The records to restore from the catalog at path: for each source path its
+    latest active version (the newest copy of the highest version), or with
+    include_prev every active version. Returns (records, chunks_by_record,
+    discs_by_id, by_hash), records as dicts.
+    """
+    import sqlite3
+    con = open_catalog(path)
+    con.row_factory = sqlite3.Row
+    try:
+        disc_cols = {r[1] for r in con.execute("PRAGMA table_info(Discs)")}
+        physical = "PhysicalDiscId" if "PhysicalDiscId" in disc_cols else "NULL AS PhysicalDiscId"
+        discs = {r["Id"]: dict(r) for r in con.execute(
+            f"SELECT Id, Label, SequenceNumber, {physical} FROM Discs")}
+        rows = [dict(r) for r in con.execute(
+            "SELECT Id, DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, "
+            "IsFileRef, Version FROM Files WHERE IsDeleted = 0 ORDER BY Version DESC, Id DESC")]
+        chunks = {}
+        for r in con.execute(
+                "SELECT FileRecordId, DiscId, Sequence, Offset, Length, DiscFilename FROM FileChunks "
+                "ORDER BY FileRecordId, Sequence"):
+            chunks.setdefault(r["FileRecordId"], []).append(dict(r))
+    finally:
+        con.close()
+
+    by_hash = {}
+    for r in rows:
+        if not r["IsFileRef"]:
+            by_hash.setdefault((r["Hash"] or "").lower(), r)
+
+    # Highest version first, its newest copy first: the first row of a path is
+    # its latest version; with include_prev, the first of each older version too.
+    chosen, paths_seen, versions_seen = [], set(), set()
+    for r in rows:
+        key = fold_ascii(r["SourcePath"])
+        if (key, r["Version"]) in versions_seen or (key in paths_seen and not include_prev):
+            continue
+        versions_seen.add((key, r["Version"]))
+        r["Latest"] = key not in paths_seen
+        paths_seen.add(key)
+        chosen.append(r)
+    return chosen, chunks, discs, by_hash
+
+
+def split_source_path(source_path):
+    """(drive key, path below it) of a source path: 'C' for C:\\..., '_' for a share."""
+    p = source_path.replace("/", "\\")
+    if len(p) >= 2 and p[1] == ":":
+        return p[0].upper(), p[3:] if p[2:3] == "\\" else p[2:]
+    if p.startswith("\\\\"):
+        return "_", p[2:]
+    return "_", p.lstrip("\\")
+
+
+def versioned_name(rel, version):
+    """The .v{N} name a version past the first restores under beside the current one."""
+    if version <= 1:
+        return rel
+    head, tail = os.path.split(rel)
+    stem, ext = os.path.splitext(tail)
+    return os.path.join(head, f"{stem}.v{version}{ext}")
+
+
+class DiscFinder:
+    """
+    Finds a file a record names among the disc roots given, asking (unless
+    told not to) for a disc that holds none of them, by its label.
+    """
+
+    def __init__(self, roots, discs, interactive):
+        self.roots = list(roots)
+        self.discs = discs
+        self.interactive = interactive
+        self.declined = set()
+
+    def locate(self, disc_path, disc_id):
+        rel = disc_path.replace("\\", os.sep).replace("/", os.sep)
+        for root in self.roots:
+            candidate = os.path.join(root, rel)
+            if os.path.isfile(candidate):
+                return candidate
+        label = self.discs.get(disc_id, {}).get("Label", f"disc {disc_id}")
+        if not self.interactive or label in self.declined:
+            return None
+        while True:
+            try:
+                ans = input(f"  {disc_path} is on {label}: put it in and give its folder "
+                            f"(blank to skip that disc): ").strip().strip('"')
+            except EOFError:
+                ans = ""
+            if not ans:
+                self.declined.add(label)
+                return None
+            candidate = os.path.join(ans, rel)
+            if os.path.isfile(candidate):
+                if ans not in self.roots:
+                    self.roots.append(ans)
+                return candidate
+            print(f"    not found there: {candidate}")
+
+
+def restore_disc_record(rec, chunks, finder, by_hash, dest_path):
+    """Write rec's content to dest_path; returns None, or why it could not."""
+    import zipfile
+    if rec["IsFileRef"]:
+        target = by_hash.get((rec["Hash"] or "").lower())
+        if target is None:
+            return "no copy of its content is recorded"
+        rec = target
+    if rec["IsSplit"]:
+        parts = chunks.get(rec["Id"], [])
+        if not parts:
+            return "its chunks are not recorded"
+        with open(dest_path, "wb") as out:
+            for part in parts:
+                src = finder.locate(part["DiscFilename"], part["DiscId"])
+                if src is None:
+                    return f"chunk {part['Sequence']} ({part['DiscFilename']}) is on a disc not given"
+                out.seek(part["Offset"])
+                with open(src, "rb") as f:
+                    remaining = part["Length"]
+                    while remaining > 0:
+                        block = f.read(min(READ_CHUNK, remaining))
+                        if not block:
+                            return f"chunk {part['Sequence']} is shorter than recorded"
+                        out.write(block)
+                        remaining -= len(block)
+        return None
+    src = finder.locate(rec["DiscPath"], rec["DiscId"])
+    if src is None:
+        return f"{rec['DiscPath']} is on a disc not given"
+    if rec["IsZipped"]:
+        with zipfile.ZipFile(src) as z:
+            names = z.namelist()
+            if len(names) != 1:
+                return f"{rec['DiscPath']} holds {len(names)} entries, not one"
+            with z.open(names[0]) as s, open(dest_path, "wb") as d:
+                for block in iter(lambda: s.read(READ_CHUNK), b""):
+                    d.write(block)
+        return None
+    copy_file(src, dest_path)
+    return None
+
+
+def run_disc_restore(roots, args):
+    catalogs = [args.catalog] if args.catalog else find_catalogs(roots)
+    if not catalogs:
+        sys.exit("error: no LithicBackup catalog found on the discs given (LithicBackup-Catalog-*.db). "
+                 "Give the disc holding the set's latest backup, or --catalog.")
+    catalog = max(catalogs, key=catalog_freshness)
+    records, chunks, discs, by_hash = read_disc_catalog(catalog, args.prev)
+    print(f"Catalog: {catalog}  ({len(records):,} file(s) to restore)")
+
+    drives = sorted({split_source_path(r["SourcePath"])[0] for r in records})
+    if args.list:
+        for d in drives:
+            n = sum(1 for r in records if split_source_path(r["SourcePath"])[0] == d)
+            print(f"  Drive {d}:  {n:,} file(s)")
+        return 0
+    mapping = parse_map_args(args.map) if args.map else prompt_for_mapping(
+        {d: {"current": True, "prev": None} for d in drives})
+    if not mapping:
+        print("No drives selected for restore. Nothing to do.")
+        return 0
+
+    finder = DiscFinder(roots, discs, interactive=not args.no_prompt and not args.dry_run)
+    restored, total_bytes, skipped, errors, mismatched = 0, 0, 0, [], []
+    for rec in records:
+        drive, rel = split_source_path(rec["SourcePath"])
+        if drive not in mapping or not should_restore(rec["SourcePath"], args.include, args.exclude):
+            continue
+        out_rel = rel if rec["Latest"] else versioned_name(rel, rec["Version"])
+        dest_path = os.path.join(mapping[drive], out_rel.replace("\\", os.sep))
+        if os.path.exists(dest_path) and not args.overwrite and not args.dry_run:
+            skipped += 1
+            continue
+        if args.dry_run:
+            print(f"  would restore {rec['SourcePath']} -> {dest_path}")
+            restored += 1
+            continue
+        os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+        try:
+            why = restore_disc_record(rec, chunks, finder, by_hash, dest_path)
+        except Exception as ex:  # noqa: BLE001 - report and continue
+            why = str(ex)
+        if why is not None:
+            errors.append(f"{rec['SourcePath']}: {why}")
+            print(f"  ERROR {rec['SourcePath']}: {why}", file=sys.stderr)
+            continue
+        if rec["Hash"] and sha256_file(dest_path) != rec["Hash"].lower():
+            mismatched.append(rec["SourcePath"])
+            print(f"  MISMATCH {rec['SourcePath']}: not the content backed up", file=sys.stderr)
+        restored += 1
+        total_bytes += os.path.getsize(dest_path)
+        if args.verbose:
+            print(f"  restored {rec['SourcePath']} -> {dest_path}")
+
+    print("\n" + "=" * 60)
+    verb = "Would restore" if args.dry_run else "Restored"
+    print(f"{verb}: {restored:,} file(s)" + ("" if args.dry_run else f", {human_bytes(total_bytes)}"))
+    if skipped:
+        print(f"Skipped (already existed): {skipped:,}  (use --overwrite to replace)")
+    if mismatched:
+        print(f"Not matching their recorded hash: {len(mismatched):,}")
+        for p in mismatched[:20]:
+            print(f"  - {p}")
+    if errors:
+        print(f"Errors: {len(errors):,}")
+        for e in errors[:20]:
+            print(f"  - {e}")
+        if len(errors) > 20:
+            print(f"  ... and {len(errors) - 20:,} more")
+    print("=" * 60)
+    return 1 if errors or mismatched else 0
+
+
+# --------------------------------------------------------------------------
 # Main restore driver
 # --------------------------------------------------------------------------
 
@@ -469,10 +754,11 @@ def run_restore(backup_dir, drives, mapping, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lithic_restore.py",
-        description="Standalone catalog-free restore for LithicBackup directory backups.",
+        description="Standalone restore for LithicBackup directory backups and disc sets.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Run with just a backup folder for an interactive walkthrough.")
-    parser.add_argument("backup_dir", help="The LithicBackup destination folder.")
+    parser.add_argument("paths", nargs="+", metavar="FOLDER",
+                        help="The directory backup's destination folder, or the disc set's discs.")
     parser.add_argument("--map", action="append", metavar="DRIVE=PATH",
                         help="Restore backup drive DRIVE into PATH. Repeatable.")
     parser.add_argument("--include", action="append", default=[], metavar="PATTERN",
@@ -491,9 +777,21 @@ def main(argv=None):
                         help="Overwrite existing destination files (default: skip).")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Print every file as it is restored.")
+    parser.add_argument("--catalog", metavar="PATH",
+                        help="(Disc sets) Restore through this catalog, not the newest on the discs.")
+    parser.add_argument("--no-prompt", action="store_true",
+                        help="(Disc sets) Report a file on a disc not given, rather than ask for the disc.")
     args = parser.parse_args(argv)
 
-    backup_dir = os.path.abspath(args.backup_dir)
+    roots = [os.path.abspath(p) for p in args.paths]
+    for root in roots:
+        if not os.path.isdir(root):
+            sys.exit(f"error: folder not found: {root}")
+    # A disc set: several discs, a catalog given, or one found on them.
+    if args.catalog or len(roots) > 1 or find_catalogs(roots):
+        return run_disc_restore(roots, args)
+
+    backup_dir = roots[0]
     if not os.path.isdir(backup_dir):
         sys.exit(f"error: backup folder not found: {backup_dir}")
 

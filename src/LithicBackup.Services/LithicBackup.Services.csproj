@@ -12,4 +12,9 @@
     <ProjectReference Include="..\LithicBackup.Infrastructure\LithicBackup.Infrastructure.csproj" />
   </ItemGroup>
 
+  <!-- The restore script, burned on each fresh disc of a set that wants it. -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\tools\lithic_restore.py" LogicalName="LithicBackup.Services.lithic_restore.py" />
+  </ItemGroup>
+
 </Project>

@@ -294,6 +294,10 @@ public class BackupOrchestrator : IBackupOrchestrator
         long freshCapacity = plan.FreshDiscCapacityBytes > 0 ? plan.FreshDiscCapacityBytes
             : allocations.Count > 0 ? allocations.Max(a => a.TotalBytes + a.FreeBytes)
             : DefaultDiscCapacity;
+        // Such a disc keeps the room the plan's last keeps (it may turn out to
+        // be the last): for what every fresh disc carries, and the catalog.
+        var (extraEvery, extraLast) = RoomKept(plan.Job, backupSetId, 0, freshCapacity);
+        long extraReserve = extraEvery + extraLast;
 
         // Whether a planned file will still be burned when its disc comes: there,
         // and for a consolidation (which takes no changed file) unchanged.
@@ -358,7 +362,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 : null;
             long discCapacityForDisc = allocation is not null
                 ? allocation.TotalBytes + allocation.FreeBytes
-                : freshCapacity;
+                : freshCapacity - extraReserve;
             // Never exceed a real capacity already discovered on an earlier disc.
             if (capacityCap.HasValue)
                 discCapacityForDisc = Math.Min(discCapacityForDisc, capacityCap.Value);
@@ -429,7 +433,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     ? await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
                     : null;
                 bool appending = driveDisc is not null
-                    && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? 0));
+                    && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? extraReserve));
                 if (anyLeft && !appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
                         plannedBytes, requestBlankDisc, ct);
@@ -1067,7 +1071,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (appending
                     && (await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
                             != driveDisc
-                        || !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? 0))))
+                        || !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? extraReserve))))
                     appending = false;
                 if (!appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
@@ -1091,6 +1095,14 @@ public class BackupOrchestrator : IBackupOrchestrator
                 var softwareItems = plan.Job.IncludeSoftwareOnDisc && !appending
                     ? StageSoftware(stagingDir, zipped: filesystemType == FilesystemType.ISO9660)
                     : [];
+                // The restore script, likewise.
+                if (plan.Job.IncludeRestoreScriptOnDisc && !appending)
+                {
+                    string scriptName = filesystemType == FilesystemType.ISO9660 ? "LBRESTOR.PY" : "lithic_restore.py";
+                    string scriptPath = Path.Combine(stagingDir, scriptName);
+                    File.WriteAllBytes(scriptPath, RestoreScript.Value);
+                    softwareItems.Add(new BurnItem(scriptName, scriptPath));
+                }
 
                 // The physical disc this session is on: the one appended to, or a
                 // fresh one, which its first session names (with the set).
@@ -1235,7 +1247,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     // Room: what the plan kept, and no more than the disc settled on
                     // holds (a disc smaller than planned may still hold the files).
                     long besideIt = stagedBytes + softwareItems.Sum(b => new FileInfo(b.SourceAbsolutePath).Length);
-                    long room = discCapacity + (allocation?.ReservedBytes ?? 0) - besideIt;
+                    long room = discCapacity + (allocation?.ReservedBytes ?? extraReserve) - besideIt;
                     long holds = media is null ? 0
                         : media.FreeSpaceBytes > 0 ? media.FreeSpaceBytes : media.TotalCapacityBytes;
                     if (holds > 0)
@@ -1783,6 +1795,17 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <summary>How many times a run re-queues a file found changed before failing it.</summary>
     private const int MaxRequeues = 3;
 
+    /// <summary>The restore script (tools/lithic_restore.py), as built into this assembly.</summary>
+    private static readonly Lazy<byte[]> RestoreScript = new(() =>
+    {
+        using var stream = typeof(BackupOrchestrator).Assembly
+            .GetManifestResourceStream("LithicBackup.Services.lithic_restore.py")
+            ?? throw new InvalidOperationException("The restore script is not built into the app.");
+        using var bytes = new MemoryStream();
+        stream.CopyTo(bytes);
+        return bytes.ToArray();
+    });
+
     /// <summary>The room a disc's identity file takes: a sector.</summary>
     private const long IdentityRoom = 2048;
 
@@ -1853,14 +1876,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         IReadOnlyList<ScannedFile> files, long firstCapacity, long freshCapacity, BackupJob job, int? backupSetId,
         int filesAdded)
     {
-        // Every fresh disc: its identity (a sector), and the software when wanted.
-        long everyDisc = IdentityRoom
-            + (job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0);
-        long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, filesAdded) : 0;
-        if (everyDisc * 2 > freshCapacity)
-            everyDisc = 0;
-        if ((everyDisc + lastDisc) * 2 > freshCapacity)
-            lastDisc = 0;
+        var (everyDisc, lastDisc) = RoomKept(job, backupSetId, filesAdded, freshCapacity);
 
         // An open disc's first slot is appended to, without the identity and the
         // software (they go on fresh discs only): no room is kept for them there.
@@ -1913,6 +1929,27 @@ public class BackupOrchestrator : IBackupOrchestrator
             CapacityIndex = p.Disc.CapacityIndex,
             ReservedBytes = (p.OnOpen ? 0 : everyDisc) + (i == packed.Count - 1 ? keptOnLast : 0),
         }).ToList();
+    }
+
+    /// <summary>
+    /// The room a fresh disc of <paramref name="freshCapacity"/> keeps for what
+    /// <paramref name="job"/> burns beside the files: on every one (its identity,
+    /// a sector; the software and the restore script, when wanted), and on the
+    /// last more (the catalog, estimated for the set <paramref name="backupSetId"/>
+    /// and a run adding <paramref name="filesAdded"/> files). Room for more than
+    /// half a disc is not kept: the burn leaves out what does not fit.
+    /// </summary>
+    private (long EveryDisc, long LastDisc) RoomKept(BackupJob job, int? backupSetId, int filesAdded, long freshCapacity)
+    {
+        long everyDisc = IdentityRoom
+            + (job.IncludeSoftwareOnDisc ? DirectoryBytes(AppDomain.CurrentDomain.BaseDirectory) : 0)
+            + (job.IncludeRestoreScriptOnDisc ? RestoreScript.Value.Length : 0);
+        long lastDisc = job.IncludeCatalogOnDisc ? CatalogBytesEstimate(backupSetId, filesAdded) : 0;
+        if (everyDisc * 2 > freshCapacity)
+            everyDisc = 0;
+        if ((everyDisc + lastDisc) * 2 > freshCapacity)
+            lastDisc = 0;
+        return (everyDisc, lastDisc);
     }
 
     /// <summary>

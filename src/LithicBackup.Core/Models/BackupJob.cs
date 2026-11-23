@@ -17,6 +17,9 @@ public class BackupJob
     /// <summary>Whether to include the backup software on a disc.</summary>
     public bool IncludeSoftwareOnDisc { get; set; }
 
+    /// <summary>Whether each fresh disc carries the restore script (see JobOptions.IncludeRestoreScriptOnDisc).</summary>
+    public bool IncludeRestoreScriptOnDisc { get; set; } = true;
+
     /// <summary>Whether to zip all files, or only those with incompatible paths.</summary>
     public ZipMode ZipMode { get; set; } = ZipMode.IncompatibleOnly;
 

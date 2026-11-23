@@ -47,6 +47,7 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     private bool _verifyAfterBurn = true;
     private bool _includeCatalogOnDisc = true;
     private bool _includeSoftwareOnDisc = false;
+    private bool _includeRestoreScriptOnDisc = true;
     private bool _allowFileSplitting = true;
     private bool _scheduleEnabled;
     private ScheduleMode _scheduleMode = ScheduleMode.Interval;
@@ -831,6 +832,12 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     {
         get => _includeSoftwareOnDisc;
         set => SetProperty(ref _includeSoftwareOnDisc, value);
+    }
+
+    public bool IncludeRestoreScriptOnDisc
+    {
+        get => _includeRestoreScriptOnDisc;
+        set => SetProperty(ref _includeRestoreScriptOnDisc, value);
     }
 
     public bool AllowFileSplitting

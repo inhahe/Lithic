@@ -2710,7 +2710,8 @@ in the drive, and the others fail with the reason.
   held less than it claimed; never what its files could fill, nor an appended
   session's share. `FreshDiscCapacity` reads it back.
 - A disc the run opens beyond its plan (to finish a split, or for files put
-  off) holds a fresh disc's worth.
+  off) holds a fresh disc's worth, less the room the plan's last disc keeps
+  (`RoomKept`): it may turn out to be the last, and carry the catalog.
 - Discs are numbered by those burned. A planned disc whose files all dropped
   out (gone, or taken into an earlier disc's gap) burns nothing, takes no
   number and asks for no disc. A file taken into an earlier disc's gap is
@@ -2843,6 +2844,20 @@ the set's options): each fresh disc carries a copy of the app's folder
 (`CopySoftwareToStaging`), room kept for it. An appended session does not (its
 paths would meet the earlier session's), so the open disc's first slot keeps no
 room for it.
+
+**The restore script on disc** (`JobOptions.IncludeRestoreScriptOnDisc`,
+"Include the restore script", on by default): each fresh disc carries
+`tools\lithic_restore.py`, built into the Services assembly as a resource
+(`lithic_restore.py`, `LBRESTOR.PY` on an ISO 9660-only disc), room kept for
+it, on appended sessions not. The script restores a disc set through the
+newest catalog on the discs given (`run_disc_restore`): each file's latest
+active version, the newest copy of the highest, as the app's restore picks it;
+found by path on whichever disc given holds it, a disc not given asked for by
+its label; zipped files unzipped, split files rejoined at their chunks'
+offsets, file references resolved through the catalog by hash; every file
+checked against its recorded hash. A directory backup it still restores
+without a catalog. `the-restore-script-restores-a-disc-set` runs it on the
+simulated discs.
 
 **Long paths.** `Imapi2DiscBurner` opens each file it burns with
 `SHCreateStreamOnFileEx`, which in a process with .NET's default manifest

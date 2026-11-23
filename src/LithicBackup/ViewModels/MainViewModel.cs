@@ -3213,6 +3213,7 @@ public class MainViewModel : ViewModelBase
                     copiedOptions.VerifyAfterBackup = src.JobOptions.VerifyAfterBackup;
                     copiedOptions.IncludeCatalogOnDisc = src.JobOptions.IncludeCatalogOnDisc;
                     copiedOptions.IncludeSoftwareOnDisc = src.JobOptions.IncludeSoftwareOnDisc;
+                    copiedOptions.IncludeRestoreScriptOnDisc = src.JobOptions.IncludeRestoreScriptOnDisc;
                     copiedOptions.AllowFileSplitting = src.JobOptions.AllowFileSplitting;
                     copiedOptions.EnableFileDeduplication = src.JobOptions.EnableFileDeduplication;
                     copiedOptions.EnableDeduplication = src.JobOptions.EnableDeduplication;
@@ -3526,6 +3527,7 @@ public class MainViewModel : ViewModelBase
             VerifyAfterBackup = opts.VerifyAfterBackup,
             IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc,
             IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc,
+            IncludeRestoreScriptOnDisc = opts.IncludeRestoreScriptOnDisc,
             AllowFileSplitting = opts.AllowFileSplitting,
             TargetDirectory = targetDir,
             EnableFileDeduplication = opts.EnableFileDeduplication,
@@ -4459,6 +4461,7 @@ public class MainViewModel : ViewModelBase
         vm.VerifyAfterBurn = opts.VerifyAfterBurn;
         vm.IncludeCatalogOnDisc = opts.IncludeCatalogOnDisc;
         vm.IncludeSoftwareOnDisc = opts.IncludeSoftwareOnDisc;
+        vm.IncludeRestoreScriptOnDisc = opts.IncludeRestoreScriptOnDisc;
         vm.AllowFileSplitting = opts.AllowFileSplitting;
         if (opts.CapacityOverrideBytes.HasValue)
         {
@@ -4619,6 +4622,7 @@ public class MainViewModel : ViewModelBase
         opts.VerifyAfterBurn = vm.VerifyAfterBurn;
         opts.IncludeCatalogOnDisc = vm.IncludeCatalogOnDisc;
         opts.IncludeSoftwareOnDisc = vm.IncludeSoftwareOnDisc;
+        opts.IncludeRestoreScriptOnDisc = vm.IncludeRestoreScriptOnDisc;
         opts.AllowFileSplitting = vm.AllowFileSplitting;
         if (double.TryParse(vm.CapacityOverrideGb,
                 System.Globalization.NumberStyles.Float,
