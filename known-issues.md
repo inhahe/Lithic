@@ -1,5 +1,17 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: worker_idle_test C17 failed when the Worker's reconciling scan won a race (seen and fixed 2026-11-23)
+
+C17 holds a file through the Worker's first full scan, lets it go once that
+scan has failed it (retry in 30 s), and waits 30 s + 45 s for the retry. Run
+as a user, the Worker cannot open the USN journal and falls back to a watcher,
+which starts a second, reconciling scan at once; when that scan read the file
+before the test let it go, it failed it again, putting the next try 2 minutes
+off, past the wait. It lost the race in every run in the main tree and won it
+in every run in a second worktree (bisected to no commit: C17 passed at each).
+The Worker behaves as designed; the test now waits until the try after the one
+last scheduled (`UntilLastTry`).
+
 ## FIXED: the catalog's room was estimated at 1 KB a file, and a catalog can take far more (seen and fixed 2026-11-23)
 
 `BackupOrchestrator.CatalogBytesEstimate` kept the set's history, an eighth

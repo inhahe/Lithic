@@ -1231,14 +1231,22 @@ static string? FindFile(string dir, string name)
 // the journal (the harness is not elevated) the Worker's file-system watcher
 // starts with a full scan of its own, just after the first, and each run that
 // finds the file held puts its next try further off.
+/// <summary>
+/// How long a file let go may wait for its retry: until the try after the one
+/// last scheduled. A run reading the file as it is let go (the reconciling scan
+/// the watcher fallback starts, say) can find it held once more, which puts its
+/// next try one delay further off.
+/// </summary>
 static TimeSpan UntilLastTry(Rig rig)
 {
     string? last = rig.Log.Last("trying again in ");
     var delay = last is not null
                 && TimeSpan.TryParse(last[(last.LastIndexOf("trying again in ", StringComparison.Ordinal) + 16)..].TrimEnd('.'), out var d)
         ? d
-        : TimeSpan.FromSeconds(30);
-    return delay + TimeSpan.FromSeconds(45);
+        : HeldFileRetries.Delays[0];
+    int at = HeldFileRetries.Delays.ToList().IndexOf(delay);
+    var next = at >= 0 && at + 1 < HeldFileRetries.Delays.Count ? HeldFileRetries.Delays[at + 1] : delay;
+    return next + TimeSpan.FromSeconds(45);
 }
 
 static async Task<bool> WaitUntil(Func<bool> condition, TimeSpan timeout)
