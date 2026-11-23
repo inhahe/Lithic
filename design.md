@@ -2683,28 +2683,42 @@ chunks do not cover it end to end is not restored (what they leave out would
 be zeros).
 
 **The in-app restore asks for its discs, and falls back to other copies**
-(`RestoreService.RestoreAsync`). Each file to restore is a target, restored in
-rounds: each round restores every target left from the copy it has now, disc by
-disc, the discs to be had without asking first (in a drive, by identity then
-label; a directory set's folder), then those asked for through the
-`DiscInsertRequest` the caller gives (`DiscNeeded`: the label, the identity, how
-many files, a file on it). A disc given that names another, or cannot be read,
-is asked for again, saying so (the same wrong one twice, and it is given up). A
-disc skipped, or not to be found, is not looked for again in that restore. A
-target whose copy is not had, or not right (unreadable, its hash differs), goes
-on to its next copy: another the set has of its content, by hash (any path's, a
-consolidation's, a replacement disc's, the original's; without a hash, its own
-version's at its path), the newest first, until it is restored or has none; a
-destination that fails (`RestoreDestinationException`) ends its tries, no other
-copy faring better. The errors are one line per disc not had, with the files it
-kept back, and one per file whose copies were found but not right. The app asks
-with `DiscInsertPrompt`: an `InsertDiscDialog` (modeless, owned as the blank-disc
-one is) that meanwhile looks for the disc every second or so in the optical
-drives (`DiscPrompting.Find`: its identity, or with none, the file the restore
-reads, or its label) and, with the simulated burner, on its shelf, whose
-sessions are folders of their own; it continues as soon as the disc is found,
-or takes a folder given (refusing one that holds another disc), Skip goes on
-without the disc, the window closed too, and Stop stops the restore.
+(`RestoreService.RestoreAsync`, run off the UI thread). An empty file is
+restored first, needing no disc (`EmptyContent`). Every other file to restore
+is a target, restored in rounds: each round restores every target left from
+the copy it has now, reading each disc once, for its whole files and its
+chunks of split files alike (`DiscWork`). A physical disc's sessions (one per
+backup appended to it, sharing its `PhysicalDiscId`) are one disc to the
+restore: read one after another, counted together, asked for once, by its
+first session's label (the only one it carries), and skipped once. The discs
+to be had without asking go first (in a drive, a directory set's folder, a
+root given earlier in the restore that still holds it and the file read off
+it), then those asked for through the `DiscInsertRequest` the caller gives
+(`DiscNeeded`: the label, the identity, how many files, a file on it); a disc
+holding only chunks of split files already given up is not asked for. Whether
+a drive or folder is the disc is one rule, `DiscIdentity.Holds`, the restore's
+and the prompt's alike: the identity file says, else the file read off it,
+else a drive's volume label. A disc given that names another, or cannot be
+read, is asked for again, saying so (the same wrong one twice, and it is given
+up). A disc skipped, or not to be found, is not looked for again in that
+restore. A target whose copy is not had, or not right (unreadable, its hash
+differs), goes on to its next copy: another the set has of its content, by
+hash, in any form but a file reference (plain, zipped, split; any path's, a
+consolidation's, a replacement disc's, the original's;
+`GetActiveCopiesByHashAsync`), without a hash its own version's at its path,
+the newest first, until it is restored or has none. A destination that fails
+ends its tries, no other copy faring better: everything done there (its folder
+made, a stale temporary file cleared, each write, flush and close through
+`DestinationStream`, the file put in place) fails as a
+`RestoreDestinationException`. The errors are one line per disc not had, with
+the files it kept back, and one per file whose copies were found but not
+right. The app asks with `DiscInsertPrompt`: an `InsertDiscDialog`, shown as
+the blank-disc one is (`ModelessPrompt`, which both use), that meanwhile looks
+for the disc every second or so in the optical drives
+(`DiscIdentity.MountedDiscs`) and, with the simulated burner, on its shelf,
+whose sessions are folders of their own; it continues as soon as the disc is
+found, or takes a folder given (refusing one that holds another disc), Skip
+goes on without the disc, the window closed too, and Stop stops the restore.
 `tools\disc_prompt_test` drives it. A run stages in a folder
 named by the set's identity and the disc number.
 

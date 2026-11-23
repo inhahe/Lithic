@@ -414,8 +414,12 @@ public class RestoreViewModel : ViewModelBase
                                $"({FormatBytes(p.BytesCompleted)}/{FormatBytes(p.TotalBytes)})";
             });
 
-            var result = await _restoreService.RestoreAsync(
-                filesToRestore, mapping, progress, _cts.Token, RequestDisc);
+            // Off the UI thread, as the selection's materialising is: the restore
+            // queries the catalog as it goes (each failed file's other copies),
+            // which would hold the window up. Its disc prompt shows on the UI thread.
+            var token = _cts.Token;
+            var result = await Task.Run(() => _restoreService.RestoreAsync(
+                filesToRestore, mapping, progress, token, RequestDisc), token);
 
             StatusText = result.Success
                 ? "Restore completed successfully."

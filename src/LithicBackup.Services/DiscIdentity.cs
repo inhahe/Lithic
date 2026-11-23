@@ -63,6 +63,65 @@ public static class DiscIdentity
         || ReadAt(root) is not { } named
         || string.Equals(named.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Null if the disc, or folder, at <paramref name="root"/> holds the disc
+    /// <paramref name="physicalDiscId"/> names (null: a disc burned before discs
+    /// carried an identity), labelled <paramref name="label"/>, else why not. Its
+    /// identity file names that disc. With none (a folder its files were copied
+    /// to without it, a simulated disc's later session, a disc burned before
+    /// discs carried one): it holds <paramref name="aFile"/>, a file the restore
+    /// reads off the disc, when one is named; else a drive's
+    /// <paramref name="volumeLabel"/> is the disc's label; a folder (no volume
+    /// label) with nothing to tell it by is taken for it.
+    /// </summary>
+    public static string? Holds(string? physicalDiscId, string label, string? aFile, string root, string? volumeLabel)
+    {
+        if (ReadAt(root) is { } named)
+            return string.Equals(named.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : $"{root} holds another disc, not {label} (every set's discs are numbered from Disc-001).";
+        if (aFile is not null)
+            return File.Exists(Path.Combine(root, aFile))
+                ? null
+                : $"{root} does not hold {label}'s files: there is no {aFile} in it.";
+        return volumeLabel is null || string.Equals(volumeLabel, label, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"{root} is not {label}.";
+    }
+
+    /// <summary>
+    /// The optical drives with a disc in, each its root and volume label (empty
+    /// for one that cannot be read: the disc may be told by its files all the
+    /// same); a drive that cannot be asked whether it holds a disc is passed over.
+    /// </summary>
+    public static List<(string Root, string Label)> MountedDiscs()
+    {
+        var mounted = new List<(string, string)>();
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (drive.DriveType != DriveType.CDRom || !drive.IsReady)
+                    continue;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+            string label;
+            try
+            {
+                label = drive.VolumeLabel;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                label = "";
+            }
+            mounted.Add((drive.RootDirectory.FullName, label));
+        }
+        return mounted;
+    }
+
     /// <summary>The set and disc an identity file's text names; null for no text, or text that is not one.</summary>
     public static (string Set, string Disc)? Parse(string? text)
     {

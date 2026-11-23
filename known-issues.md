@@ -1,5 +1,66 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## OPEN: every real disc is burned with the volume name DISCBURN (seen 2026-11-23)
+
+`Imapi2DiscBurner` sets `fsi.VolumeName = "DISCBURN"` for every burn;
+`BurnOptions` carries no label. Explorer shows every disc as DISCBURN, and
+every rule that tells a disc by its volume label never matches a real one:
+`DiscIdentity.Holds`' last resort (a disc with no identity file, and no file to
+look for), the restore's "the disc labelled Disc-002 in the drive is another
+disc", and Test Disc's label warning, which fires for every disc without an
+identity. Discs with an identity file are told by it and unaffected. The fix:
+burn each disc with its label (an appended session with its disc's first
+session's label, the one the disc carries), within what each file system
+allows a volume name, and compare labels as the file system stores them.
+
+## FIXED: the in-app restore asked for a multisession disc by labels it never carried, and fell back to no zipped or split copy (seen and fixed 2026-11-23)
+
+Found by the Opus review (max) of d0e517c..ebb359a, which made the in-app
+restore ask for its discs and fall back to other copies. It asked, counted
+and skipped per session record: a disc three backups were appended to was
+asked for as Disc-003, a label it never carried, and skipped as Disc-001 was
+asked for again as Disc-002 and Disc-003. A physical disc's sessions are now
+one disc to the restore, asked for once by its first session's label
+(an-in-app-restore-asks-for-a-multisession-disc-once-by-its-first-label).
+Its other copies were looked up with a query that serves the file-reference
+pool and leaves out zipped and split copies, so a set that zips its files
+never found one; the restore has its own, `GetActiveCopiesByHashAsync`
+(an-in-app-restore-takes-another-copy-zipped, -split).
+
+Also from that review:
+
+- A destination folder that could not be made, a stale part file that could
+  not be cleared, and a write that failed in a stream's closing flush (any file
+  under its 1 MiB buffer) counted as the copy's fault, so the restore went on
+  asking for the discs of other copies, each failing the same way. Everything
+  done at the destination goes through `RestoredFiles.PrepareDestination` and
+  `DestinationStream`, one place deciding what is the destination's
+  (an-in-app-restore-takes-another-copy-of-a-file). The flush is covered by
+  that wrapper's construction, not by a case: a full disk is not made here.
+- Empty files fell back through every empty file of the set, and asked for
+  discs to make them; they need none
+  (an-in-app-restore-makes-empty-files-without-their-disc).
+- A folder given for a disc was forgotten, and asked for again for the disc's
+  chunks, its other sessions and later rounds; it is kept for the restore
+  (an-in-app-restore-asks-once-for-a-disc-given-as-a-folder).
+- The whole files were read off every disc before the chunks were, so a disc
+  holding both was asked for twice, a swap each time; each disc is read once a
+  round (an-in-app-restore-reads-a-disc-once-for-its-files-and-chunks).
+- The prompt's look for the disc could read a disposed token's source once
+  answered, and end silently on an error other than a cancel; it looks through
+  `ModelessPrompt`, whose token lives until the look ends, and an error in a
+  look is logged and looked past.
+- The prompt and the restore had two rules for which disc a drive holds, and
+  three drive scans; there is one of each, in `DiscIdentity`. The prompt and
+  the blank-disc prompt share `ModelessPrompt`.
+- The restore's fallback lookups ran on the UI thread; the restore runs off it.
+
+Found while fixing it: a folder given for a disc was taken for every session
+of it, the simulated shelf keeping each session in a folder of its own; it is
+taken only when it holds the session's file (the multisession cases). A disc
+holding only chunks of a split file already given up was asked for
+(an-in-app-restore-asks-for-no-disc-for-chunks-of-a-file-given-up).
+
 ## FIXED: files restored in the app were dated the moment of the restore (seen and fixed 2026-11-23)
 
 Found by the Opus review (xhigh) of ed414c1..5662628, which made restores write

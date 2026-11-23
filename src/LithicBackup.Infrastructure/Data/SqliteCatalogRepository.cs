@@ -643,6 +643,9 @@ public class SqliteCatalogRepository : ICatalogRepository
     public Task<IReadOnlyList<FileRecord>> GetActiveRecordsByHashAsync(int backupSetId, string hash, CancellationToken ct = default)
         => GetSet(backupSetId).GetActiveRecordsByHashAsync(backupSetId, hash, ct);
 
+    public Task<IReadOnlyList<FileRecord>> GetActiveCopiesByHashAsync(int backupSetId, string hash, CancellationToken ct = default)
+        => GetSet(backupSetId).GetActiveCopiesByHashAsync(backupSetId, hash, ct);
+
     public Task<HashSet<long>> GetNeededContentCopiesAsync(
         int backupSetId, IReadOnlyCollection<long> candidateIds,
         IReadOnlyCollection<long>? keepableIds = null, CancellationToken ct = default)

@@ -6,17 +6,21 @@ using LithicBackup.Core.Models;
 namespace LithicBackup.Services;
 
 /// <summary>
-/// How a restore puts a file at its name, the catalog's restore and the
-/// catalog-free one alike: written beside it first, checked, and only then put
-/// there, so a failed or damaged copy never replaces what is at the
-/// destination, which may be the user's own file.
-/// </summary>
-/// <summary>
 /// Writing a restored file to its destination failed (full, gone, refused): the
 /// destination's doing, not the copy's, so no other copy would fare better.
 /// </summary>
 internal sealed class RestoreDestinationException(string message, Exception inner) : IOException(message, inner);
 
+/// <summary>
+/// How a restore puts a file at its name, the catalog's restore and the
+/// catalog-free one alike: written beside it first, checked, and only then put
+/// there, so a failed or damaged copy never replaces what is at the
+/// destination, which may be the user's own file. Everything done at the
+/// destination (its folder made, a stale temporary file cleared, every write,
+/// flush and close, the file put in place) fails, when it fails, with a
+/// <see cref="RestoreDestinationException"/>: told apart, once, from a copy
+/// that cannot be read.
+/// </summary>
 internal static class RestoredFiles
 {
     /// <summary>The suffix of a restore's temporary file, beside its file's name.</summary>
@@ -31,28 +35,52 @@ internal static class RestoredFiles
     /// hash of what it wrote), check it against <paramref name="hash"/>, and only
     /// then put it at <paramref name="destPath"/>, last written at
     /// <paramref name="lastWriteUtc"/> (see <see cref="MoveIntoPlaceIfRightAsync"/>).
-    /// A temporary file a killed restore left is written over.
     /// </summary>
     public static async Task RestoreVerifiedAsync(
         string destPath, string hash, DateTime? lastWriteUtc, Func<string, Task<string>> write, CancellationToken ct)
     {
-        string temp = TemporaryPath(destPath);
+        string temp = PrepareDestination(destPath);
         try
         {
-            try
-            {
-                DeleteTemporary(temp);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                throw new RestoreDestinationException(ex.Message, ex);
-            }
             string written = await write(temp);
             await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, lastWriteUtc, ct);
         }
         finally
         {
+            ClearTemporary(temp);
+        }
+    }
+
+    /// <summary>
+    /// Ready <paramref name="destPath"/>'s folder for a restored file, and clear
+    /// a temporary file a killed restore left beside it (read-only, as a copy
+    /// off a disc can be); returns the temporary file's path.
+    /// </summary>
+    public static string PrepareDestination(string destPath)
+    {
+        string temp = TemporaryPath(destPath);
+        try
+        {
+            if (Path.GetDirectoryName(destPath) is { Length: > 0 } folder)
+                Directory.CreateDirectory(folder);
             DeleteTemporary(temp);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new RestoreDestinationException(ex.Message, ex);
+        }
+        return temp;
+    }
+
+    /// <summary>Remove a restore's temporary file, if it can be: its file is restored or not whether or not it goes now.</summary>
+    public static void ClearTemporary(string temp)
+    {
+        try
+        {
+            DeleteTemporary(temp);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
@@ -101,15 +129,8 @@ internal static class RestoredFiles
         {
             throw new RestoreDestinationException(ex.Message, ex);
         }
-        // An earlier restore's damaged copy has no more use; the file is restored
-        // whether or not it can go now (open in an editor, say).
-        try
-        {
-            DeleteTemporary(destPath + DamagedSuffix);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-        }
+        // An earlier restore's damaged copy has no more use.
+        ClearTemporary(destPath + DamagedSuffix);
     }
 
     /// <summary>
@@ -201,16 +222,7 @@ internal static class RestoredFiles
     {
         using var hash = hashIt ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         var buffer = new byte[1 << 20];
-        FileStream dest;
-        try
-        {
-            dest = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length, useAsync: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            throw new RestoreDestinationException(ex.Message, ex);
-        }
-        await using (dest)
+        await using (var dest = DestinationStream.Open(temp, FileMode.CreateNew))
         {
             foreach (var open in sources)
             {
@@ -220,14 +232,7 @@ internal static class RestoredFiles
                 while ((read = await source.ReadAsync(buffer, ct)) > 0)
                 {
                     hash?.AppendData(buffer, 0, read);
-                    try
-                    {
-                        await dest.WriteAsync(buffer.AsMemory(0, read), ct);
-                    }
-                    catch (IOException ex)
-                    {
-                        throw new RestoreDestinationException(ex.Message, ex);
-                    }
+                    await dest.WriteAsync(buffer.AsMemory(0, read), ct);
                 }
             }
         }
@@ -253,4 +258,80 @@ internal static class RestoredFiles
                 ? OpenRead(blockPath)
                 : throw new FileNotFoundException($"Missing block in store: {blockHash}.blk", blockPath);
         })), ct);
+}
+
+/// <summary>
+/// A restored file being written at its destination: every failure of the
+/// file's (opened, written, sized, flushed, closed: a buffered write reaches the
+/// disc only at a flush or the close) is a <see cref="RestoreDestinationException"/>.
+/// </summary>
+internal sealed class DestinationStream : Stream
+{
+    private readonly FileStream _file;
+
+    private DestinationStream(FileStream file) => _file = file;
+
+    /// <summary>The file at <paramref name="path"/>, opened <paramref name="mode"/> to be written.</summary>
+    public static DestinationStream Open(string path, FileMode mode) =>
+        Do(() => new DestinationStream(new FileStream(
+            path, mode, FileAccess.Write, FileShare.Read, bufferSize: 1 << 20, useAsync: true)));
+
+    private static T Do<T>(Func<T> act)
+    {
+        try
+        {
+            return act();
+        }
+        catch (Exception ex) when (ex is (IOException or UnauthorizedAccessException) and not RestoreDestinationException)
+        {
+            throw new RestoreDestinationException(ex.Message, ex);
+        }
+    }
+
+    private static void Do(Action act) => Do(() => { act(); return 0; });
+
+    private static async Task DoAsync(Func<Task> act)
+    {
+        try
+        {
+            await act();
+        }
+        catch (Exception ex) when (ex is (IOException or UnauthorizedAccessException) and not RestoreDestinationException)
+        {
+            throw new RestoreDestinationException(ex.Message, ex);
+        }
+    }
+
+    public override bool CanRead => false;
+    public override bool CanSeek => true;
+    public override bool CanWrite => true;
+    public override long Length => _file.Length;
+    public override long Position { get => _file.Position; set => _file.Position = value; }
+
+    public override void Write(byte[] buffer, int offset, int count) => Do(() => _file.Write(buffer, offset, count));
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
+        await DoAsync(() => _file.WriteAsync(buffer, ct).AsTask());
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+        DoAsync(() => _file.WriteAsync(buffer, offset, count, ct));
+
+    public override void Flush() => Do(_file.Flush);
+    public override Task FlushAsync(CancellationToken ct) => DoAsync(() => _file.FlushAsync(ct));
+    public override long Seek(long offset, SeekOrigin origin) => _file.Seek(offset, origin);
+    public override void SetLength(long value) => Do(() => _file.SetLength(value));
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            Do(_file.Dispose);
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await DoAsync(() => _file.DisposeAsync().AsTask());
+        await base.DisposeAsync();
+    }
 }

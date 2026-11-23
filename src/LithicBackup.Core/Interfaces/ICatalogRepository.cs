@@ -384,6 +384,15 @@ public interface ICatalogRepository : IDiscRecordSink, IDisposable
     Task<IReadOnlyList<FileRecord>> GetActiveRecordsByHashAsync(int backupSetId, string hash, CancellationToken ct = default);
 
     /// <summary>
+    /// Every active (non-deleted) copy in a backup set of the content whose hash
+    /// is <paramref name="hash"/>, in whatever form it is stored (plain, zipped,
+    /// split, deduplicated; not a <c>.fileref</c>, which stores none), the newest
+    /// first: what a restore may take a file's content from when its own copy
+    /// cannot be had.
+    /// </summary>
+    Task<IReadOnlyList<FileRecord>> GetActiveCopiesByHashAsync(int backupSetId, string hash, CancellationToken ct = default);
+
+    /// <summary>
     /// Of the records in <paramref name="candidateIds"/>, which are about to be
     /// deleted together, the ones that must be kept because a <c>.fileref</c>
     /// still needs their bytes: a plain, hashed copy whose content is referenced

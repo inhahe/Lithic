@@ -339,16 +339,8 @@ public class TestDiscViewModel : ViewModelBase
     {
         var previousRoot = _selectedDrive?.Root;
         Drives.Clear();
-        foreach (var drive in DriveInfo.GetDrives())
-        {
-            if (drive.DriveType != DriveType.CDRom || !drive.IsReady)
-                continue;
-            string label;
-            try { label = drive.VolumeLabel; }
-            catch { label = ""; }
-            string root = drive.RootDirectory.FullName;
+        foreach (var (root, label) in DiscIdentity.MountedDiscs())
             Drives.Add(new OpticalDriveOption(root, label, DiscIdentity.ReadAt(root)?.Disc));
-        }
 
         // Preserve the prior pick if still present, else auto-detect by label.
         if (previousRoot is not null)

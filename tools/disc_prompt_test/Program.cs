@@ -133,16 +133,16 @@ internal static class Program
             string other = Disc(null, 0, "bbbb", Path.Combine(root, "other"), File1);
             string copied = Disc(null, 0, null, Path.Combine(root, "copied"), File1);
             string empty = Disc(null, 0, null, Path.Combine(root, "empty"));
-            Check(DiscPrompting.Holds(needed, right, label: null) is null, "a disc whose identity names it holds it");
-            Check(DiscPrompting.Holds(needed, other, label: null)?.Contains("another disc") == true,
+            Check(DiscPrompting.Holds(needed, right, volumeLabel: null) is null, "a disc whose identity names it holds it");
+            Check(DiscPrompting.Holds(needed, other, volumeLabel: null)?.Contains("another disc") == true,
                 "one whose identity names another does not, and says so");
-            Check(DiscPrompting.Holds(needed, copied, label: null) is null,
+            Check(DiscPrompting.Holds(needed, copied, volumeLabel: null) is null,
                 "a folder without an identity that holds the file the restore reads does");
-            Check(DiscPrompting.Holds(needed, empty, label: null)?.Contains(File1) == true,
+            Check(DiscPrompting.Holds(needed, empty, volumeLabel: null)?.Contains(File1) == true,
                 "one that does not hold it does not, and says which file it lacks");
             var unnamed = needed with { PhysicalDiscId = null, AFile = null };
-            Check(DiscPrompting.Holds(unnamed, empty, label: "Disc-002") is null
-                  && DiscPrompting.Holds(unnamed, empty, label: "Disc-003") is not null,
+            Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "Disc-002") is null
+                  && DiscPrompting.Holds(unnamed, empty, volumeLabel: "Disc-003") is not null,
                 "a disc from before discs carried an identity, with no file to name, by its label");
         }
 

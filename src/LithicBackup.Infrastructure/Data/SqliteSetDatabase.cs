@@ -1951,6 +1951,31 @@ internal sealed class SqliteSetDatabase : IDisposable
         return list;
     }
 
+    /// <summary>See <see cref="ICatalogRepository.GetActiveCopiesByHashAsync"/>.</summary>
+    public async Task<IReadOnlyList<FileRecord>> GetActiveCopiesByHashAsync(int backupSetId, string hash, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var _ = await LockAsync(ct).ConfigureAwait(false);
+
+        using var cmd = _connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT f.* FROM Files f
+            INNER JOIN Discs d ON f.DiscId = d.Id
+            WHERE d.BackupSetId = $setId
+              AND f.Hash = $hash
+              AND f.IsDeleted = 0
+              AND f.IsFileRef = 0
+            ORDER BY f.Id DESC
+            """;
+        cmd.Parameters.AddWithValue("$setId", backupSetId);
+        cmd.Parameters.AddWithValue("$hash", hash);
+
+        var list = new List<FileRecord>();
+        foreach (var r in Rows(cmd, ct))
+            list.Add(ReadFile(r));
+        return list;
+    }
+
     /// <summary>See <see cref="ICatalogRepository.GetUnhashedPossibleAnchorsAsync"/>.</summary>
     public async Task<IReadOnlyList<(long Id, string DiscPath)>> GetUnhashedPossibleAnchorsAsync(
         IReadOnlyCollection<long>? among, CancellationToken ct = default)
