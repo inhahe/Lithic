@@ -2597,6 +2597,66 @@ issued on the calling thread; the manifest describing the pre-pass's read; the
 plain copy recording the earlier read's hash; the pre-pass swallowing a
 let-go.
 
+## A disc set: blank discs, consolidation, and the versions re-burns record
+
+**A disc that must be fresh is asked for.** The plan fills each disc, so every
+disc after a run's first must be a blank one; so must each disc of a
+consolidation, the retry of a disc abandoned part-written (it over-reported its
+capacity), and the disc a Test Disc replacement or repair burns (the drive
+holds the disc just tested). `BackupOrchestrator.EnsureBlankDiscAsync` waits
+until the drive holds a blank disc, asking the user through a
+`BlankDiscRequest` (the app's is `BlankDiscPrompt`, a message box) while it
+doesn't, until they cancel. A run's first disc is still decided by
+`DiscSessionStrategy`: appended to a multisession disc, a full rewritable one
+erased, or a blank one written. Nothing asked for the next disc before: on a
+drive, a run's second disc was burned onto whatever the first left there.
+Without a callback, a backup keeps that behaviour, and the others fail with
+the reason. The simulated burner models the swap (`InsertBlankDisc`): the
+sessions on the disc in its drive apart from the numbered discs on its shelf.
+
+**Consolidation** (`PlanConsolidationAsync`, `ConsolidateAsync`). A disc set's
+discs in use (`GetIncrementalDiscCountAsync`: written, neither bad nor retired;
+each session of a multisession disc counts, the catalog having no notion of the
+physical disc) grow with each backup. Past the set's `MaxIncrementalDiscs`, the
+app offers to consolidate after a clean disc backup, when that would leave
+fewer discs in use, in the backup's own panel; "Consolidate Discs..." in the
+set's menu does it at any time.
+
+- It re-burns the latest version of every file whose source still holds it,
+  from the source: chosen by size and time (`ToMove`; nothing is read to plan),
+  then confirmed by the copy's hash as it is staged. A file changed or gone
+  since its backup stays on its disc (`Staying`), and so does one whose copy
+  turns out not to be its version, or that changes between the plan and the
+  burn.
+- It is the main burn, `ExecuteAsync`, in a consolidating mode
+  (`BackupPlan.Consolidating`): zipping, splitting and the catalog on the disc
+  come with it; discs are fresh and closed; each copy keeps its version number,
+  hash and backup time; a changed file is left out, never re-queued as it now
+  is; and the set's last-backup time is not touched.
+- Both copies of a moved version stay recorded; restore takes the newest record
+  of the highest version, the fresh disc's.
+- Then each disc in use that holds no file's latest version (record or split
+  chunk) is retired, `Superseded`. The result says how many older versions the
+  retired discs still hold: restorable only while they are kept.
+- Chosen (2026-11-23) over consolidating from the old discs themselves, each
+  inserted in turn, and over a hybrid of the two: no disc swapping, at the
+  price of a changed file's latest version staying where it is until a later
+  consolidation finds it older.
+
+**A re-burn records the version it holds.** Test Disc's replacement of a bad
+disc, and its repair of the files that failed, copy each file from its source.
+A copy that still hashes to the original's version is recorded as that version,
+with its backup time; one that hashes to the path's latest version, as that;
+anything else as a new version after the latest (`ReburnedVersion`). Recorded
+under the original's number whatever it held, a changed file's copy stood for
+content it isn't; a repair's adding one collided with any version backed up
+since.
+
+`tools\disc_test_harness` covers them: multi-disc-backup-asks-for-each-later-disc,
+consolidation-moves-unchanged-latest-versions, -leaves-a-copy-that-is-not-its-version,
+-leaves-a-file-changed-after-planning, -stops-when-no-blank-disc-is-given,
+replace-disc-records-the-versions-it-holds, and replace-disc-files-repair.
+
 ## Threading rules that bite
 
 * **Nothing on the UI thread may do I/O at startup.** `App.OnStartup` constructs

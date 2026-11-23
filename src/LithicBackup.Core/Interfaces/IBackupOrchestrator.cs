@@ -7,6 +7,15 @@ public delegate Task<FailureDecision> FailureCallback(
     string filePath, string error, BackupErrorCategory category);
 
 /// <summary>
+/// Ask the user to put a blank disc in the drive, for the disc numbered
+/// <paramref name="discNumber"/> of a run that needs about
+/// <paramref name="discsInRun"/>; <paramref name="reason"/> says what the drive
+/// holds now. Completes once the user says the disc is in (the burner looks
+/// again), or with false when the user cancels the run.
+/// </summary>
+public delegate Task<bool> BlankDiscRequest(int discNumber, int discsInRun, string reason);
+
+/// <summary>
 /// Invoked at a backup's periodic commit boundary — the only moment during a
 /// long run when the catalog is fully committed and no transaction, per-set gate
 /// or cross-process write lock is held. Lets a caller interleave its own catalog
@@ -61,36 +70,54 @@ public interface IBackupOrchestrator
         CancellationToken ct = default);
 
     /// <summary>
-    /// Execute the backup plan with a per-file failure callback.
+    /// Execute the backup plan with a per-file failure callback, and
+    /// <paramref name="requestBlankDisc"/> to ask for each disc after the run's
+    /// first (each is a fresh one: the plan filled the one before); without it,
+    /// whatever disc is in the drive is written.
     /// </summary>
     Task<BackupResult> ExecuteAsync(
         BackupPlan plan,
         IProgress<BackupProgress>? progress = null,
         FailureCallback? onFailure = null,
+        BlankDiscRequest? requestBlankDisc = null,
         CancellationToken ct = default);
 
     /// <summary>
-    /// Consolidate incremental discs when the limit is exceeded:
-    /// re-burn data onto fewer discs.
+    /// Work out what consolidating the set <paramref name="job"/> is for would do,
+    /// burning with its disc settings: which files' latest versions can be
+    /// re-burned from their sources (those unchanged since they were backed up),
+    /// which stay where they are and why, and how many fresh discs it takes.
+    /// Reads no file's content.
     /// </summary>
-    Task ConsolidateAsync(int backupSetId, CancellationToken ct = default);
+    Task<ConsolidationPlan> PlanConsolidationAsync(BackupJob job, CancellationToken ct = default);
 
     /// <summary>
-    /// Consolidate incremental discs with progress reporting.
+    /// Consolidate as <paramref name="plan"/> says: re-burn the latest version of
+    /// every file whose source still holds it onto fresh discs, each keeping its
+    /// version, and retire the discs no longer needed for any file's latest
+    /// version. A file whose copy turns out not to be its recorded version stays
+    /// on its disc. Asks for a blank disc before each (<paramref name="requestBlankDisc"/>).
     /// </summary>
-    Task ConsolidateAsync(int backupSetId, IProgress<BackupProgress>? progress, CancellationToken ct = default);
-
-    /// <summary>
-    /// Replace a bad disc: stage its files and burn them to a new disc.
-    /// </summary>
-    Task ReplaceDiscAsync(int badDiscId, string recorderId, CancellationToken ct = default);
+    Task<ConsolidationResult> ConsolidateAsync(
+        ConsolidationPlan plan,
+        IProgress<BackupProgress>? progress = null,
+        FailureCallback? onFailure = null,
+        BlankDiscRequest? requestBlankDisc = null,
+        CancellationToken ct = default);
 
     /// <summary>
     /// Replace a bad disc with progress reporting: mark it bad, re-stage every
-    /// file it held from the live source, burn a fresh disc, and record the new
-    /// disc + files in the catalog.
+    /// file it held from the live source, burn a fresh disc (asking for a blank
+    /// one: <paramref name="requestBlankDisc"/>), and record the new disc + files
+    /// in the catalog. A file whose source no longer holds the version the bad
+    /// disc had is recorded as the version it now is.
     /// </summary>
-    Task ReplaceDiscAsync(int badDiscId, string recorderId, IProgress<BackupProgress>? progress, CancellationToken ct = default);
+    Task ReplaceDiscAsync(
+        int badDiscId,
+        string recorderId,
+        IProgress<BackupProgress>? progress = null,
+        BlankDiscRequest? requestBlankDisc = null,
+        CancellationToken ct = default);
 
     /// <summary>
     /// Re-burn only the given file records (identified by catalog id) from one
@@ -106,6 +133,7 @@ public interface IBackupOrchestrator
         IReadOnlyCollection<long> fileRecordIds,
         string recorderId,
         IProgress<BackupProgress>? progress = null,
+        BlankDiscRequest? requestBlankDisc = null,
         CancellationToken ct = default);
 }
 
@@ -117,6 +145,60 @@ public class BackupPlan
     public IReadOnlyList<DiscAllocation> DiscAllocations { get; init; } = [];
     public int TotalDiscsRequired { get; init; }
     public long TotalBytes { get; init; }
+
+    /// <summary>
+    /// Set for a consolidation: the recorded versions the plan re-burns, by
+    /// source path. Each keeps its version number, its hash and when it was
+    /// backed up; a file whose copy does not hash to its record, or that has
+    /// changed or gone since, is left out rather than taken as it now is; and
+    /// every disc is a fresh, closed one, never an append to a disc of the set.
+    /// </summary>
+    public IReadOnlyDictionary<string, FileRecord>? Consolidating { get; init; }
+}
+
+/// <summary>What consolidating a set would do (<see cref="IBackupOrchestrator.PlanConsolidationAsync"/>).</summary>
+public sealed class ConsolidationPlan
+{
+    public required int BackupSetId { get; init; }
+
+    /// <summary>The burn that re-burns the files to move (<see cref="BackupPlan.Consolidating"/>).</summary>
+    public required BackupPlan Burn { get; init; }
+
+    /// <summary>The latest recorded versions whose sources still hold them (by size and time), to move.</summary>
+    public required IReadOnlyList<FileRecord> ToMove { get; init; }
+
+    /// <summary>The latest recorded versions that stay on their discs, each with why.</summary>
+    public required IReadOnlyList<(FileRecord Record, string Why)> Staying { get; init; }
+
+    /// <summary>The set's discs in use now (<see cref="ICatalogRepository.GetIncrementalDiscCountAsync"/>).</summary>
+    public required int DiscsInUse { get; init; }
+
+    /// <summary>Fresh discs the files to move take.</summary>
+    public int DiscsNeeded => Burn.TotalDiscsRequired;
+
+    /// <summary>Whether consolidating would leave the set fewer discs in use than it has.</summary>
+    public bool Worthwhile { get; init; }
+}
+
+/// <summary>What a consolidation did.</summary>
+public sealed class ConsolidationResult
+{
+    public required BackupResult Burn { get; init; }
+
+    /// <summary>Files whose latest version now has a copy on the fresh discs.</summary>
+    public required int FilesMoved { get; init; }
+
+    /// <summary>Files planned to move that stayed: changed or gone by the time they were read, or failed.</summary>
+    public required int FilesLeft { get; init; }
+
+    /// <summary>The discs retired: no longer holding the latest version of any file.</summary>
+    public required IReadOnlyList<DiscRecord> Retired { get; init; }
+
+    /// <summary>Older versions the retired discs still hold, restorable only while those discs are kept.</summary>
+    public required int OlderVersionsOnRetired { get; init; }
+
+    /// <summary>The set's discs in use afterwards.</summary>
+    public required int DiscsInUse { get; init; }
 }
 
 /// <summary>Result of executing a backup plan.</summary>

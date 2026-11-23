@@ -98,6 +98,18 @@ public class SimulatedDiscBurner : IDiscBurner
     private readonly Dictionary<string, RecorderState> _recorders = new();
 
     /// <summary>
+    /// Take the disc out of <paramref name="recorderId"/>'s drive and put a blank
+    /// one in, as a user asked for one does. What was burned stays on the shelf,
+    /// at its disc number; the next burn is the next number, on the blank disc.
+    /// </summary>
+    public void InsertBlankDisc(string recorderId)
+    {
+        var state = GetRecorderState(recorderId);
+        state.SessionCount = 0;
+        state.BytesUsed = 0;
+    }
+
+    /// <summary>
     /// Get the disc root path for a given recorder and disc number.
     /// Useful for the restore <c>DiscInsertCallback</c> to locate simulated discs.
     /// </summary>
@@ -175,12 +187,12 @@ public class SimulatedDiscBurner : IDiscBurner
             totalBytes = 1; // avoid division by zero
 
         // Prepare the shelf directory for this disc. Clear any leftover content
-        // first: SessionCount only advances after a *successful* burn, so this
+        // first: DiscsBurned only advances after a *successful* burn, so this
         // directory is non-empty only when a previous attempt at this same disc
         // failed mid-write (e.g. the media over-reported its capacity). A real
         // retry uses a fresh blank disc, so the abandoned partial content must not
         // linger on the shelf.
-        int discNumber = state.SessionCount + 1;
+        int discNumber = state.DiscsBurned + 1;
         string discDir = GetDiscPath(recorderId, discNumber);
         if (Directory.Exists(discDir))
             Directory.Delete(discDir, true);
@@ -368,6 +380,7 @@ public class SimulatedDiscBurner : IDiscBurner
         await Task.Delay(500, ct);
 
         state.SessionCount++;
+        state.DiscsBurned++;
         state.BytesUsed += totalBytes;
     }
 
@@ -385,6 +398,7 @@ public class SimulatedDiscBurner : IDiscBurner
         await Task.Delay(fullErase ? 3000 : 1000, ct);
         var state = GetRecorderState(recorderId);
         state.SessionCount = 0;
+        state.DiscsBurned = 0;
         state.BytesUsed = 0;
     }
 
@@ -426,8 +440,15 @@ public class SimulatedDiscBurner : IDiscBurner
 
     private class RecorderState
     {
+        /// <summary>Sessions on the disc in the drive now, and the bytes they hold.</summary>
         public int SessionCount { get; set; }
         public long BytesUsed { get; set; }
+
+        /// <summary>
+        /// Burns so far, each a numbered disc on the shelf (see GetDiscPath),
+        /// whatever disc in the drive took it.
+        /// </summary>
+        public int DiscsBurned { get; set; }
     }
 
     /// <summary>Manifest written to each virtual disc for inspection.</summary>

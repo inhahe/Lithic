@@ -619,8 +619,13 @@ internal sealed class SqliteSetDatabase : IDisposable
         using var _ = await LockAsync(ct).ConfigureAwait(false);
 
         using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM Discs WHERE BackupSetId = $setId";
+        cmd.CommandText = """
+            SELECT COUNT(*) FROM Discs
+            WHERE BackupSetId = $setId AND IsBad = 0 AND Status IN ($completed, $partly)
+            """;
         cmd.Parameters.AddWithValue("$setId", backupSetId);
+        cmd.Parameters.AddWithValue("$completed", (int)BurnSessionStatus.Completed);
+        cmd.Parameters.AddWithValue("$partly", (int)BurnSessionStatus.PartiallyCompleted);
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 

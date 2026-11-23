@@ -153,15 +153,22 @@ public class BackupOrchestrator : IBackupOrchestrator
         IProgress<BackupProgress>? progress = null,
         CancellationToken ct = default)
     {
-        return ExecuteAsync(plan, progress, onFailure: null, ct);
+        return ExecuteAsync(plan, progress, onFailure: null, requestBlankDisc: null, ct);
     }
 
     public async Task<BackupResult> ExecuteAsync(
         BackupPlan plan,
         IProgress<BackupProgress>? progress = null,
         FailureCallback? onFailure = null,
+        BlankDiscRequest? requestBlankDisc = null,
         CancellationToken ct = default)
     {
+        // A consolidation: the recorded versions it re-burns, by path. See
+        // BackupPlan.Consolidating for how it differs from a backup.
+        var consolidating = plan.Consolidating;
+        DateTime BackedUpUtcOf(string path) =>
+            consolidating?.GetValueOrDefault(path)?.BackedUpUtc ?? DateTime.UtcNow;
+
         var recorderIds = _burner.GetRecorderIds();
         if (recorderIds.Count == 0)
             return Fail("No disc recorder detected.");
@@ -241,6 +248,9 @@ public class BackupOrchestrator : IBackupOrchestrator
         // the observed real capacity so the packer can't over-fill again.
         long? capacityCap = null;
 
+        // Set when a disc was abandoned part-written: its retry needs a blank one.
+        bool abandonedDisc = false;
+
         // Capacity of the most recently opened disc, reused for any discs the loop
         // must open beyond the planned allocations (to finish a spanning file or
         // place overflow). The bin-packer guarantees TotalBytes+FreeBytes == the
@@ -296,7 +306,22 @@ public class BackupOrchestrator : IBackupOrchestrator
             BurnFailureAction? discSkip = null;
 
             // --- Disc session strategy: decide write/append/erase ---
-            var sessionDecision = await _sessionStrategy.DecideAsync(recorderId, backupSetId, ct);
+            // A consolidation writes fresh discs only, never appending to or erasing
+            // one of the set's; and a disc after the run's first, or after one
+            // abandoned part-written, is a fresh one, the one in the drive being
+            // full. Each waits for a blank disc.
+            SessionDecision sessionDecision;
+            if (consolidating is not null || ((discIndex > 0 || abandonedDisc) && requestBlankDisc is not null))
+            {
+                await EnsureBlankDiscAsync(
+                    recorderId, discIndex + 1, Math.Max(allocations.Count, discIndex + 1), requestBlankDisc, ct);
+                sessionDecision = new SessionDecision { Action = SessionAction.WriteNewDisc, Reason = "A blank disc." };
+            }
+            else
+            {
+                sessionDecision = await _sessionStrategy.DecideAsync(recorderId, backupSetId, ct);
+            }
+            abandonedDisc = false;
             if (sessionDecision.Action == SessionAction.EraseAndRewrite)
             {
                 await _burner.EraseAsync(recorderId, fullErase: false, ct);
@@ -347,6 +372,15 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // LiveBurnCoordinator to draw replacements from.
                 var pendingQueue = new Queue<ScannedFile>();
 
+                // A file found changed since it was planned: a backup takes it as it
+                // now is, on a later disc; a consolidation leaves it on its disc,
+                // since what it re-burns is the version recorded.
+                void Requeue(ScannedFile now)
+                {
+                    if (consolidating is null)
+                        pendingQueue.Enqueue(now);
+                }
+
                 // Include any files re-queued from a previous disc (changed
                 // during staging).
                 foreach (var rq in reQueuedFiles)
@@ -382,13 +416,15 @@ public class BackupOrchestrator : IBackupOrchestrator
                         var currentInfo = new FileInfo(file.FullPath);
                         if (!currentInfo.Exists)
                         {
-                            failedFiles.Add(new FailedFile
-                            {
-                                Path = file.FullPath,
-                                Error = "File no longer exists.",
-                                ActionTaken = BurnFailureAction.Skip,
-                                Category = BackupErrorCategory.NotFound,
-                            });
+                            // (Gone, a consolidated file just stays on its disc.)
+                            if (consolidating is null)
+                                failedFiles.Add(new FailedFile
+                                {
+                                    Path = file.FullPath,
+                                    Error = "File no longer exists.",
+                                    ActionTaken = BurnFailureAction.Skip,
+                                    Category = BackupErrorCategory.NotFound,
+                                });
                             // Try to fill gap with a pending file.
                             TryFillGapFromPending(filesToProcess, pendingQueue,
                                 discCapacity - stagedFiles.Sum(sf => sf.StagedSizeBytes));
@@ -399,7 +435,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             currentInfo.LastWriteTimeUtc != file.LastWriteUtc)
                         {
                             // File changed — re-enqueue with updated metadata.
-                            pendingQueue.Enqueue(new ScannedFile
+                            Requeue(new ScannedFile
                             {
                                 FullPath = file.FullPath,
                                 SizeBytes = currentInfo.Length,
@@ -474,6 +510,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                             // later discs) is byte-consistent, then write as many
                             // chunks as fit here and carry the remainder forward.
                             var newCarry = await BeginSplitAsync(file, spillDirs, ct);
+                            if (consolidating is not null
+                                && !string.Equals(newCarry.Ctx.Hash, consolidating[file.FullPath].Hash,
+                                    StringComparison.OrdinalIgnoreCase))
+                                continue;   // not the version recorded: it stays on its discs
                             carry = await PlaceSplitChunksAsync(
                                 newCarry, stagedFiles, stagingDir, discCapacity, ct);
                             continue;
@@ -521,9 +561,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                     // distinct path, so both problems disappear. versionInfo still
                     // holds the pre-run max here (it's mutated only at record time),
                     // so this matches the version assigned when the record is written.
-                    int fileVersion = versionInfo.TryGetValue(file.FullPath, out var fvi)
-                        ? fvi.MaxVersion + 1
+                    // A consolidation keeps the version it re-burns.
+                    int fileVersion = consolidating is not null ? consolidating[file.FullPath].Version
+                        : versionInfo.TryGetValue(file.FullPath, out var fvi) ? fvi.MaxVersion + 1
                         : 1;
+                    int stagedBefore = stagedFiles.Count;
 
                     bool retrying = true;
 
@@ -573,7 +615,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 if (lockedSize != file.SizeBytes || lockedSize > remainingSpace)
                                 {
                                     lockStream.Dispose();
-                                    pendingQueue.Enqueue(new ScannedFile
+                                    Requeue(new ScannedFile
                                     {
                                         FullPath = file.FullPath,
                                         SizeBytes = lockedSize,
@@ -646,7 +688,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     // on this disc. Don't stage a stale/oversized copy
                                     // — re-queue it as it now is for a later disc and
                                     // try to fill the gap it leaves.
-                                    pendingQueue.Enqueue(new ScannedFile
+                                    Requeue(new ScannedFile
                                     {
                                         FullPath = file.FullPath,
                                         SizeBytes = held.Size,
@@ -831,6 +873,18 @@ public class BackupOrchestrator : IBackupOrchestrator
                             }
                         }
                     }
+
+                    // A consolidation re-burns a recorded version: a copy that is not
+                    // it (changed under the same size and time) is left out, and the
+                    // file stays on its disc.
+                    if (consolidating is not null && stagedFiles.Count > stagedBefore
+                        && stagedFiles[^1] is { Split: null } justStaged
+                        && !string.Equals(justStaged.Hash, consolidating[file.FullPath].Hash,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        stagedFiles.RemoveAt(stagedFiles.Count - 1);
+                        Unstage(justStaged, heldLocks, stagingDir);
+                    }
                 }
 
                 // --- Live coordinator post-staging check ---
@@ -854,22 +908,12 @@ public class BackupOrchestrator : IBackupOrchestrator
                             {
                                 var stale = stagedFiles[j];
                                 stagedFiles.RemoveAt(j);
+                                Unstage(stale, heldLocks, stagingDir);
 
-                                // Release the in-place read lock (if any) so the file
-                                // isn't held open after we drop it from this disc.
-                                if (stale.HeldLock is not null)
-                                {
-                                    heldLocks.Remove(stale.HeldLock);
-                                    try { stale.HeldLock.Dispose(); } catch { /* best effort */ }
-                                }
-
-                                // Clean up the stale staged file from disk (no-op for
-                                // in-place files, which were never copied to staging).
-                                string stalePath = Path.Combine(stagingDir, stale.StagedPath);
-                                try { if (File.Exists(stalePath)) File.Delete(stalePath); }
-                                catch { /* best effort */ }
-
-                                // Re-queue with fresh metadata for a later disc.
+                                // Re-queue with fresh metadata for a later disc (not
+                                // in a consolidation: see Requeue).
+                                if (consolidating is not null)
+                                    continue;
                                 try
                                 {
                                     var freshInfo = new FileInfo(stale.Source.FullPath);
@@ -932,7 +976,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 var burnOptions = new BurnOptions
                 {
                     FilesystemType = filesystemType,
-                    Multisession = true,
+                    // A consolidated disc is closed: nothing is appended to it.
+                    Multisession = consolidating is null,
                     VerifyAfterBurn = plan.Job.VerifyAfterBurn,
                 };
 
@@ -1017,6 +1062,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                         BytesTotalAll = plan.TotalBytes,
                     });
 
+                    abandonedDisc = true;
                     continue; // retry this disc slot with the smaller allocation
                 }
 
@@ -1067,9 +1113,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                         var sc = staged.Split;
                         if (sc.FileRecordId < 0)
                         {
-                            int splitVersion = 1;
-                            if (versionInfo.TryGetValue(sc.Source.FullPath, out var svi))
-                                splitVersion = svi.MaxVersion + 1;
+                            int splitVersion = consolidating is not null
+                                ? consolidating[sc.Source.FullPath].Version
+                                : versionInfo.TryGetValue(sc.Source.FullPath, out var svi) ? svi.MaxVersion + 1
+                                : 1;
                             // Use the snapshot's actual size (== sum of chunk
                             // lengths), not the planned scan size, so the record's
                             // SizeBytes matches the bytes actually written even if the
@@ -1088,7 +1135,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 IsSplit = true,
                                 Version = splitVersion,
                                 SourceLastWriteUtc = sc.Source.LastWriteUtc,
-                                BackedUpUtc = DateTime.UtcNow,
+                                BackedUpUtc = BackedUpUtcOf(sc.Source.FullPath),
                             }, ct);
                             sc.FileRecordId = splitRecord.Id;
                         }
@@ -1122,7 +1169,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                         IsSplit = staged.IsSplit,
                         Version = version,
                         SourceLastWriteUtc = staged.Source.LastWriteUtc,
-                        BackedUpUtc = DateTime.UtcNow,
+                        BackedUpUtc = BackedUpUtcOf(staged.Source.FullPath),
                     }, ct);
                 }
 
@@ -1159,8 +1206,9 @@ public class BackupOrchestrator : IBackupOrchestrator
             }
         }
 
-        // Update the backup set's last backup timestamp.
-        var backupSet = await _catalog.GetBackupSetAsync(backupSetId, ct);
+        // Update the backup set's last backup timestamp (not for a consolidation,
+        // which backs up nothing new).
+        var backupSet = consolidating is null ? await _catalog.GetBackupSetAsync(backupSetId, ct) : null;
         if (backupSet is not null)
         {
             backupSet.LastBackupUtc = DateTime.UtcNow;
@@ -1177,212 +1225,213 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     // -------------------------------------------------------------------
-    // ConsolidateAsync
+    // Consolidation
     // -------------------------------------------------------------------
 
-    public Task ConsolidateAsync(int backupSetId, CancellationToken ct = default)
+    public async Task<ConsolidationPlan> PlanConsolidationAsync(BackupJob job, CancellationToken ct = default)
     {
-        return ConsolidateAsync(backupSetId, progress: null, ct);
-    }
-
-    public async Task ConsolidateAsync(int backupSetId, IProgress<BackupProgress>? progress, CancellationToken ct = default)
-    {
+        int backupSetId = job.BackupSetId
+            ?? throw new ArgumentException("A consolidation is of an existing backup set.", nameof(job));
         var set = await _catalog.GetBackupSetAsync(backupSetId, ct)
             ?? throw new InvalidOperationException($"Backup set {backupSetId} not found.");
+        var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
 
-        int discCount = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct);
-
-        if (discCount <= set.MaxIncrementalDiscs)
-            return; // No consolidation needed.
-
-        // 1. Get all discs in the set.
-        var oldDiscs = await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct);
-
-        // 2. Get all files across all discs -- latest version of each source path only.
-        var allFiles = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
-        var latestByPath = allFiles
-            .Where(f => !f.IsDeleted)
-            .GroupBy(f => f.SourcePath)
-            .Select(g => g.OrderByDescending(f => f.Version).First())
-            .ToList();
-
-        if (latestByPath.Count == 0)
-            return;
-
-        // 3. Re-plan: bin-pack those files onto fresh discs.
-        var scannedFiles = latestByPath
-            .Select(fr => new ScannedFile
-            {
-                FullPath = fr.SourcePath,
-                SizeBytes = fr.SizeBytes,
-                LastWriteUtc = fr.SourceLastWriteUtc,
-            })
-            .ToList();
-
-        var recorderIds = _burner.GetRecorderIds();
-        if (recorderIds.Count == 0)
-            throw new InvalidOperationException("No disc recorder detected for consolidation.");
-
-        string recorderId = recorderIds[0];
-        long discCapacity = set.CapacityOverrideBytes
-            ?? (await _burner.GetMediaInfoAsync(recorderId, ct)).TotalCapacityBytes;
-
-        var allocations = _packer.Pack(scannedFiles, discCapacity);
-
-        long totalBytes = scannedFiles.Sum(f => f.SizeBytes);
-        long totalBytesWritten = 0;
-
-        // 4. Burn each fresh disc.
-        for (int i = 0; i < allocations.Count; i++)
+        // What restore would read of each file, its source holding it still (by
+        // size and time; the copy's hash decides, as it is staged) or not.
+        var toMove = new List<FileRecord>();
+        var staying = new List<(FileRecord Record, string Why)>();
+        foreach (var record in LatestActiveRecords(files))
         {
             ct.ThrowIfCancellationRequested();
+            var info = new FileInfo(record.SourcePath);
+            if (!info.Exists)
+                staying.Add((record, "gone from its source"));
+            else if (info.Length != record.SizeBytes || info.LastWriteTimeUtc != record.SourceLastWriteUtc)
+                staying.Add((record, "changed since it was backed up"));
+            else
+                toMove.Add(record);
+        }
 
-            var allocation = allocations[i];
-            int discSequence = i + 1;
+        // Fresh discs: of the set's capacity, or else the full capacity of the
+        // kind of disc in the drive (its free space is no measure: it may be one
+        // of the set's own).
+        long capacity = job.CapacityOverrideBytes ?? set.CapacityOverrideBytes ?? await FreshDiscCapacityAsync(ct);
+        var scanned = toMove.Select(r => new ScannedFile
+        {
+            FullPath = r.SourcePath,
+            SizeBytes = r.SizeBytes,
+            LastWriteUtc = r.SourceLastWriteUtc,
+        }).ToList();
+        var allocations = _packer.Pack(scanned, capacity);
+        // A file bigger than a disc is packed alone, and split across as many.
+        int discsNeeded = allocations.Sum(a => (int)Math.Max(1, (a.TotalBytes + capacity - 1) / capacity));
 
-            progress?.Report(new BackupProgress
+        int inUse = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct);
+        var stayingOn = await DiscsHoldingAsync(staying.Select(s => s.Record), ct);
+        int keptInUse = (await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct))
+            .Count(d => InUse(d) && stayingOn.Contains(d.Id));
+
+        return new ConsolidationPlan
+        {
+            BackupSetId = backupSetId,
+            Burn = new BackupPlan
             {
-                CurrentDisc = discSequence,
-                TotalDiscs = allocations.Count,
-                CurrentFile = "Staging files for consolidation...",
-                BytesWrittenTotal = totalBytesWritten,
-                BytesTotalAll = totalBytes,
-                OverallPercentage = totalBytes > 0
-                    ? (double)totalBytesWritten / totalBytes * 100
-                    : 0,
-            });
+                Job = job,
+                Diff = new BackupDiff { ChangedFiles = scanned },
+                DiscAllocations = allocations,
+                TotalDiscsRequired = discsNeeded,
+                TotalBytes = scanned.Sum(f => f.SizeBytes),
+                Consolidating = toMove.ToDictionary(r => r.SourcePath, StringComparer.OrdinalIgnoreCase),
+            },
+            ToMove = toMove,
+            Staying = staying,
+            DiscsInUse = inUse,
+            Worthwhile = toMove.Count > 0 && discsNeeded + keptInUse < inUse,
+        };
+    }
 
-            string stagingDir = Path.Combine(
-                Path.GetTempPath(), "LithicBackup", $"consolidate-{backupSetId}-disc-{discSequence}");
-            ForceDeleteDirectory(stagingDir);
-            Directory.CreateDirectory(stagingDir);
+    public async Task<ConsolidationResult> ConsolidateAsync(
+        ConsolidationPlan plan,
+        IProgress<BackupProgress>? progress = null,
+        FailureCallback? onFailure = null,
+        BlankDiscRequest? requestBlankDisc = null,
+        CancellationToken ct = default)
+    {
+        int backupSetId = plan.BackupSetId;
+        var discsBefore = (await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct))
+            .Select(d => d.Id).ToHashSet();
 
+        var burn = plan.ToMove.Count == 0
+            ? new BackupResult { Success = true }
+            : await ExecuteAsync(plan.Burn, progress, onFailure, requestBlankDisc, ct);
+
+        // Moved: the version has a copy on a disc this run wrote.
+        var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
+        var onNewDiscs = files
+            .Where(f => !f.IsDeleted && !discsBefore.Contains(f.DiscId))
+            .Select(f => (f.SourcePath.ToUpperInvariant(), f.Version))
+            .ToHashSet();
+        int moved = plan.ToMove.Count(r => onNewDiscs.Contains((r.SourcePath.ToUpperInvariant(), r.Version)));
+
+        var (retired, olderVersions) = await RetireUnneededDiscsAsync(backupSetId, ct);
+        return new ConsolidationResult
+        {
+            Burn = burn,
+            FilesMoved = moved,
+            FilesLeft = plan.ToMove.Count - moved,
+            Retired = retired,
+            OlderVersionsOnRetired = olderVersions,
+            DiscsInUse = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct),
+        };
+    }
+
+    /// <summary>
+    /// Retire each of the set's discs in use that no longer holds the latest
+    /// version of any file (its record, or a chunk of it): mark it
+    /// <see cref="BurnSessionStatus.Superseded"/>. Returns the discs retired, and
+    /// how many older versions they still hold, restorable only while they are
+    /// kept.
+    /// </summary>
+    private async Task<(List<DiscRecord> Retired, int OlderVersions)> RetireUnneededDiscsAsync(
+        int backupSetId, CancellationToken ct)
+    {
+        var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
+        var latest = LatestActiveRecords(files);
+        var needed = await DiscsHoldingAsync(latest, ct);
+        var latestVersion = latest.ToDictionary(r => r.SourcePath, r => r.Version, StringComparer.OrdinalIgnoreCase);
+
+        var retired = new List<DiscRecord>();
+        int olderVersions = 0;
+        foreach (var disc in await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct))
+        {
+            if (!InUse(disc) || needed.Contains(disc.Id))
+                continue;
+            disc.Status = BurnSessionStatus.Superseded;
+            await _catalog.UpdateDiscAsync(disc, ct);
+            retired.Add(disc);
+            // (A copy of a file's latest version is no older one: the moved files'
+            // copies left on the disc are the same versions.)
+            olderVersions += files.Count(f => f.DiscId == disc.Id && !f.IsDeleted
+                && f.Version < latestVersion.GetValueOrDefault(f.SourcePath, int.MaxValue));
+        }
+        return (retired, olderVersions);
+    }
+
+    /// <summary>The discs <paramref name="records"/> are on: each one's, and each of a split one's chunks'.</summary>
+    private async Task<HashSet<int>> DiscsHoldingAsync(IEnumerable<FileRecord> records, CancellationToken ct)
+    {
+        var discs = new HashSet<int>();
+        foreach (var record in records)
+        {
+            discs.Add(record.DiscId);
+            if (record.IsSplit)
+                foreach (var chunk in await _catalog.GetChunksForFileAsync(record.DiscId, record.Id, ct))
+                    discs.Add(chunk.DiscId);
+        }
+        return discs;
+    }
+
+    /// <summary>Whether a disc is in use: written, and neither bad nor retired (as GetIncrementalDiscCountAsync counts).</summary>
+    private static bool InUse(DiscRecord disc) =>
+        !disc.IsBad && disc.Status is BurnSessionStatus.Completed or BurnSessionStatus.PartiallyCompleted;
+
+    /// <summary>
+    /// Each file's latest active record: the one restore reads (the highest
+    /// version, and of copies of it the last recorded).
+    /// </summary>
+    private static List<FileRecord> LatestActiveRecords(IEnumerable<FileRecord> files) =>
+        files.Where(f => !f.IsDeleted)
+            .GroupBy(f => f.SourcePath, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(f => f.Version).ThenByDescending(f => f.Id).First())
+            .ToList();
+
+    /// <summary>The capacity of a fresh disc like the one in the drive; a BD-R's when none can be read.</summary>
+    private async Task<long> FreshDiscCapacityAsync(CancellationToken ct)
+    {
+        var recorders = _burner.GetRecorderIds();
+        if (recorders.Count > 0)
+        {
             try
             {
-                var stagedFiles = new List<(ScannedFile Source, string StagedPath, SourceCopy Copy)>();
-                foreach (var file in allocation.Files)
-                {
-                    ct.ThrowIfCancellationRequested();
-
-                    string relativePath = GetRelativeStagingPath(file.FullPath);
-                    string destPath = Path.Combine(stagingDir, relativePath);
-                    string? destDir = Path.GetDirectoryName(destPath);
-                    if (destDir is not null)
-                        Directory.CreateDirectory(destDir);
-
-                    // Hashed as it is copied: its record describes what is burned.
-                    stagedFiles.Add((file, relativePath, await CopySourceAsync(file.FullPath, destPath, ct)));
-                }
-
-                if (stagedFiles.Count == 0)
-                    continue;
-
-                var burnOptions = new BurnOptions
-                {
-                    FilesystemType = set.DefaultFilesystemType,
-                    Multisession = false,
-                    VerifyAfterBurn = true,
-                };
-
-                // Wire up burn progress to the consolidation progress callback.
-                var burnProgress = progress is not null
-                    ? new Progress<BurnProgress>(bp =>
-                    {
-                        progress.Report(new BackupProgress
-                        {
-                            CurrentDisc = discSequence,
-                            TotalDiscs = allocations.Count,
-                            CurrentFile = bp.CurrentFile,
-                            BytesWrittenTotal = totalBytesWritten + bp.BytesWritten,
-                            BytesTotalAll = totalBytes,
-                            OverallPercentage = totalBytes > 0
-                                ? (double)(totalBytesWritten + bp.BytesWritten) / totalBytes * 100
-                                : 0,
-                            DiscBurnProgress = bp,
-                        });
-                    })
-                    : null;
-
-                // Consolidation always copies files to temp staging, so every
-                // burn item reads from the staging directory.
-                var consolidateItems = Directory
-                    .GetFiles(stagingDir, "*", SearchOption.AllDirectories)
-                    .Select(f => new BurnItem(Path.GetRelativePath(stagingDir, f), f))
-                    .ToList();
-                await _burner.BurnAsync(recorderId, consolidateItems, burnOptions, burnProgress, ct);
-
-                // Record the new disc and files in the catalog.
-                using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct);
-
-                var newDisc = await _catalog.CreateDiscAsync(new DiscRecord
-                {
-                    BackupSetId = backupSetId,
-                    Label = $"Consolidated-{discSequence:D3}",
-                    SequenceNumber = discSequence,
-                    MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
-                    FilesystemType = burnOptions.FilesystemType,
-                    Capacity = allocation.TotalBytes + allocation.FreeBytes,
-                    BytesUsed = allocation.TotalBytes,
-                    IsMultisession = false,
-                    Status = BurnSessionStatus.Completed,
-                    CreatedUtc = DateTime.UtcNow,
-                    LastWrittenUtc = DateTime.UtcNow,
-                }, ct);
-
-                foreach (var (source, stagedPath, copy) in stagedFiles)
-                {
-                    await _catalog.CreateFileRecordAsync(new FileRecord
-                    {
-                        DiscId = newDisc.Id,
-                        SourcePath = source.FullPath,
-                        DiscPath = stagedPath,
-                        SizeBytes = copy.Size,
-                        Hash = copy.Hash,
-                        SourceLastWriteUtc = copy.LastWriteUtc,
-                        BackedUpUtc = DateTime.UtcNow,
-                    }, ct);
-                }
-
-                tx.Complete();
-                tx.Dispose();
-
-                totalBytesWritten += allocation.TotalBytes;
+                long total = (await _burner.GetMediaInfoAsync(recorders[0], ct)).TotalCapacityBytes;
+                if (total > 0)
+                    return total;
             }
-            finally
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                try { ForceDeleteDirectory(stagingDir); } catch { }
+                // No disc in the drive: the default below.
             }
         }
+        return 25L * 1024 * 1024 * 1024;
+    }
 
-        // 5. Mark old discs as superseded (skip discs already marked bad or failed).
-        foreach (var oldDisc in oldDiscs)
-        {
-            if (oldDisc.IsBad || oldDisc.Status == BurnSessionStatus.Failed)
-                continue;
-
-            oldDisc.Status = BurnSessionStatus.Superseded;
-            await _catalog.UpdateDiscAsync(oldDisc, ct);
-        }
-
-        // 6. Update backup set timestamp.
-        //
-        // Metadata write, and this one matters more than most: `set` was read at
-        // the START of consolidation, and a burn takes as long as it takes. A full
-        // write here stamped that old copy's selection over anything changed in
-        // the meantime.
-        set.LastBackupUtc = DateTime.UtcNow;
-        await _catalog.UpdateBackupSetMetadataAsync(set, ct);
+    /// <summary>
+    /// The version a copy re-burned from <paramref name="original"/>'s source is
+    /// recorded as: the original's, if the copy is still that version (its hash);
+    /// the latest's (<paramref name="latest"/>, the path's latest active record),
+    /// if it is that; otherwise a version of its own, after the latest. Recorded
+    /// under the original's number whatever it held, a changed file's copy would
+    /// stand for content it isn't.
+    /// </summary>
+    private static int ReburnedVersion(FileRecord original, string copyHash, FileVersionInfo? latest)
+    {
+        if (string.Equals(copyHash, original.Hash, StringComparison.OrdinalIgnoreCase))
+            return original.Version;
+        if (latest is { } l && string.Equals(copyHash, l.Hash, StringComparison.OrdinalIgnoreCase))
+            return l.MaxVersion;
+        return Math.Max(latest?.MaxVersion ?? 0, original.Version) + 1;
     }
 
     // -------------------------------------------------------------------
     // ReplaceDiscAsync
     // -------------------------------------------------------------------
 
-    public Task ReplaceDiscAsync(int badDiscId, string recorderId, CancellationToken ct = default) =>
-        ReplaceDiscAsync(badDiscId, recorderId, progress: null, ct);
-
     public async Task ReplaceDiscAsync(
-        int badDiscId, string recorderId, IProgress<BackupProgress>? progress, CancellationToken ct = default)
+        int badDiscId,
+        string recorderId,
+        IProgress<BackupProgress>? progress = null,
+        BlankDiscRequest? requestBlankDisc = null,
+        CancellationToken ct = default)
     {
         // 1. Mark the disc as bad.
         await _catalog.MarkDiscAsBadAsync(badDiscId, ct);
@@ -1398,13 +1447,13 @@ public class BackupOrchestrator : IBackupOrchestrator
         // 3. Stage from live sources + burn a fresh disc (shared with the
         //    per-file repair path below).
         var staged = await StageFilesForReburnAsync(
-            filesToReplace, badDisc.BackupSetId, recorderId, badDisc.FilesystemType, progress, ct);
+            filesToReplace, badDisc.BackupSetId, recorderId, badDisc.FilesystemType, progress, requestBlankDisc, ct);
         if (staged is null)
             return;
 
-        // 4. Record the new disc + file records. The whole disc was replaced, so
-        //    the new records carry the same version (this is a fresh copy of the
-        //    same content, not a new backup generation).
+        // 4. Record the new disc + file records: each the version it holds (see
+        //    ReburnedVersion), the one the bad disc held while its source still does.
+        var versions = await _catalog.GetLatestVersionInfoAsync(badDisc.BackupSetId, ct);
         using var tx = await _catalog.BeginTransactionAsync(badDisc.BackupSetId, ct);
 
         var newDisc = await _catalog.CreateDiscAsync(new DiscRecord
@@ -1426,6 +1475,8 @@ public class BackupOrchestrator : IBackupOrchestrator
         // the file may have changed since it was first backed up.
         foreach (var (original, stagedPath, stagedSize, hash, sourceMtime) in staged)
         {
+            int version = ReburnedVersion(
+                original, hash, versions.TryGetValue(original.SourcePath, out var v) ? v : null);
             await _catalog.CreateFileRecordAsync(new FileRecord
             {
                 DiscId = newDisc.Id,
@@ -1433,9 +1484,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                 DiscPath = stagedPath,
                 SizeBytes = stagedSize,
                 Hash = hash,
-                Version = original.Version,
+                Version = version,
                 SourceLastWriteUtc = sourceMtime,
-                BackedUpUtc = DateTime.UtcNow,
+                // A copy of the version the original was keeps its backup's time.
+                BackedUpUtc = version == original.Version ? original.BackedUpUtc : DateTime.UtcNow,
             }, ct);
         }
 
@@ -1452,6 +1504,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         IReadOnlyCollection<long> fileRecordIds,
         string recorderId,
         IProgress<BackupProgress>? progress = null,
+        BlankDiscRequest? requestBlankDisc = null,
         CancellationToken ct = default)
     {
         if (fileRecordIds.Count == 0)
@@ -1469,9 +1522,10 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         // Stage from live sources + burn a fresh supplementary disc.
         var staged = await StageFilesForReburnAsync(
-            filesToReplace, disc.BackupSetId, recorderId, disc.FilesystemType, progress, ct);
+            filesToReplace, disc.BackupSetId, recorderId, disc.FilesystemType, progress, requestBlankDisc, ct);
         if (staged is null)
             return 0;
+        var versions = await _catalog.GetLatestVersionInfoAsync(disc.BackupSetId, ct);
 
         // The repaired files go onto a new disc appended after the last one in
         // the set; the old disc keeps its still-good files.
@@ -1498,6 +1552,8 @@ public class BackupOrchestrator : IBackupOrchestrator
         // Each record describes the copy staged and burned (see ReplaceDiscAsync).
         foreach (var (original, stagedPath, stagedSize, hash, sourceMtime) in staged)
         {
+            int version = ReburnedVersion(
+                original, hash, versions.TryGetValue(original.SourcePath, out var v) ? v : null);
             await _catalog.CreateFileRecordAsync(new FileRecord
             {
                 DiscId = newDisc.Id,
@@ -1505,9 +1561,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                 DiscPath = stagedPath,
                 SizeBytes = stagedSize,
                 Hash = hash,
-                Version = original.Version + 1,
+                Version = version,
                 SourceLastWriteUtc = sourceMtime,
-                BackedUpUtc = DateTime.UtcNow,
+                BackedUpUtc = version == original.Version ? original.BackedUpUtc : DateTime.UtcNow,
             }, ct);
 
             // Supersede the failed original so restore resolves to the fresh copy
@@ -1537,6 +1593,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             string recorderId,
             FilesystemType filesystemType,
             IProgress<BackupProgress>? progress,
+            BlankDiscRequest? requestBlankDisc,
             CancellationToken ct)
     {
         string stagingDir = Path.Combine(
@@ -1605,6 +1662,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                     DiscBurnProgress = bp,
                 }))
                 : null;
+
+            // The disc in the drive is the one just tested, most likely: the
+            // re-burn needs a blank one.
+            await EnsureBlankDiscAsync(recorderId, 1, 1, requestBlankDisc, ct);
 
             // Re-burn always copies files to temp staging, so every burn item
             // reads from the staging directory.
@@ -1693,6 +1754,54 @@ public class BackupOrchestrator : IBackupOrchestrator
             ? fullPath[0].ToString()
             : Path.Combine("_", root.Trim('\\', '/'));
         return Path.Combine(under, relative);
+    }
+
+    /// <summary>
+    /// Take <paramref name="stale"/>, removed from a disc's staged files, off
+    /// the disc: release its burn-in-place lock, if any, and delete its staged
+    /// copy (none for a file burned in place).
+    /// </summary>
+    private static void Unstage(StagedFileInfo stale, List<FileStream> heldLocks, string stagingDir)
+    {
+        if (stale.HeldLock is not null)
+        {
+            heldLocks.Remove(stale.HeldLock);
+            try { stale.HeldLock.Dispose(); } catch { /* best effort */ }
+        }
+        string stalePath = Path.Combine(stagingDir, stale.StagedPath);
+        try { if (File.Exists(stalePath)) File.Delete(stalePath); }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>
+    /// Wait until the drive <paramref name="recorderId"/> holds a blank disc, for
+    /// disc <paramref name="discNumber"/> of about <paramref name="discsInRun"/>,
+    /// asking the user for one (<paramref name="requestBlankDisc"/>) while it does
+    /// not. Throws <see cref="OperationCanceledException"/> when the user cancels,
+    /// and <see cref="InvalidOperationException"/> when there is no one to ask.
+    /// </summary>
+    private async Task EnsureBlankDiscAsync(
+        string recorderId, int discNumber, int discsInRun, BlankDiscRequest? requestBlankDisc, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            string reason;
+            try
+            {
+                if ((await _burner.GetMediaInfoAsync(recorderId, ct)).IsBlank)
+                    return;
+                reason = "The disc in the drive is not blank.";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                reason = $"No disc can be read in the drive ({ex.Message}).";
+            }
+            if (requestBlankDisc is null)
+                throw new InvalidOperationException($"Disc {discNumber} needs a blank disc in the drive. {reason}");
+            if (!await requestBlankDisc(discNumber, discsInRun, reason))
+                throw new OperationCanceledException("Cancelled while waiting for a blank disc.");
+        }
     }
 
     /// <summary>

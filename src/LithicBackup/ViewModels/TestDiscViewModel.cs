@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows.Input;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
+using LithicBackup.Services;
 
 namespace LithicBackup.ViewModels;
 
@@ -544,7 +545,8 @@ public class TestDiscViewModel : ViewModelBase
             {
                 int burned = await Task.Run(
                     () => _orchestrator.ReplaceDiscFilesAsync(
-                        discId, _failedFileRecordIds, recorderId, progress, cts.Token), cts.Token);
+                        discId, _failedFileRecordIds, recorderId, progress,
+                        BlankDiscPrompt.Create(), cts.Token), cts.Token);
                 Remediated = true;
                 SummaryText = burned > 0
                     ? $"Re-burned {burned:N0} affected file(s) onto a new supplementary disc. "
@@ -556,7 +558,7 @@ public class TestDiscViewModel : ViewModelBase
             {
                 await Task.Run(
                     () => _orchestrator.ReplaceDiscAsync(
-                        discId, recorderId, progress, cts.Token), cts.Token);
+                        discId, recorderId, progress, BlankDiscPrompt.Create(), cts.Token), cts.Token);
                 Remediated = true;
                 SummaryText = "Burned a fresh replacement disc from the live sources. "
                     + "Label it and discard the old disc.";

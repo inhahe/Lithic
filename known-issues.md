@@ -1,34 +1,39 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## OPEN (needs a decision): consolidation re-burns live sources under their recorded versions (seen 2026-11-22)
+## FIXED: consolidation never ran, and as written would have mislabelled what it burned (seen 2026-11-22, fixed 2026-11-23)
 
-**Nothing calls it.** `ConsolidateAsync` is in the orchestrator and its
-interface only: no command, setting or trigger starts it, though the README
-advertises "Automatic consolidation". It has never run for a user. Read on
-2026-11-23, it also writes every new record as version 1 (it sets no
-`Version`), and marks the old discs `Superseded`, a status restore does not
-look at: for a file whose latest version is above 1, the catalog still points
-at the old disc, which the user would think retired.
+**Fixed** (see design.md, "A disc set: blank discs, consolidation, and the
+versions re-burns record"), choosing to consolidate from live sources only where
+they still hold the recorded version. Nothing called `ConsolidateAsync`, though
+the README advertised "Automatic consolidation". As written it burned each
+file's live content under its old version, recorded every copy as version 1,
+marked old discs `Superseded` (a status restore ignores), threw on any deleted
+source, packed by recorded sizes against live ones, and counted every disc ever
+written as in use, so a set once consolidated stayed over its limit.
 
-**What.** `BackupOrchestrator.ConsolidateAsync` re-burns "the latest version of
-each file" by copying each file's *live* source, not the content that version
-recorded, and writes the new record with that version's number and source
-time. A file changed since its last backup is thus burned with its new content
-under the old version, and the old content's only copies are on the discs the
-consolidation marks superseded. A source deleted since its last backup makes
-the whole consolidation throw (it did with `File.Copy`, and does with
-`CopySourceAsync`), so nothing is consolidated. Since 1.21.0 the record's hash
-and size at least describe the bytes burned (they described a re-read after
-the burn, and the old record's size).
+## FIXED: a disc after a run's first was burned onto whatever disc was in the drive (seen and fixed 2026-11-23)
 
-**Fix, once decided.** Either consolidate from the old discs (each version as
-recorded; needs the discs inserted), or from live sources only where the live
-content still hashes to the recorded one, leaving the rest on their old discs
-(not superseded) and to the next incremental. The disc-replacement and repair
-paths (`StageFilesForReburnAsync`) re-burn live sources too, and record them as
-the same version or the next; the same choice applies there. Consolidation
-also copies each file at its live size with no check against the disc's plan,
-so a file grown since its backup can overflow the disc and fail the burn.
+Nothing asked for a blank disc between the discs of a multi-disc run, nor for
+Test Disc's replacement or repair, which burned onto the disc just tested. The
+simulated burner, which numbered each burn as a disc of its own, never showed
+it. Fixed by `EnsureBlankDiscAsync` (design.md, same section).
+
+## FIXED: a re-burn recorded a changed file under the wrong version (seen and fixed 2026-11-23)
+
+Replacing a bad disc recorded each copy as the version the bad disc held, even
+when its source had changed since; repairing recorded it as that version plus
+one, which could collide with a version backed up since. `ReburnedVersion` now
+records the version the copy is.
+
+## OPEN: a disc record is a session, not a disc
+
+Each run appended to a multisession disc gets a disc record of its own, so the
+discs in use, the limit and consolidation count sessions: five small runs on
+one physical disc read as five discs over a limit of five. The fix needs the
+catalog to know which sessions share a physical disc (a disc identity recorded
+when a session is appended), which `DiscSessionStrategy` cannot yet tell: it
+appends to whatever multisession disc with free space is in the drive, without
+checking that it is one of the set's.
 
 ## FIXED: a network source was staged outside the staging folder (seen and fixed 2026-11-22)
 

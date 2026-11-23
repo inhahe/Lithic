@@ -164,6 +164,9 @@
                                                     <MenuItem Header="Test Disc..."
                                                               Command="{Binding PlacementTarget.Tag.SetTestDiscCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                               CommandParameter="{Binding}" />
+                                                    <MenuItem Header="Consolidate Discs..."
+                                                              Command="{Binding PlacementTarget.Tag.SetConsolidateCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
+                                                              CommandParameter="{Binding}" />
                                                     <MenuItem Header="Largest Files"
                                                               Command="{Binding PlacementTarget.Tag.SetLargestFilesCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                                               CommandParameter="{Binding}" />

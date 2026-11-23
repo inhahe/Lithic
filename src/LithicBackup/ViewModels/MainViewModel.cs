@@ -174,6 +174,10 @@ public class MainViewModel : ViewModelBase
             o => { if (o is BackupSetRowViewModel r) { SelectedBackupSet = r.Model; StartTestDiscFlow(); } },
             o => o is BackupSetRowViewModel r && !r.IsRunning
                  && string.IsNullOrWhiteSpace(r.Model.JobOptions?.TargetDirectory));
+        SetConsolidateCommand = new RelayCommand(
+            o => { if (o is BackupSetRowViewModel r) _ = StartConsolidationFlowAsync(r); },
+            o => o is BackupSetRowViewModel r && !r.IsRunning && r.Model.JobOptions is not null
+                 && string.IsNullOrWhiteSpace(r.Model.JobOptions.TargetDirectory));
         SetLargestFilesCommand = new RelayCommand(
             o => { if (o is BackupSetRowViewModel r) { SelectedBackupSet = r.Model; StartLargestFilesFlow(); } },
             o => o is BackupSetRowViewModel r && !r.IsRunning);
@@ -305,6 +309,7 @@ public class MainViewModel : ViewModelBase
     public ICommand SetCoverageCommand { get; }
     public ICommand SetVerifyIntegrityCommand { get; }
     public ICommand SetTestDiscCommand { get; }
+    public ICommand SetConsolidateCommand { get; }
     public ICommand SetLargestFilesCommand { get; }
     public ICommand SetCopyCommand { get; }
     public ICommand SetChangeDestCommand { get; }
@@ -4969,7 +4974,8 @@ public class MainViewModel : ViewModelBase
             // modeless popup so other concurrent backups stay interactive.
             var result = await Task.Run(
                 () => _orchestrator.ExecuteAsync(
-                    plan, progress, CreateFailureCallback(isDirectoryMode: false), cts.Token));
+                    plan, progress, CreateFailureCallback(isDirectoryMode: false),
+                    BlankDiscPrompt.Create(), cts.Token));
 
             string detail = $"Discs written: {result.DiscsWritten}\n" +
                             $"Data written: {FormatBytes(result.BytesWritten)}";
@@ -4980,7 +4986,10 @@ public class MainViewModel : ViewModelBase
             // Clean run with nothing to review → finalize straight to the row's
             // persistent result line (no "Dismiss" to click). When files failed,
             // leave the panel up so its failed-file list / export stays available.
-            if (result.Success && result.FailedFiles.Count == 0)
+            // Past its disc limit, a set is offered a consolidation first, run in
+            // this panel, which then finishes it.
+            if (result.Success && result.FailedFiles.Count == 0
+                && !await OfferConsolidationAsync(row.Model, plan.Job, progressVm))
                 progressVm.RequestDone();
         }
         catch (OperationCanceledException)
@@ -5302,6 +5311,157 @@ public class MainViewModel : ViewModelBase
             () => new VerifyIntegrityViewModel(_catalog, _scanner, set) { DescribeBusy = DescribeHeldRow(set.Id) },
             (vm, close) => ((VerifyIntegrityViewModel)vm).DoneRequested += close);
         StatusText = $"Opened Verify Integrity for \"{set.Name}\".";
+    }
+
+    // -------------------------------------------------------------------
+    // Flow 6b: Consolidate a disc set's discs
+    // -------------------------------------------------------------------
+
+    /// <summary>
+    /// After a clean disc backup of <paramref name="set"/> with
+    /// <paramref name="job"/>: if the set has more discs in use than its limit and
+    /// consolidating would leave it fewer, ask, and on yes consolidate in
+    /// <paramref name="progressVm"/>, the backup's panel. Returns whether it did,
+    /// and so finished the panel.
+    /// </summary>
+    private async Task<bool> OfferConsolidationAsync(BackupSet set, BackupJob job, BurnProgressViewModel progressVm)
+    {
+        ConsolidationPlan plan;
+        try
+        {
+            if (await _catalog.GetIncrementalDiscCountAsync(set.Id) <= set.MaxIncrementalDiscs)
+                return false;
+            plan = await Task.Run(() => _orchestrator.PlanConsolidationAsync(job));
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Could not plan a consolidation of \"{set.Name}\": {ex.Message}";
+            return false;
+        }
+        if (!plan.Worthwhile)
+            return false;
+        var answer = MessageBox.Show(
+            $"\"{set.Name}\" now has {plan.DiscsInUse:N0} discs in use, over its limit of "
+            + $"{set.MaxIncrementalDiscs:N0}.\n\n" + DescribeConsolidation(plan) + "\n\nConsolidate now?",
+            "Consolidate discs", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (answer != MessageBoxResult.Yes)
+            return false;
+        await ConsolidateAsync(set, plan, progressVm);
+        return true;
+    }
+
+    /// <summary>The "Consolidate Discs..." command: plan, ask, and consolidate in the row's panel.</summary>
+    private async Task StartConsolidationFlowAsync(BackupSetRowViewModel row)
+    {
+        var set = row.Model;
+        if (set.JobOptions is not { } opts)
+            return;
+        var job = BuildJob(set, opts, set.SourceSelections ?? []);
+        ConsolidationPlan plan;
+        StatusText = $"Working out a consolidation of \"{set.Name}\"...";
+        try
+        {
+            plan = await Task.Run(() => _orchestrator.PlanConsolidationAsync(job));
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Could not plan a consolidation of \"{set.Name}\": {ex.Message}";
+            return;
+        }
+        StatusText = "";
+        if (plan.ToMove.Count == 0)
+        {
+            MessageBox.Show(
+                $"Nothing in \"{set.Name}\" can be consolidated: no file's source still holds its "
+                + "latest backed-up version.",
+                "Consolidate discs", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        string question = DescribeConsolidation(plan) + (plan.Worthwhile
+            ? "\n\nConsolidate now?"
+            : $"\n\nThat would not leave fewer than the {plan.DiscsInUse:N0} disc(s) in use now. Consolidate anyway?");
+        if (MessageBox.Show(question, "Consolidate discs", MessageBoxButton.YesNo, MessageBoxImage.Question)
+            != MessageBoxResult.Yes)
+            return;
+
+        var progressVm = new BurnProgressViewModel { IsDirectoryMode = false };
+        row.Progress = progressVm;
+        row.IsRunning = true;
+        progressVm.DoneRequested += () =>
+        {
+            row.LastResultIsError = progressVm.HasFailedFiles
+                || progressVm.StatusText.Contains("failed", StringComparison.OrdinalIgnoreCase);
+            row.LastResultText = progressVm.StatusText;
+            row.Progress = null;
+            row.IsRunning = false;
+            _ = LoadBackupSetsAsync();
+        };
+        await ConsolidateAsync(set, plan, progressVm);
+    }
+
+    /// <summary>What a consolidation would do, for the question that asks for it.</summary>
+    private static string DescribeConsolidation(ConsolidationPlan plan)
+    {
+        string text = $"Consolidating copies the latest version of {plan.ToMove.Count:N0} file(s) "
+            + $"({FormatBytes(plan.Burn.TotalBytes)}) from your drive onto {plan.DiscsNeeded:N0} "
+            + "fresh disc(s), keeping each its version, and retires the discs no longer needed "
+            + "for any file's latest version.";
+        if (plan.Staying.Count > 0)
+            text += $" {plan.Staying.Count:N0} file(s) changed or gone since they were backed up stay "
+                + "on their discs.";
+        return text;
+    }
+
+    /// <summary>
+    /// Consolidate <paramref name="set"/> as <paramref name="plan"/> says, in
+    /// <paramref name="progressVm"/>, asking for blank discs and about failures,
+    /// and say how it went there.
+    /// </summary>
+    private async Task ConsolidateAsync(BackupSet set, ConsolidationPlan plan, BurnProgressViewModel progressVm)
+    {
+        var cts = progressVm.StartBurn();
+        await Task.Yield();
+        CrashLogger.Log(null,
+            $"GUI: consolidating \"{set.Name}\": {plan.ToMove.Count:N0} file(s) onto {plan.DiscsNeeded:N0} disc(s).");
+        try
+        {
+            var progress = new Progress<BackupProgress>(p =>
+            {
+                progressVm.OnBackupProgress(p);
+                StatusText = $"Consolidating: disc {p.CurrentDisc}/{p.TotalDiscs} — {p.OverallPercentage:F0}%";
+            });
+            var result = await Task.Run(() => _orchestrator.ConsolidateAsync(
+                plan, progress, CreateFailureCallback(isDirectoryMode: false), BlankDiscPrompt.Create(), cts.Token));
+
+            string detail = $"Files moved: {result.FilesMoved:N0}"
+                + (result.FilesLeft > 0 ? $" ({result.FilesLeft:N0} stayed: changed meanwhile, or failed)" : "")
+                + $"\nDiscs written: {result.Burn.DiscsWritten:N0}";
+            if (result.Retired.Count > 0)
+                detail += $"\nRetired: {string.Join(", ", result.Retired.Select(d => d.Label))}"
+                    + (result.OlderVersionsOnRetired > 0
+                        ? $". They still hold {result.OlderVersionsOnRetired:N0} older version(s): keep them if you may want those."
+                        : ". No file needs them any more.");
+            detail += $"\nDiscs in use now: {result.DiscsInUse:N0}";
+            progressVm.CompleteBurn(result.Burn.Success, "", detail, result.Burn.FailedFiles);
+            StatusText = result.Burn.Success ? "Consolidation completed." : "Consolidation completed with errors.";
+            CrashLogger.Log(null,
+                $"GUI: consolidated \"{set.Name}\": {result.FilesMoved:N0} file(s) moved, "
+                + $"{result.Retired.Count:N0} disc(s) retired, {result.DiscsInUse:N0} in use.");
+            if (result.Burn.Success && result.Burn.FailedFiles.Count == 0)
+                progressVm.RequestDone();
+        }
+        catch (OperationCanceledException)
+        {
+            progressVm.CompleteBurn(false, "Cancelled.", cancelled: true);
+            StatusText = "Consolidation cancelled.";
+            if (!progressVm.HasFailedFiles)
+                progressVm.RequestDone();
+        }
+        catch (Exception ex)
+        {
+            progressVm.CompleteBurn(false, ex.Message);
+            StatusText = $"Consolidation failed: {ex.Message}";
+        }
     }
 
     // -------------------------------------------------------------------

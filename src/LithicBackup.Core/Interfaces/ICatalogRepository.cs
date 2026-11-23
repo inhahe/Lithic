@@ -83,8 +83,10 @@ public interface ICatalogRepository : IDisposable
     Task UpdateDiscAsync(DiscRecord disc, CancellationToken ct = default);
 
     /// <summary>
-    /// Count of incremental discs in a backup set, for enforcing the
-    /// <see cref="BackupSet.MaxIncrementalDiscs"/> limit.
+    /// How many of a backup set's discs are in use, for enforcing the
+    /// <see cref="BackupSet.MaxIncrementalDiscs"/> limit: written, and neither
+    /// bad nor retired by a consolidation. (A disc record is a session, so a
+    /// multisession disc with several counts as several.)
     /// </summary>
     Task<int> GetIncrementalDiscCountAsync(int backupSetId, CancellationToken ct = default);
 
