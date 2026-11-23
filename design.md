@@ -1689,6 +1689,16 @@ import (see known-issues.md). Four defences, each sufficient for part of it:
   release: `LastBackupUtc` is bumped by targeted runs too, and timing the safety
   net from it is exactly what `LastFullScanUtc` exists to avoid).
 
+**Where a source path is stored** below a destination, a disc's staged tree or
+a restore's destination: one mapping, `SourcePaths.Split` (Core), which backup,
+disc staging and restore all use, since a file comes back where it was stored
+only if they agree. A drive's path goes under its letter (`C:\Users\f` under
+`C`, `Users\f`); a share's under `_` with its server and share
+(`\\srv\docs\f` under `_`, `srv\docs\f`): its rest alone would be rooted, which
+`Path.Combine` takes for the whole path, and two shares' files would meet. The
+seed reads `_` back as shares, and the editor's seed ticks each share's top
+folders as sources (`SelectSeededFolderAsync`), as it ticks a drive's.
+
 **The seed** now walks each drive folder and its `{drive}_prev` twin together,
 folder by folder, so all stored forms and versions of one source path are in hand
 at once; it records each version under its own number (backup time = the version
@@ -2607,8 +2617,10 @@ disc settled on is then read once, for its type in the records and its room for
 the catalog. A backup appends only to an open disc of its own set still in use:
 the disc in the drive names its set and itself in its identity file
 (`DiscIdentity`, `LithicBackup-Disc.id`, read through
-`IDiscBurner.ReadDiscFileAsync`: IMAPI's import of the disc's own file system
-first, the mounted volume, which can lag the last session, after). Another
+`IDiscBurner.ReadDiscFileAsync`: the mounted volume first, which is cheap and,
+the file being in the first session, shows it even when it lags a later one;
+IMAPI's import of the disc's own file system, which reads all of it, when the
+volume lacks it). Another
 set's disc, one written by other software or before discs carried an identity,
 and one any session of which is bad, retired or closed, are not appended to: a
 blank disc is asked for (`OwnOpenDiscInDriveAsync`, which the plan asks too,
@@ -2627,8 +2639,11 @@ sector for it on every fresh disc. The discs in use, and so the set's limit,
 count physical discs (`GetIncrementalDiscCountAsync`); a record without an
 identity, from before, counts as a disc of its own. A set database made before
 the column gets it on opening (two processes doing so at once tolerated).
-Imported beside the set it came from, a history snapshot's set takes a new
-identity, the discs staying the other's to append to. A run stages in a folder
+Imported, a history snapshot's identity replaces any the set had, so its discs
+are the set's to append to; but beside the set it came from, or beside a set
+that cannot be read (which may be it), the set takes a new identity, the discs
+staying the other's. That check runs once the import is committed, so nothing
+in it undoes the import. A run stages in a folder
 named by the set's identity and the disc number.
 
 On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
@@ -2850,14 +2865,21 @@ room for it.
 `tools\lithic_restore.py`, built into the Services assembly as a resource
 (`lithic_restore.py`, `LBRESTOR.PY` on an ISO 9660-only disc), room kept for
 it, on appended sessions not. The script restores a disc set through the
-newest catalog on the discs given (`run_disc_restore`): each file's latest
-active version, the newest copy of the highest, as the app's restore picks it;
-found by path on whichever disc given holds it, a disc not given asked for by
-its label; zipped files unzipped, split files rejoined at their chunks'
-offsets, file references resolved through the catalog by hash; every file
-checked against its recorded hash. A directory backup it still restores
-without a catalog. `the-restore-script-restores-a-disc-set` runs it on the
-simulated discs.
+newest catalog on the discs given that it can read (`choose_catalog`; one it
+cannot is passed over, saying so) (`run_disc_restore`): each file's latest
+active version, the newest copy of the highest, as the app's restore picks it,
+and with `--prev` each earlier one beside it as `name.vN.ext`; found by path on
+the disc its record names (a disc given whose identity file names another disc
+is passed over, the same path there holding other content), a disc not given
+asked for by its label; names matched whatever their case, as a case-sensitive
+mount shows an ISO 9660 disc's; zipped files unzipped, split files rejoined at
+their chunks' offsets, file references resolved through the catalog by hash;
+every file checked against its recorded hash. Each file is written beside its
+name and moved there once whole, so a failed one leaves nothing a rerun would
+skip. A disc given alone without a catalog is known by its identity file and
+the disc with the catalog asked for. A directory backup it still restores
+without a catalog. The `the-restore-script-*` cases run it on the simulated
+discs.
 
 **Long paths.** `Imapi2DiscBurner` opens each file it burns with
 `SHCreateStreamOnFileEx`, which in a process with .NET's default manifest

@@ -3558,28 +3558,11 @@ public class DirectoryBackupService
         return "";
     }
 
-    /// <summary>Get drive letter prefix: "C:\Users\foo" -> "C"</summary>
-    private static string GetDrivePrefix(string fullPath)
-    {
-        return fullPath.Length >= 2 && fullPath[1] == ':'
-            ? fullPath[0].ToString()
-            : "_";
-    }
+    /// <summary>The folder a source path goes under (see <see cref="SourcePaths.Split"/>): "C:\Users\foo" -> "C".</summary>
+    private static string GetDrivePrefix(string fullPath) => SourcePaths.Split(fullPath).Under;
 
-    /// <summary>
-    /// Get relative path without drive: "C:\Users\foo\file.txt" -> "Users\foo\file.txt";
-    /// a share's, "\\server\share\dir\file.txt", keeps its server and share,
-    /// "server\share\dir\file.txt", as a disc stages it: its rest alone is
-    /// rooted, which Path.Combine takes for the whole path (outside the
-    /// destination), and two shares' files would meet.
-    /// </summary>
-    private static string GetRelativePath(string fullPath)
-    {
-        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
-            return fullPath.TrimStart('\\');
-        string root = Path.GetPathRoot(fullPath) ?? "";
-        return fullPath[root.Length..];
-    }
+    /// <summary>The path below that folder: "C:\Users\foo\file.txt" -> "Users\foo\file.txt".</summary>
+    private static string GetRelativePath(string fullPath) => SourcePaths.Split(fullPath).Below;
 
     /// <summary>
     /// Build disc-relative path for the current version:
@@ -4905,11 +4888,13 @@ public class DirectoryBackupService
                 // Drive folders are one or two letters ("C"). Everything else at
                 // the top - _blocks, the block/file stores, C_prev (read below,
                 // alongside its drive) - is not a drive.
+                // "_" holds shares, by server and share (see SourcePaths).
                 string dirName = driveDir.Name;
-                if (dirName.StartsWith('_') || dirName.Length > 2)
+                bool shares = dirName == "_";
+                if (!shares && (dirName.StartsWith('_') || dirName.Length > 2))
                     continue;
 
-                string driveRoot = dirName + @":\";
+                string driveRoot = shares ? @"\\" : dirName + @":\";
                 string prevRoot = Path.Combine(rootDir.FullName, dirName + "_prev");
                 bool hasPrev = Directory.Exists(prevRoot);
 

@@ -64,21 +64,23 @@ internal static class BurnVerifier
                 Elapsed = stopwatch.Elapsed,
             });
 
+            long sourceLength = 0;
             try
             {
+                sourceLength = sourceInfo.Length;
                 if (!File.Exists(discPath))
                 {
                     failures.Add($"{rel}: missing on disc");
-                    bytesVerified += sourceInfo.Length;
+                    bytesVerified += sourceLength;
                     continue;
                 }
 
                 var discInfo = new FileInfo(discPath);
-                if (discInfo.Length != sourceInfo.Length)
+                if (discInfo.Length != sourceLength)
                 {
                     failures.Add(
-                        $"{rel}: size mismatch (source {sourceInfo.Length:N0} B, disc {discInfo.Length:N0} B)");
-                    bytesVerified += sourceInfo.Length;
+                        $"{rel}: size mismatch (source {sourceLength:N0} B, disc {discInfo.Length:N0} B)");
+                    bytesVerified += sourceLength;
                     continue;
                 }
 
@@ -94,7 +96,7 @@ internal static class BurnVerifier
                 failures.Add($"{rel}: unreadable ({ex.Message})");
             }
 
-            bytesVerified += sourceInfo.Length;
+            bytesVerified += sourceLength;
 
             // Cap the failure list so a wholesale-bad disc doesn't build a
             // megabyte-long message; the count below still reflects the total.

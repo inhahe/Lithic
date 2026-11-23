@@ -912,15 +912,7 @@ public class RestoreService : IRestoreService
     /// </summary>
     private static (string driveKey, string relative) SplitSourcePath(string sourcePath)
     {
-        if (sourcePath.Length >= 2 && sourcePath[1] == ':')
-        {
-            string root = Path.GetPathRoot(sourcePath) ?? "";
-            return (char.ToUpperInvariant(sourcePath[0]).ToString(), sourcePath[root.Length..]);
-        }
-        // A share's path restores below the "_" destination by server and share,
-        // as it is staged (_\server\share\...): its rest alone (\dir\file) is
-        // rooted, which Path.Combine takes for the whole path, and two shares'
-        // files would meet.
-        return ("_", sourcePath.TrimStart('\\', '/'));
+        var (under, below) = SourcePaths.Split(sourcePath);
+        return (under.ToUpperInvariant(), below);
     }
 }

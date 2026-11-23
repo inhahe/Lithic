@@ -97,11 +97,16 @@ OPTIONS
 
 import argparse
 import fnmatch
+import glob
 import hashlib
 import json
+import ntpath
 import os
+import pathlib
 import re
+import sqlite3
 import sys
+import zipfile
 
 BLOCK_STORE_DIR = "_blocks"
 PREV_SUFFIX = "_prev"
@@ -355,22 +360,60 @@ def copy_file(src, dest):
             d.write(chunk)
 
 
+PARTIAL_SUFFIX = ".lithic-partial"
+
+
+def restore_to(dest_path, write):
+    """
+    Run write(path), which writes a file's content to path, into a temporary
+    file beside dest_path, and move it into place once write returns None (it
+    wrote it all; otherwise it returns why not). A restore that fails, or
+    raises, leaves nothing at dest_path: a rerun, which skips the files already
+    there, would take a part-written one for restored. Returns write's result.
+    """
+    tmp = dest_path + PARTIAL_SUFFIX
+    try:
+        why = write(tmp)
+        if why is None:
+            os.replace(tmp, dest_path)
+        return why
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 # --------------------------------------------------------------------------
 # Mapping (drive -> output root)
 # --------------------------------------------------------------------------
 
 def parse_map_args(map_args):
+    """--map's DRIVE=PATH pairs as {DRIVE: PATH}, each drive upper-cased (a drive letter's case means nothing)."""
     mapping = {}
     for item in map_args or []:
         if "=" not in item:
             sys.exit(f"error: --map expects DRIVE=PATH, got '{item}'")
         drive, path = item.split("=", 1)
-        drive = drive.strip().rstrip(":").rstrip("\\/")
+        drive = drive.strip().rstrip(":").rstrip("\\/").upper()
         path = path.strip().strip('"')
         if not drive or not path:
             sys.exit(f"error: --map expects DRIVE=PATH, got '{item}'")
         mapping[drive] = path
     return mapping
+
+
+def report_unmapped(drives, mapping, files_of=None):
+    """
+    Say which of the backup's drives --map leaves out, and which drives it
+    names that the backup lacks: a drive mistyped there restores nothing
+    without a word otherwise. files_of(drive), when given, counts a drive's files.
+    """
+    for d in sorted(drives):
+        if d not in mapping:
+            count = f": {files_of(d):,} file(s)" if files_of else ""
+            print(f"note: drive '{d}' is not in --map, so it is not restored{count}.")
+    for d in sorted(mapping):
+        if d not in drives:
+            print(f"warning: drive '{d}' is not in this backup; ignoring.")
 
 
 def prompt_for_mapping(drives):
@@ -417,19 +460,72 @@ CATALOG_GLOBS = ("LithicBackup-Catalog-*.db", "LBC*.DB", "lbc*.db", "LithicBacku
 
 
 def find_catalogs(roots):
-    """Every catalog burned on the given discs (their roots)."""
-    import glob
-    found = set()
+    """
+    Every catalog burned on the given discs (their roots), each once (the
+    patterns overlap where names' case does not count), as the disc names it:
+    a case-sensitive folder has no file by the name in another case.
+    """
+    found = {}
     for root in roots:
         for pattern in CATALOG_GLOBS:
-            found.update(os.path.normcase(f) for f in glob.glob(os.path.join(root, pattern)))
-    return sorted(found)
+            for path in glob.glob(os.path.join(glob.escape(root), pattern)):
+                found.setdefault(os.path.normcase(path), path)
+    return sorted(found.values())
+
+
+# The file at each disc's root naming the set and the disc: its name, and its
+# 8.3 name on an ISO 9660-only disc.
+IDENTITY_NAMES = ("LithicBackup-Disc.id", "LBDISC.ID")
+IDENTITY_HEADER = "LithicBackup disc"
+
+
+def resolve_ci(root, rel, listings=None):
+    """
+    The file root/rel (rel separated by \\ or /), each name matched in the
+    case the disc shows it in, which a case-sensitive mount can change (an ISO
+    9660 name read in lower case); None when there is no such file. listings,
+    a dict, keeps the folders listed, for the caller to forget when a folder's
+    contents may have changed (another disc put in).
+    """
+    exact = os.path.join(root, *[p for p in re.split(r"[\\/]", rel) if p])
+    if os.path.isfile(exact):
+        return exact
+    path = root
+    for part in [p for p in re.split(r"[\\/]", rel) if p]:
+        names = None if listings is None else listings.get(path)
+        if names is None:
+            try:
+                names = os.listdir(path)
+            except OSError:
+                return None
+            if listings is not None:
+                listings[path] = names
+        match = part if part in names else next((n for n in names if n.lower() == part.lower()), None)
+        if match is None:
+            return None
+        path = os.path.join(path, match)
+    return path if os.path.isfile(path) else None
+
+
+def disc_identity(root, listings=None):
+    """The disc id the identity file at root names (it is a disc of a set), or None."""
+    for name in IDENTITY_NAMES:
+        path = resolve_ci(root, name, listings)
+        if path is None:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = [line.strip() for line in f.read().split("\n") if line.strip()]
+        except OSError:
+            return None
+        if lines and lines[0] == IDENTITY_HEADER:
+            return next((line[5:].lower() for line in lines[1:] if line.startswith("disc ")), None)
+        return None
+    return None
 
 
 def open_catalog(path):
     """A catalog opened read-only and immutable: a disc is read-only media."""
-    import pathlib
-    import sqlite3
     return sqlite3.connect(pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro&immutable=1", uri=True)
 
 
@@ -456,7 +552,6 @@ def read_disc_catalog(path, include_prev):
     include_prev every active version. Returns (records, chunks_by_record,
     discs_by_id, by_hash), records as dicts.
     """
-    import sqlite3
     con = open_catalog(path)
     con.row_factory = sqlite3.Row
     try:
@@ -505,18 +600,25 @@ def split_source_path(source_path):
 
 
 def versioned_name(rel, version):
-    """The .v{N} name a version past the first restores under beside the current one."""
-    if version <= 1:
-        return rel
-    head, tail = os.path.split(rel)
-    stem, ext = os.path.splitext(tail)
-    return os.path.join(head, f"{stem}.v{version}{ext}")
+    """
+    The name an earlier version of rel (a Windows path below its drive)
+    restores under, beside the latest, which keeps rel: name.v{N}.ext.
+    """
+    head, tail = ntpath.split(rel)
+    stem, ext = ntpath.splitext(tail)
+    return ntpath.join(head, f"{stem}.v{version}{ext}")
 
 
 class DiscFinder:
     """
     Finds a file a record names among the disc roots given, asking (unless
     told not to) for a disc that holds none of them, by its label.
+
+    A path names a file on one disc: the same path on another disc of the set
+    (a later backup, a consolidation's copy) can hold other content. So a root
+    whose identity file names the record's disc is searched first, then those
+    with none (an unidentified disc, a copied folder); one naming another disc
+    is passed over.
     """
 
     def __init__(self, roots, discs, interactive):
@@ -524,14 +626,34 @@ class DiscFinder:
         self.discs = discs
         self.interactive = interactive
         self.declined = set()
+        self._listings = {}
+        self._identities = {}
+
+    def _identity(self, root):
+        if root not in self._identities:
+            self._identities[root] = disc_identity(root, self._listings)
+        return self._identities[root]
+
+    def _forget(self):
+        """What was read of the roots: a disc may have been changed in a drive since."""
+        self._listings.clear()
+        self._identities.clear()
+
+    def _find(self, root, disc_path, want):
+        found = self._identity(root)
+        if want and found and found != want:
+            return None
+        return resolve_ci(root, disc_path, self._listings)
 
     def locate(self, disc_path, disc_id):
-        rel = disc_path.replace("\\", os.sep).replace("/", os.sep)
-        for root in self.roots:
-            candidate = os.path.join(root, rel)
-            if os.path.isfile(candidate):
-                return candidate
-        label = self.discs.get(disc_id, {}).get("Label", f"disc {disc_id}")
+        disc = self.discs.get(disc_id, {})
+        want = (disc.get("PhysicalDiscId") or "").lower() or None
+        roots = sorted(self.roots, key=lambda r: 0 if want and self._identity(r) == want else 1)
+        for root in roots:
+            found = self._find(root, disc_path, want)
+            if found:
+                return found
+        label = disc.get("Label") or f"disc {disc_id}"
         if not self.interactive or label in self.declined:
             return None
         while True:
@@ -543,17 +665,21 @@ class DiscFinder:
             if not ans:
                 self.declined.add(label)
                 return None
-            candidate = os.path.join(ans, rel)
-            if os.path.isfile(candidate):
+            ans = os.path.abspath(ans)
+            self._forget()
+            found = self._find(ans, disc_path, want)
+            if found:
                 if ans not in self.roots:
                     self.roots.append(ans)
-                return candidate
-            print(f"    not found there: {candidate}")
+                return found
+            if want and self._identity(ans) not in (None, want):
+                print(f"    that is another disc of the set, not {label}")
+            else:
+                print(f"    not found there: {os.path.join(ans, disc_path)}")
 
 
 def restore_disc_record(rec, chunks, finder, by_hash, dest_path):
     """Write rec's content to dest_path; returns None, or why it could not."""
-    import zipfile
     if rec["IsFileRef"]:
         target = by_hash.get((rec["Hash"] or "").lower())
         if target is None:
@@ -594,23 +720,54 @@ def restore_disc_record(rec, chunks, finder, by_hash, dest_path):
     return None
 
 
+def choose_catalog(catalogs, include_prev):
+    """
+    The newest of catalogs that can be read, read: (path, read_disc_catalog's
+    result). One that cannot (a damaged disc) is passed over, saying so: an
+    older backup's catalog restores the files as they were then.
+    """
+    fresh = []
+    for path in catalogs:
+        try:
+            fresh.append((catalog_freshness(path), path))
+        except (sqlite3.Error, OSError) as ex:
+            print(f"warning: catalog {path} cannot be read ({ex}); passed over.", file=sys.stderr)
+    for n, (_, path) in enumerate(sorted(fresh, reverse=True)):
+        try:
+            content = read_disc_catalog(path, include_prev)
+        except (sqlite3.Error, OSError) as ex:
+            print(f"warning: catalog {path} cannot be read ({ex}); passed over.", file=sys.stderr)
+            continue
+        if n > 0:
+            print(f"warning: restoring through an older catalog, {path}: files backed up after it "
+                  "are restored as it records them, or not at all.", file=sys.stderr)
+        return path, content
+    sys.exit("error: none of the LithicBackup catalogs found can be read.")
+
+
 def run_disc_restore(roots, args):
     catalogs = [args.catalog] if args.catalog else find_catalogs(roots)
     if not catalogs:
         sys.exit("error: no LithicBackup catalog found on the discs given (LithicBackup-Catalog-*.db). "
-                 "Give the disc holding the set's latest backup, or --catalog.")
-    catalog = max(catalogs, key=catalog_freshness)
-    records, chunks, discs, by_hash = read_disc_catalog(catalog, args.prev)
+                 "Each backup burns one on its last disc: give that disc of the latest backup too, "
+                 "or --catalog.")
+    catalog, (records, chunks, discs, by_hash) = choose_catalog(catalogs, args.prev)
     print(f"Catalog: {catalog}  ({len(records):,} file(s) to restore)")
 
-    drives = sorted({split_source_path(r["SourcePath"])[0] for r in records})
+    files_of_drive = {}
+    for r in records:
+        d = split_source_path(r["SourcePath"])[0]
+        files_of_drive[d] = files_of_drive.get(d, 0) + 1
+    drives = sorted(files_of_drive)
     if args.list:
         for d in drives:
-            n = sum(1 for r in records if split_source_path(r["SourcePath"])[0] == d)
-            print(f"  Drive {d}:  {n:,} file(s)")
+            print(f"  Drive {d}:  {files_of_drive[d]:,} file(s)")
         return 0
-    mapping = parse_map_args(args.map) if args.map else prompt_for_mapping(
-        {d: {"current": True, "prev": None} for d in drives})
+    if args.map:
+        mapping = parse_map_args(args.map)
+        report_unmapped(drives, mapping, files_of_drive.get)
+    else:
+        mapping = prompt_for_mapping({d: {"current": True, "prev": None} for d in drives})
     if not mapping:
         print("No drives selected for restore. Nothing to do.")
         return 0
@@ -630,9 +787,9 @@ def run_disc_restore(roots, args):
             print(f"  would restore {rec['SourcePath']} -> {dest_path}")
             restored += 1
             continue
-        os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
         try:
-            why = restore_disc_record(rec, chunks, finder, by_hash, dest_path)
+            os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+            why = restore_to(dest_path, lambda tmp: restore_disc_record(rec, chunks, finder, by_hash, tmp))
         except Exception as ex:  # noqa: BLE001 - report and continue
             why = str(ex)
         if why is not None:
@@ -681,8 +838,7 @@ def run_restore(backup_dir, drives, mapping, args):
 
     for base in sorted(mapping):
         if base not in drives:
-            print(f"warning: drive '{base}' is not in this backup; ignoring.")
-            continue
+            continue  # report_unmapped has said so
         out_root = mapping[base]
         entry = drives[base]
 
@@ -711,20 +867,21 @@ def run_restore(backup_dir, drives, mapping, args):
                     total_files += 1
                     continue
 
-                try:
-                    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+                def write(tmp, rec=rec):
                     if rec["kind"] == "plain":
-                        copy_file(rec["abs_path"], dest_path)
+                        copy_file(rec["abs_path"], tmp)
                     elif rec["kind"] == "dedup":
-                        reassemble_dedup(rec["abs_path"], block_store_dir,
-                                         dest_path, args.verify)
+                        reassemble_dedup(rec["abs_path"], block_store_dir, tmp, args.verify)
                     else:  # fileref
                         content = resolve_fileref(rec["abs_path"], backup_dir, hash_index)
                         if content is None:
-                            open(dest_path, "wb").close()
+                            open(tmp, "wb").close()
                         else:
-                            copy_file(content, dest_path)
+                            copy_file(content, tmp)
 
+                try:
+                    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+                    restore_to(dest_path, write)
                     sz = os.path.getsize(dest_path)
                     total_files += 1
                     total_bytes += sz
@@ -789,8 +946,10 @@ def main(argv=None):
     for root in roots:
         if not os.path.isdir(root):
             sys.exit(f"error: folder not found: {root}")
-    # A disc set: several discs, a catalog given, or one found on them.
-    if args.catalog or len(roots) > 1 or find_catalogs(roots):
+    # A disc set: several discs, a catalog given, one found on them, or a disc
+    # (by its identity file) without one, which the disc set's restore asks for.
+    if (args.catalog or len(roots) > 1 or find_catalogs(roots)
+            or any(disc_identity(r) for r in roots)):
         return run_disc_restore(roots, args)
 
     backup_dir = roots[0]
@@ -812,7 +971,11 @@ def main(argv=None):
         return 0
 
     if args.map:
-        mapping = parse_map_args(args.map)
+        # --map's drives are upper-cased; the backup's folders keep the case
+        # their source paths gave them.
+        folder_of = {base.upper(): base for base in drives}
+        mapping = {folder_of.get(d, d): path for d, path in parse_map_args(args.map).items()}
+        report_unmapped(drives, mapping)
     else:
         mapping = prompt_for_mapping(drives)
 

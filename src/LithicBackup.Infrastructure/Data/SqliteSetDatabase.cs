@@ -2592,8 +2592,14 @@ internal sealed class SqliteSetDatabase : IDisposable
                     cmd.Parameters.AddWithValue("$setId", SetId);
                     cmd.ExecuteNonQuery();
                 }
-                if (HasColumn("SetIdentity", "Id"))
-                    Execute("INSERT OR IGNORE INTO main.SetIdentity (Id) SELECT Id FROM src.SetIdentity LIMIT 1");
+                // The snapshot's identity, which its discs name, replaces any the
+                // set was given before (one row: readers take it as the one).
+                if (HasColumn("SetIdentity", "Id")
+                    && Convert.ToInt64(new SqliteCommand("SELECT COUNT(*) FROM src.SetIdentity", _connection, tx).ExecuteScalar()) > 0)
+                {
+                    Execute("DELETE FROM main.SetIdentity");
+                    Execute("INSERT INTO main.SetIdentity (Id) SELECT Id FROM src.SetIdentity LIMIT 1");
+                }
 
                 // The bulk of a history, copied a range of source row ids at a time
                 // so the count can be reported and a cancel lands between batches.

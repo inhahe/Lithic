@@ -459,27 +459,28 @@ public class Imapi2DiscBurner : IDiscBurner
     {
         ct.ThrowIfCancellationRequested();
 
-        // Read the disc's own file system first, its sessions imported as a burn
-        // appending to it imports them: the volume Windows mounted can show the
-        // disc as it was before its last session until the disc is reloaded.
-        // The volume is the fallback.
+        // The mounted volume first, which is cheap; the file a caller reads (the
+        // disc's identity) is in its first session, so a volume lagging a later
+        // session still shows it. Without it there (a disc Windows has not
+        // mounted, or mounted as it was before that session), IMAPI's import of
+        // the disc's own file system, which reads the whole of it.
         return StaThread.RunAsync<string?>(() =>
         {
             dynamic recorder = new MsftDiscRecorder2();
             recorder.InitializeDiscRecorder(recorderId);
-            if (TryReadImported(recorder, discPath) is string imported)
-                return imported;
-            if (TryGetVolumePath(recorder) is not string volume)
-                return null;
-            try
+            if (TryGetVolumePath(recorder) is string volume)
             {
-                string path = Path.Combine(volume, discPath);
-                return File.Exists(path) ? File.ReadAllText(path) : null;
+                try
+                {
+                    string path = Path.Combine(volume, discPath);
+                    if (File.Exists(path))
+                        return File.ReadAllText(path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return null;
-            }
+            return TryReadImported(recorder, discPath);
         });
     }
 

@@ -1,5 +1,72 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## OPEN: the catalog's room is estimated at 1 KB a file, and a catalog can take more (seen 2026-11-23)
+
+`BackupOrchestrator.CatalogBytesEstimate` keeps the set's history, an eighth
+more, 256 KB, and 1 KB for each file the run records. Measured in
+an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog: 3,003 new files
+with paths of about 130 characters made a 4,108,288-byte catalog, about
+1.37 KB a file, more than the estimate's 3.3 MB. A run of many files with long
+paths can then find its catalog will not fit on its last disc, and leave it
+out (said in the run's failures, not silently). Proper fix: estimate each file
+by what its record really costs, which grows with its path (the path is kept
+in the record and in its indexes), measured over catalogs of known paths.
+
+## FIXED: the disc-set restore script could restore the wrong content, or leave a part-written file that a rerun skipped (seen and fixed 2026-11-23)
+
+Found by the Fable review (xhigh) of the physical-disc-identity work; each now
+has a `tools/disc_test_harness` case that fails without its fix.
+
+- **A file came off whichever disc given held its path**, though another disc
+  of the set (a later backup's, a consolidation's) or another set's disc can
+  hold other content there. Now the disc whose identity file names the record's
+  disc is searched first, and one naming another disc is passed over
+  (the-restore-script-takes-each-file-from-its-own-disc).
+- **A file that failed part-way stayed at its name**, and a rerun with the
+  missing disc skipped it as already restored. Each file is now written beside
+  its name and moved there once whole (a-failed-restore-leaves-no-part-written-file);
+  the directory-backup restore does the same.
+- **With `--prev`, version 1 restored under the latest's name**, so it was
+  skipped (or, with `--overwrite`, replaced the latest). Every earlier version
+  now gets its `.vN` tag (the-restore-script-names-every-earlier-version).
+- **One disc given without a catalog was read as a directory backup**,
+  restoring its plain files as if they were the set's. It is now known by its
+  identity file, and the script asks for the disc with the catalog
+  (the-restore-script-wants-the-catalog-of-a-lone-disc).
+- **A catalog that could not be read stopped the restore with a traceback.** It
+  is passed over, with a warning, for the next newest
+  (the-restore-script-passes-over-a-catalog-it-cannot-read).
+- **`--map c=...` restored nothing**, the catalog's drive being `C`; and a drive
+  mapped but not in the backup, or left out of `--map`, was not mentioned. Map
+  drives are upper-cased, and both are reported.
+- **A disc folder whose name held `[` found no catalog** (taken as a glob
+  pattern); **on a case-sensitive mount** (Linux, an ISO 9660 disc's names in
+  lower case) no file was found; and catalogs were opened by a case-folded path,
+  which in a case-sensitive folder names no file
+  (the-restore-script-reads-discs-whatever-their-names-case).
+
+Also from that review, in the app:
+
+- **A seed skipped a destination's `_` folder**, so a share's files were not
+  adopted, and the editor ticked no share as a source. Both now read `_` as
+  shares (a-network-source-stays-inside-backup-and-restore;
+  `tools/missing_source_test` section 7). The three copies of the source-path
+  mapping are one, `SourcePaths.Split`.
+- **An imported history kept the set's own disc identity** when the set had one
+  already, so the imported discs were not its to append to
+  (an-imported-history-takes-its-discs-identity). And the check for another set
+  holding that identity ran inside the catch that undoes a failed import: a set
+  it could not read failed an import already committed, and released its discs'
+  ids (an-import-beside-a-set-it-cannot-read-keeps-what-it-imported).
+- **The read-back threw a source file that had gone** instead of failing the
+  check (a-source-gone-before-its-read-back-fails-the-check).
+- **A disc past the plan kept room for a catalog of the set's history alone**,
+  not the run's records, and lost that room entirely once a disc had turned out
+  smaller than it claimed (an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog).
+- `Imapi2DiscBurner.ReadDiscFileAsync` read a disc's identity file through
+  IMAPI's import of the whole file system before trying the mounted volume. The
+  volume now comes first. Untested on hardware.
+
 ## FIXED: consolidation never ran, and as written would have mislabelled what it burned (seen 2026-11-22, fixed 2026-11-23)
 
 **Fixed** (see design.md, "A disc set: blank discs, consolidation, and the

@@ -4396,6 +4396,15 @@ public class MainViewModel : ViewModelBase
 
         foreach (var driveDir in rootDir.EnumerateDirectories())
         {
+            // "_" holds shares, by server and share (SourcePaths.Split): each
+            // share's top folders are ticked as a drive's are.
+            if (driveDir.Name == "_")
+            {
+                foreach (string folder in SeededShareFolders(driveDir))
+                    await sourceSelection.SelectSeededFolderAsync(folder);
+                continue;
+            }
+
             // Same filter as SeedFromExistingDirectoryAsync: accept single/
             // double-letter names, skip _prev/_blocks/etc.
             if (driveDir.Name.StartsWith('_') || driveDir.Name.Length > 2)
@@ -4436,6 +4445,32 @@ public class MainViewModel : ViewModelBase
         }
 
         sourceSelection.RefreshHasSelection();
+    }
+
+    /// <summary>
+    /// The folders a seed ticks for the shares in a mirror's "_" folder
+    /// (<paramref name="sharesDir"/>, holding server\share\...): each share's
+    /// top folders, or the share itself when it holds files only.
+    /// </summary>
+    private static List<string> SeededShareFolders(DirectoryInfo sharesDir)
+    {
+        var folders = new List<string>();
+        foreach (var server in sharesDir.EnumerateDirectories())
+        {
+            foreach (var share in server.EnumerateDirectories())
+            {
+                string shareRoot = $@"\\{server.Name}\{share.Name}";
+                var tops = share.EnumerateDirectories()
+                    .Where(d => !d.Name.StartsWith('_'))
+                    .Select(d => Path.Combine(shareRoot, d.Name))
+                    .ToList();
+                if (tops.Count > 0)
+                    folders.AddRange(tops);
+                else if (share.EnumerateFiles().Any())
+                    folders.Add(shareRoot);
+            }
+        }
+        return folders;
     }
 
     /// <summary>

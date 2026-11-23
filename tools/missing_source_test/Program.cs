@@ -363,6 +363,41 @@ internal static class Program
         Check(Find(vm4.GetSelections(), fakeR) is not null, "and the old entry is written back as it was");
         Check(vm4.MissingFolderCount == 0, "the bar stays away");
         vm4.Dispose();
+
+        // ---------------------------------------------------------------- a seed's shares
+        Console.WriteLine();
+        Console.WriteLine("=== 7. a seed ticks the folders of the shares in its mirror ===");
+        // A mirror's "_" folder holds shares, by server and share. A seed ticks
+        // each share's top folders, as a drive's: added as sources, ticked; one
+        // that cannot be reached kept as a "not found" row, ticked; seeded again,
+        // ticked, not added twice. Read-only: it only asks whether the folders
+        // exist (the reached one through this machine's admin share).
+        string top = root.Split('\\')[1];
+        string reached = $@"\\localhost\{root[0]}$\{top}";
+        string unreached = @"\\localhost\lithic-no-such-share\docs";
+        string mirror = Path.Combine(root, "mirror");
+        foreach (string folder in new[] { reached, unreached })
+        {
+            string stored = Path.Combine(mirror, "_", folder.TrimStart('\\'));
+            Directory.CreateDirectory(stored);
+            File.WriteAllText(Path.Combine(stored, "f.txt"), folder);
+        }
+        var vm5 = new SourceSelectionViewModel(catalogInfo: null, SourceSelectionViewModel.EnumerateDrives());
+        var applySeed = typeof(MainViewModel).GetMethod("ApplySeedSelectionsAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        SourceSelectionNodeViewModel[] Sources(string path) => vm5.RootNode!.Children
+            .Where(c => string.Equals(c.Path.TrimEnd('\\'), path, StringComparison.OrdinalIgnoreCase)).ToArray();
+        await (Task)applySeed.Invoke(null, [vm5, mirror])!;
+        Check(Sources(reached) is [{ IsSelected: true, IsMissing: false }],
+            $"a reached share's folder is added as a source, ticked ({reached})");
+        Check(Sources(unreached) is [{ IsSelected: true, IsMissing: true }],
+            "one that cannot be reached is kept as a \"not found\" row, ticked");
+        Sources(reached)[0].IsSelected = false;
+        await (Task)applySeed.Invoke(null, [vm5, mirror])!;
+        Check(Sources(reached) is [{ IsSelected: true }] && Sources(unreached).Length == 1,
+            "seeded again, the share's sources are ticked, not added twice");
+        Check(Find(vm5.GetSelections(), reached)?.IsSelected == true, "and saved as sources");
+        vm5.Dispose();
 #endif
 
         vm.Dispose(); vm3.Dispose();

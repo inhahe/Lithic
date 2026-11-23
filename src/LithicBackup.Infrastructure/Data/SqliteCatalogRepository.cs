@@ -968,6 +968,7 @@ public class SqliteCatalogRepository : ICatalogRepository
                 "This backup set already has backup history; history can only be imported into an empty set.");
 
         var map = new Dictionary<long, int>(oldDiscIds.Count);
+        int imported;
         try
         {
             // Directory sets get a disc record per run, continuous runs included,
@@ -977,27 +978,8 @@ public class SqliteCatalogRepository : ICatalogRepository
             for (int i = 0; i < oldDiscIds.Count; i++)
                 map[oldDiscIds[i]] = newIds[i];
 
-            int imported = await Task.Run(() => db.ImportHistoryFromAsync(sourceDatabasePath, map, rowsImported, ct), ct)
+            imported = await Task.Run(() => db.ImportHistoryFromAsync(sourceDatabasePath, map, rowsImported, ct), ct)
                 .ConfigureAwait(false);
-
-            // The set takes the snapshot's identity, so it may go on appending to
-            // its discs; unless another set here has it (the export imported
-            // beside the set it came from), when two sets would append to, and
-            // retire, the same discs: then a new one, and the discs are not its
-            // to append to.
-            if (await db.GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) is string identity)
-            {
-                foreach (var other in await GetAllBackupSetsAsync(CancellationToken.None).ConfigureAwait(false))
-                {
-                    if (other.Id != backupSetId
-                        && await GetSet(other.Id).GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) == identity)
-                    {
-                        await db.ReplaceIdentityAsync(CancellationToken.None).ConfigureAwait(false);
-                        break;
-                    }
-                }
-            }
-            return imported;
         }
         catch
         {
@@ -1006,6 +988,38 @@ public class SqliteCatalogRepository : ICatalogRepository
             await ReleaseDiscIdsAsync(map.Values).ConfigureAwait(false);
             throw;
         }
+
+        // The set takes the snapshot's identity, so it may go on appending to its
+        // discs; unless another set here has it (the export imported beside the
+        // set it came from), when two sets would append to, and retire, the same
+        // discs: then a new one, and the discs are not its to append to. A set
+        // that cannot be read is taken to have it: a set kept from appending
+        // only burns fresh discs, while two sets appending to one disc can each
+        // retire it from under the other. Done once the import is committed, so
+        // nothing here undoes it.
+        if (await db.GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) is string identity)
+        {
+            foreach (var other in await GetAllBackupSetsAsync(CancellationToken.None).ConfigureAwait(false))
+            {
+                if (other.Id == backupSetId)
+                    continue;
+                bool shared;
+                try
+                {
+                    shared = await GetSet(other.Id).GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) == identity;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    shared = true;
+                }
+                if (shared)
+                {
+                    await db.ReplaceIdentityAsync(CancellationToken.None).ConfigureAwait(false);
+                    break;
+                }
+            }
+        }
+        return imported;
     }
 
     private async Task ReleaseDiscIdsAsync(IEnumerable<int> discIds)

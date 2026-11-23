@@ -1667,6 +1667,52 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
+    /// Tick <paramref name="path"/>, a folder a seeded mirror holds that is on
+    /// no drive in the tree (a share's): the row for it below a source that
+    /// holds it; else the sources below it, the folders the user chose; else a
+    /// source of its own, added (kept as "not found" when it cannot be reached
+    /// now, as a saved source is).
+    /// </summary>
+    internal async Task SelectSeededFolderAsync(string path)
+    {
+        if (RootNode is null) return;
+        string want = path.TrimEnd('\\');
+        static bool Holds(string folder, string p) =>
+            p.Equals(folder, StringComparison.OrdinalIgnoreCase)
+            || p.StartsWith(folder + @"\", StringComparison.OrdinalIgnoreCase);
+
+        var node = RootNode.Children.FirstOrDefault(c => Holds(c.Path.TrimEnd('\\'), want));
+        if (node is not null)
+        {
+            while (!node.Path.TrimEnd('\\').Equals(want, StringComparison.OrdinalIgnoreCase))
+            {
+                await node.EnsureChildrenLoadedAsync();
+                node.IsExpanded = true;
+                var next = node.Children.FirstOrDefault(c => Holds(c.Path.TrimEnd('\\'), want));
+                if (next is null)
+                    return;
+                node = next;
+            }
+            node.IsSelected = true;
+            RefreshHasSelection();
+            return;
+        }
+
+        var within = RootNode.Children.Where(c => Holds(want, c.Path.TrimEnd('\\'))).ToList();
+        foreach (var source in within)
+            source.IsSelected = true;
+        if (within.Count == 0)
+        {
+            if (await Task.Run(() => Directory.Exists(want)))
+                AddPathNode(want, isSelected: true);
+            else
+                RootNode.Children.Add(SourceSelectionNodeViewModel.CreateMissingNode(
+                    new SourceSelection { Path = want, IsDirectory = true, IsSelected = true }, RootNode));
+        }
+        RefreshHasSelection();
+    }
+
+    /// <summary>
     /// Create a source node for a custom path and add it under the root.
     /// </summary>
     private SourceSelectionNodeViewModel AddPathNode(string path, bool isSelected)

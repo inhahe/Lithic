@@ -296,7 +296,8 @@ public class BackupOrchestrator : IBackupOrchestrator
             : DefaultDiscCapacity;
         // Such a disc keeps the room the plan's last keeps (it may turn out to
         // be the last): for what every fresh disc carries, and the catalog.
-        var (extraEvery, extraLast) = RoomKept(plan.Job, backupSetId, 0, freshCapacity);
+        var (extraEvery, extraLast) = RoomKept(plan.Job, backupSetId,
+            plan.Diff.NewFiles.Count + plan.Diff.ChangedFiles.Count, freshCapacity);
         long extraReserve = extraEvery + extraLast;
 
         // Whether a planned file will still be burned when its disc comes: there,
@@ -360,12 +361,10 @@ public class BackupOrchestrator : IBackupOrchestrator
             DiscAllocation? allocation = discIndex < allocations.Count
                 ? allocations[discIndex]
                 : null;
-            long discCapacityForDisc = allocation is not null
-                ? allocation.TotalBytes + allocation.FreeBytes
-                : freshCapacity - extraReserve;
             // Never exceed a real capacity already discovered on an earlier disc.
-            if (capacityCap.HasValue)
-                discCapacityForDisc = Math.Min(discCapacityForDisc, capacityCap.Value);
+            long discCapacityForDisc = allocation is not null
+                ? Math.Min(allocation.TotalBytes + allocation.FreeBytes, capacityCap ?? long.MaxValue)
+                : ExtraDiscCapacity(freshCapacity, capacityCap, extraReserve);
             // Numbered by the discs burned: a slot whose files all dropped out
             // burns nothing, and takes no number.
             int discSequence = sequenceBase + discsWritten + 1;
@@ -1953,6 +1952,16 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     /// <summary>
+    /// What a disc the run opens past its allocations holds for files: a fresh
+    /// disc's capacity (<paramref name="fresh"/>), within the real capacity an
+    /// earlier disc turned out to have (<paramref name="cap"/>, if one fell
+    /// short), less the room it keeps in case it is the last
+    /// (<paramref name="reserve"/>): kept out of what the disc really holds.
+    /// </summary>
+    private static long ExtraDiscCapacity(long fresh, long? cap, long reserve) =>
+        Math.Max(1, Math.Min(fresh, cap ?? long.MaxValue) - reserve);
+
+    /// <summary>
     /// A generous estimate of the catalog's size on a run's last disc: the set's
     /// history now (none for a new set), an eighth more, and a kilobyte for each
     /// of the <paramref name="filesAdded"/> files the run records.
@@ -2333,12 +2342,8 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// </summary>
     private static string GetRelativeStagingPath(string fullPath)
     {
-        string root = Path.GetPathRoot(fullPath) ?? "";
-        string relative = fullPath[root.Length..].TrimStart('\\', '/');
-        string under = fullPath.Length >= 2 && fullPath[1] == ':'
-            ? fullPath[0].ToString()
-            : Path.Combine("_", root.Trim('\\', '/'));
-        return Path.Combine(under, relative);
+        var (under, below) = SourcePaths.Split(fullPath);
+        return Path.Combine(under, below);
     }
 
     /// <summary>
