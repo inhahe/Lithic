@@ -933,6 +933,9 @@ public class SqliteCatalogRepository : ICatalogRepository
         }, ct).ConfigureAwait(false);
     }
 
+    public IHistorySnapshot OpenHistorySnapshot(int backupSetId, string snapshotPath) =>
+        new HistorySnapshot(new SqliteSetDatabase(backupSetId, snapshotPath));
+
     public async Task<int> ImportSetHistoryAsync(
         int backupSetId, string sourceDatabasePath,
         IProgress<(long Done, long Total)>? rowsImported = null, CancellationToken ct = default)

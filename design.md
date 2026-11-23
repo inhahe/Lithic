@@ -2654,6 +2654,12 @@ the reason.
   placed (or failed) there, never again where it was planned. The catalog goes
   on the last disc burned: nothing carried on or put off, and nothing left of
   the later discs' plans.
+- The catalog on a disc knows the disc it is on. Exported while the disc is
+  staged, it is given the disc's own records before the burn
+  (`ICatalogRepository.OpenHistorySnapshot`, an `IHistorySnapshot`), by the
+  same `RecordDiscAsync` that records them in the catalog after the burn (both
+  are `IDiscRecordSink`s; only the catalog's writing changes the run's state),
+  and left in one rollback-journal file, readable from the disc.
 - A file found changed at staging goes on as it now is: into a gap on the same
   disc, or else onto the next disc the run opens. Found changed a fourth time,
   it is failed ("kept changing"): a file that never stops changing would
@@ -2739,7 +2745,8 @@ a-file-too-big-for-the-open-disc-goes-whole-on-a-fresh-one,
 a-disc-opened-beyond-the-plan-holds-a-fresh-discs-worth,
 a-wait-for-a-blank-disc-locks-no-source,
 the-catalog-goes-on-the-last-disc-burned, the-plan-keeps-room-for-the-catalog,
-and a-plan-with-no-disc-in-the-drive-takes-the-sets-own.
+the-catalog-on-the-last-disc-knows-that-disc, and
+a-plan-with-no-disc-in-the-drive-takes-the-sets-own.
 
 ## Threading rules that bite
 

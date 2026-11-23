@@ -5,7 +5,7 @@ namespace LithicBackup.Core.Interfaces;
 /// <summary>
 /// CRUD operations for the SQLite backup catalog.
 /// </summary>
-public interface ICatalogRepository : IDisposable
+public interface ICatalogRepository : IDiscRecordSink, IDisposable
 {
     // --- Backup Sets ---
     Task<BackupSet> CreateBackupSetAsync(BackupSet set, CancellationToken ct = default);
@@ -76,8 +76,7 @@ public interface ICatalogRepository : IDisposable
     /// </summary>
     Task ClearBackupSetCatalogAsync(int backupSetId, CancellationToken ct = default);
 
-    // --- Discs ---
-    Task<DiscRecord> CreateDiscAsync(DiscRecord disc, CancellationToken ct = default);
+    // --- Discs (CreateDiscAsync: IDiscRecordSink) ---
     Task<DiscRecord?> GetDiscAsync(int id, CancellationToken ct = default);
     Task<IReadOnlyList<DiscRecord>> GetDiscsForBackupSetAsync(int backupSetId, CancellationToken ct = default);
     Task UpdateDiscAsync(DiscRecord disc, CancellationToken ct = default);
@@ -90,9 +89,7 @@ public interface ICatalogRepository : IDisposable
     /// </summary>
     Task<int> GetIncrementalDiscCountAsync(int backupSetId, CancellationToken ct = default);
 
-    // --- Files ---
-    Task<FileRecord> CreateFileRecordAsync(FileRecord file, CancellationToken ct = default);
-    Task UpdateFileRecordAsync(FileRecord file, CancellationToken ct = default);
+    // --- Files (CreateFileRecordAsync, UpdateFileRecordAsync: IDiscRecordSink) ---
     Task<IReadOnlyList<FileRecord>> GetFilesOnDiscAsync(int discId, CancellationToken ct = default);
 
     /// <summary>
@@ -442,8 +439,7 @@ public interface ICatalogRepository : IDisposable
     Task MarkDiscAsBadAsync(int discId, CancellationToken ct = default);
     Task<IReadOnlyList<FileRecord>> GetFilesForReplacementAsync(int badDiscId, CancellationToken ct = default);
 
-    // --- File Chunks (split files) ---
-    Task CreateFileChunkAsync(FileChunk chunk, CancellationToken ct = default);
+    // --- File Chunks (split files; CreateFileChunkAsync: IDiscRecordSink) ---
 
     /// <summary>
     /// Get the chunks for a split file. <paramref name="discId"/> identifies the
@@ -671,6 +667,13 @@ public interface ICatalogRepository : IDisposable
     /// <see cref="OperationCanceledException"/>, leaving a partial file to delete.
     /// </summary>
     Task ExportSetHistoryAsync(int backupSetId, string destinationPath, CancellationToken ct = default);
+
+    /// <summary>
+    /// Open the snapshot at <paramref name="snapshotPath"/>, written by
+    /// <see cref="ExportSetHistoryAsync"/> for <paramref name="backupSetId"/>, to
+    /// record in it the disc it is about to be burned on.
+    /// </summary>
+    IHistorySnapshot OpenHistorySnapshot(int backupSetId, string snapshotPath);
 
     /// <summary>
     /// Load a history snapshot written by <see cref="ExportSetHistoryAsync"/> into

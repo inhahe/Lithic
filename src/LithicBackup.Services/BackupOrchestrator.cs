@@ -1017,11 +1017,127 @@ public class BackupOrchestrator : IBackupOrchestrator
                 bool lastDisc = carry is null && overflowFiles.Count == 0 && reQueuedFiles.Count == 0
                     && allocations.Skip(discIndex + 1).All(a => a.Files.All(f =>
                         takenForward.Contains(f) || !File.Exists(f.FullPath)));
+                // This disc's records: written to the catalog once it is burned
+                // (final), and before that to the history snapshot burned on it,
+                // which must know the disc it is on. Only the final writing changes
+                // the run's state (a split's record, the versions), so the snapshot
+                // is given copies.
+                async Task RecordDiscAsync(IDiscRecordSink into, bool final)
+                {
+                    var disc = await into.CreateDiscAsync(new DiscRecord
+                    {
+                        BackupSetId = backupSetId,
+                        Label = discLabel,
+                        SequenceNumber = discSequence,
+                        MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
+                        FilesystemType = filesystemType,
+                        Capacity = discCapacity,
+                        BytesUsed = stagedFiles.Sum(sf => sf.StagedSizeBytes),
+                        IsMultisession = consolidating is null,
+                        Status = BurnSessionStatus.Completed,
+                        CreatedUtc = DateTime.UtcNow,
+                        LastWrittenUtc = DateTime.UtcNow,
+                    }, ct);
+
+                    var splitRecords = new Dictionary<SplitContext, FileRecord>();
+                    foreach (var staged in stagedFiles)
+                    {
+                        // --- Split-file chunk ---
+                        // Each chunk of a split file is staged on its own disc. The
+                        // owning record is created with the first chunk, hidden
+                        // (deleted) until its last is recorded: a run stopped between
+                        // a split's discs must leave the file's older copies the ones
+                        // restore reads, not one with chunks missing.
+                        if (staged.Split is { } sc && staged.Chunk is { } chunk)
+                        {
+                            if (!splitRecords.TryGetValue(sc, out var record))
+                            {
+                                if (sc.Record is { } earlier)
+                                    record = final ? earlier : earlier.Copy();
+                                else
+                                {
+                                    int splitVersion = consolidating is not null
+                                        ? consolidating[sc.Source.FullPath].Version
+                                        : versionInfo.TryGetValue(sc.Source.FullPath, out var svi) ? svi.MaxVersion + 1
+                                        : 1;
+                                    // The snapshot's size (the chunks' lengths), not the
+                                    // planned one: the bytes written, the source grown or not.
+                                    record = await into.CreateFileRecordAsync(new FileRecord
+                                    {
+                                        DiscId = disc.Id,
+                                        SourcePath = sc.Source.FullPath,
+                                        DiscPath = chunk.DiscFilename,
+                                        SizeBytes = sc.Size,
+                                        Hash = sc.Hash,
+                                        IsZipped = false,
+                                        IsSplit = true,
+                                        Version = splitVersion,
+                                        SourceLastWriteUtc = sc.Source.LastWriteUtc,
+                                        BackedUpUtc = BackedUpUtcOf(sc.Source.FullPath),
+                                        IsDeleted = true,
+                                    }, ct);
+                                    if (final)
+                                    {
+                                        versionInfo[sc.Source.FullPath] = new FileVersionInfo(
+                                            splitVersion, sc.Size, sc.Source.LastWriteUtc, false, false, sc.Hash);
+                                        sc.Record = record;
+                                        sc.FileRecordId = record.Id;
+                                    }
+                                }
+                                splitRecords[sc] = record;
+                            }
+
+                            await into.CreateFileChunkAsync(new FileChunk
+                            {
+                                FileRecordId = record.Id,
+                                DiscId = disc.Id,
+                                Sequence = chunk.Sequence,
+                                Offset = chunk.Offset,
+                                Length = chunk.Length,
+                                DiscFilename = chunk.DiscFilename,
+                            }, ct);
+                            if (chunk.Offset + chunk.Length >= sc.Size)
+                            {
+                                record.IsDeleted = false;
+                                await into.UpdateFileRecordAsync(record, ct);
+                            }
+                            continue;
+                        }
+
+                        // Taken as it was staged: what the disc holds, which the live
+                        // source, read now, may no longer be. The version was fixed at
+                        // staging (see fileVersion), so the recorded DiscPath is the
+                        // versioned path burned.
+                        if (final)
+                            versionInfo[staged.Source.FullPath] = new FileVersionInfo(
+                                staged.Version, staged.ContentSize, staged.Source.LastWriteUtc, false, false, staged.Hash!);
+                        await into.CreateFileRecordAsync(new FileRecord
+                        {
+                            DiscId = disc.Id,
+                            SourcePath = staged.Source.FullPath,
+                            DiscPath = VersionedDiscPath(staged.StagedPath, staged.Version),
+                            SizeBytes = staged.ContentSize,
+                            Hash = staged.Hash!,
+                            IsZipped = staged.IsZipped,
+                            IsSplit = staged.IsSplit,
+                            Version = staged.Version,
+                            SourceLastWriteUtc = staged.Source.LastWriteUtc,
+                            BackedUpUtc = BackedUpUtcOf(staged.Source.FullPath),
+                        }, ct);
+                    }
+                }
+
                 string? catalogStagedPath = null;
                 if (plan.Job.IncludeCatalogOnDisc && lastDisc)
                 {
                     catalogStagedPath = Path.Combine(stagingDir, "LithicBackup-Catalog.db");
                     await _catalog.ExportSetHistoryAsync(backupSetId, catalogStagedPath, ct);
+                    using (var snapshot = _catalog.OpenHistorySnapshot(backupSetId, catalogStagedPath))
+                    using (var snapshotTx = await snapshot.BeginTransactionAsync(ct))
+                    {
+                        await RecordDiscAsync(snapshot, final: false);
+                        snapshotTx.Complete();
+                    }
                     string softwareDir = Path.Combine(stagingDir, "LithicBackup-Software");
                     long room = discCapacity + (allocation?.ReservedBytes ?? 0)
                         - stagedFiles.Sum(sf => sf.StagedSizeBytes)
@@ -1175,103 +1291,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
                 // Record this disc and its files in the catalog.
                 using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct);
-
-                var discRecord = await _catalog.CreateDiscAsync(new DiscRecord
-                {
-                    BackupSetId = backupSetId,
-                    Label = discLabel,
-                    SequenceNumber = discSequence,
-                    MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
-                    FilesystemType = burnOptions.FilesystemType,
-                    Capacity = discCapacity,
-                    BytesUsed = discBytesUsed,
-                    IsMultisession = burnOptions.Multisession,
-                    Status = BurnSessionStatus.Completed,
-                    CreatedUtc = DateTime.UtcNow,
-                    LastWrittenUtc = DateTime.UtcNow,
-                }, ct);
-
-                foreach (var staged in stagedFiles)
-                {
-                    // --- Split-file chunk ---
-                    // Each chunk of a split file is staged individually and may
-                    // land on a different disc. The owning FileRecord is created
-                    // once (with the first chunk); every chunk — including those on
-                    // later discs — attaches to it.
-                    if (staged.Split is not null && staged.Chunk is not null)
-                    {
-                        var sc = staged.Split;
-                        if (sc.FileRecordId < 0)
-                        {
-                            int splitVersion = consolidating is not null
-                                ? consolidating[sc.Source.FullPath].Version
-                                : versionInfo.TryGetValue(sc.Source.FullPath, out var svi) ? svi.MaxVersion + 1
-                                : 1;
-                            // Use the snapshot's actual size (== sum of chunk
-                            // lengths), not the planned scan size, so the record's
-                            // SizeBytes matches the bytes actually written even if the
-                            // source grew between planning and the split.
-                            versionInfo[sc.Source.FullPath] = new FileVersionInfo(
-                                splitVersion, sc.Size, sc.Source.LastWriteUtc, false, false, sc.Hash);
-
-                            // Hidden (deleted) until its last chunk is recorded: a
-                            // run stopped between a split's discs must leave the
-                            // file's older copies the ones restore reads, not one
-                            // with chunks missing.
-                            sc.Record = await _catalog.CreateFileRecordAsync(new FileRecord
-                            {
-                                DiscId = discRecord.Id,
-                                SourcePath = sc.Source.FullPath,
-                                DiscPath = staged.Chunk.DiscFilename,
-                                SizeBytes = sc.Size,
-                                Hash = sc.Hash,
-                                IsZipped = false,
-                                IsSplit = true,
-                                Version = splitVersion,
-                                SourceLastWriteUtc = sc.Source.LastWriteUtc,
-                                BackedUpUtc = BackedUpUtcOf(sc.Source.FullPath),
-                                IsDeleted = true,
-                            }, ct);
-                            sc.FileRecordId = sc.Record.Id;
-                        }
-
-                        staged.Chunk.FileRecordId = sc.FileRecordId;
-                        staged.Chunk.DiscId = discRecord.Id;
-                        await _catalog.CreateFileChunkAsync(staged.Chunk, ct);
-                        if (staged.Chunk.Offset + staged.Chunk.Length >= sc.Size && sc.Record is { } whole)
-                        {
-                            whole.IsDeleted = false;
-                            await _catalog.UpdateFileRecordAsync(whole, ct);
-                        }
-                        continue;
-                    }
-
-                    // Taken as it was staged: what the disc holds, which the live
-                    // source, read now, may no longer be.
-                    string hash = staged.Hash!;
-
-                    // The version was fixed at staging time (see fileVersion) so the
-                    // recorded DiscPath matches the versioned path actually burned.
-                    int version = staged.Version;
-                    // Update the lookup so subsequent files in this same run get
-                    // the correct version (shouldn't happen, but be safe).
-                    versionInfo[staged.Source.FullPath] = new FileVersionInfo(
-                        version, staged.ContentSize, staged.Source.LastWriteUtc, false, false, hash);
-
-                    await _catalog.CreateFileRecordAsync(new FileRecord
-                    {
-                        DiscId = discRecord.Id,
-                        SourcePath = staged.Source.FullPath,
-                        DiscPath = VersionedDiscPath(staged.StagedPath, staged.Version),
-                        SizeBytes = staged.ContentSize,
-                        Hash = hash,
-                        IsZipped = staged.IsZipped,
-                        IsSplit = staged.IsSplit,
-                        Version = version,
-                        SourceLastWriteUtc = staged.Source.LastWriteUtc,
-                        BackedUpUtc = BackedUpUtcOf(staged.Source.FullPath),
-                    }, ct);
-                }
+                await RecordDiscAsync(_catalog, final: true);
 
                 // Commit the catalog updates.
                 tx.Complete();

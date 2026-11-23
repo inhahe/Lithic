@@ -2755,6 +2755,17 @@ internal sealed class SqliteSetDatabase : IDisposable
     // Helpers
     // ---------------------------------------------------------------
 
+    /// <summary>
+    /// Checkpoint, and leave the database in rollback-journal mode: one file with
+    /// no -wal or -shm beside it, as a snapshot to burn or carry must be (a
+    /// write-ahead-logged database cannot be opened from read-only media).
+    /// </summary>
+    internal void LeaveInOneFile()
+    {
+        Execute("PRAGMA wal_checkpoint(TRUNCATE)");
+        Execute("PRAGMA journal_mode=DELETE");
+    }
+
     private void Execute(string sql)
     {
         using var cmd = _connection.CreateCommand();

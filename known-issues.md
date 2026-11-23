@@ -47,14 +47,14 @@ decision: it changes what is written to every disc, discs burned before have no
 identity file (they would stay grouped as now), and reading the drive's volume
 is hardware-untested here.
 
-## OPEN: the catalog on a run's last disc leaves out that disc's own files (seen 2026-11-23)
+## FIXED: the catalog on a run's last disc left out that disc's own files (seen and fixed 2026-11-23)
 
-`ExecuteAsync` exports the set's history (`ExportSetHistoryAsync`) while it
-stages the run's last disc, before the burn, and records that disc's files
-only after the burn: the copy burned on the disc knows every disc but itself.
-Imported on another computer (`ImportSetHistoryAsync`), it cannot restore the
-files on the very disc it came from. The fix: add the disc's own disc and file
-records to the exported copy before it is burned, as they will be recorded.
+`ExecuteAsync` exported the set's history while it staged the run's last
+disc, and recorded that disc's files only after the burn: the copy burned on
+the disc knew every disc but itself, so, imported on another computer, it
+could not restore the files on the very disc it came from. The disc's records
+are now written into the copy before the burn (`OpenHistorySnapshot`), by the
+same code that records them in the catalog after it.
 
 ## OPEN (needs a decision): "include the software on each disc" has no way to be turned on (seen 2026-11-23)
 

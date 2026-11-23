@@ -49,10 +49,14 @@ public class FileRecord
     public bool IsFileRef { get; set; }
 
     /// <summary>
-    /// Whether this file version has been marked as deleted by retention policy.
-    /// Optical media cannot physically delete, but excluded from consolidation.
+    /// Whether this record is hidden: its version deleted by retention policy
+    /// (optical media cannot physically delete), or a split copy whose last chunk
+    /// is not recorded yet. Restore and the latest-version queries skip it.
     /// </summary>
     public bool IsDeleted { get; set; }
+
+    /// <summary>A copy of every field, to change without changing this one.</summary>
+    public FileRecord Copy() => (FileRecord)MemberwiseClone();
 
     public DateTime SourceLastWriteUtc { get; set; }
     public DateTime BackedUpUtc { get; set; }

@@ -1358,6 +1358,39 @@ await runner.Run("a-plan-with-no-disc-in-the-drive-takes-the-sets-own", async ws
         $"a fresh disc holds the set's 200,000 bytes (got {plan?.FreshDiscCapacityBytes})");
 });
 
+await runner.Run("the-catalog-on-the-last-disc-knows-that-disc", async ws =>
+{
+    // Two runs, the catalog on each one's disc. Imported into a fresh set, the
+    // second disc's copy knows every disc, its own included: every file
+    // restores from it alone.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("h/a.bin", 300_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true);
+    var b = ws.MakeTree(("h/b.bin", 300_000));
+    var all = a.Concat(b).ToList();
+    var (_, second) = await ws.Backup(all, burner: burner, capacityBytes: 4_700_000, includeCatalog: true,
+        existingSetId: ws.BackupSetId);
+    ws.Assert(second.Success && second.DiscsWritten == 1, $"the second run burns one disc ({second.DiscsWritten})");
+    string snapshot = Path.Combine(burner.GetDiscPath(Workspace.RecorderId, 2), "LithicBackup-Catalog.db");
+    string mode = "";
+    if (File.Exists(snapshot))
+    {
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={snapshot};Mode=ReadOnly;Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode";
+        mode = (string)cmd.ExecuteScalar()!;
+    }
+    ws.Assert(mode == "delete", $"the second disc's catalog is one file, in rollback mode ({mode})");
+    var fresh = await ws.Catalog.CreateBackupSetAsync(new BackupSet { Name = "imported", CreatedUtc = DateTime.UtcNow });
+    int imported = File.Exists(snapshot) ? await ws.Catalog.ImportSetHistoryAsync(fresh.Id, snapshot) : 0;
+    ws.Assert(imported == 2, $"both files' records imported ({imported})");
+    ws.BackupSetId = fresh.Id;
+    var lz = await ws.RestoreAndVerifyLazy(burner, all, LazySelectionMode.ByFilePath);
+    ws.Assert(lz.Mismatches == 0 && lz.Restored == 2,
+        $"every file restores from the imported copy: {lz.Mismatches} mismatches, {lz.Restored} restored");
+});
+
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);
 return runner.Report();
 
