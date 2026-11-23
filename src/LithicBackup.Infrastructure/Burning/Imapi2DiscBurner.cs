@@ -304,10 +304,8 @@ public class Imapi2DiscBurner : IDiscBurner
             }
 
             // 8. Optional post-burn read-back verification, of a session already
-            //    written: a cancel ends only the read-back, so the caller records
-            //    the disc (unverified) before it stops. Thrown here, the session
-            //    would be on the disc and in no record, and the next append would
-            //    meet its paths.
+            //    written: a cancel now is a read-back unfinished, not a burn undone
+            //    (see IDiscBurner.BurnAsync).
             if (options.VerifyAfterBurn)
             {
                 try
@@ -316,6 +314,7 @@ public class Imapi2DiscBurner : IDiscBurner
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    throw new ReadBackIncompleteException("The read-back after the burn was cancelled.", cancelled: true);
                 }
             }
 
@@ -380,10 +379,10 @@ public class Imapi2DiscBurner : IDiscBurner
 
         if (volumeRoot is null || !Directory.Exists(volumeRoot))
         {
-            throw new BurnException(
+            throw new ReadBackIncompleteException(
                 "Post-burn verification could not read the disc back: the drive did not "
                 + "remount the newly written media within the timeout. The burn itself "
-                + "completed; re-insert the disc and run Verify Integrity to check it.");
+                + "completed; re-insert the disc and run Verify Integrity to check it.", cancelled: false);
         }
 
         // Block on the async verifier — we're already on a dedicated STA thread.

@@ -1,3 +1,4 @@
+using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Models;
 
 namespace LithicBackup.Core.Interfaces;
@@ -17,7 +18,13 @@ public interface IDiscBurner
     /// Burn a set of files to disc. Each <see cref="BurnItem"/> maps a path as it
     /// should appear on the disc to the absolute path of the source bytes to read.
     /// The source may be a temporary staging copy or, in burn-in-place mode, the
-    /// original file held under a read lock for the duration of the burn.
+    /// original file held under a read lock for the duration of the burn. Once
+    /// the session is written it is on the disc, whatever the read-back after it
+    /// (<see cref="BurnOptions.VerifyAfterBurn"/>) finds: that read-back's end,
+    /// short of a match, is <see cref="ReadBackFailedException"/> (the session
+    /// is wrong) or <see cref="ReadBackIncompleteException"/> (unchecked:
+    /// cancelled, or the disc not readable). Any other exception, a cancel
+    /// included, is a burn that left no usable session.
     /// </summary>
     Task BurnAsync(
         string recorderId,

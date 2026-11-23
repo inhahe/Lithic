@@ -5416,12 +5416,13 @@ public class MainViewModel : ViewModelBase
             AskOverApp(
                 $"Nothing in \"{set.Name}\" can be consolidated: every disc in use holds a file's latest "
                 + "version that changed or is gone since it was backed up, or is more than half full of "
-                + "latest versions. (The discs backups append to retire only all together.)",
+                + "latest versions. (The discs backups append to retire only all together, and only when "
+                + "their files would take fewer fresh discs than they are.)",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             Abandon();
             return;
         }
-        string question = DescribeConsolidation(plan) + (plan.Worthwhile
+        string question = DescribeConsolidation(plan) + (plan.Worthwhile || plan.Rescued > 0
             ? "\n\nConsolidate now?"
             : $"\n\nThat would not leave fewer than the {plan.DiscsInUse:N0} disc(s) in use now. Consolidate anyway?");
         if (AskOverApp(question, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
@@ -5502,8 +5503,12 @@ public class MainViewModel : ViewModelBase
             // backup's.
             if (before.Length > 0)
             {
-                foreach (var failed in result.Burn.FailedFiles)
+                const int told = 20;
+                foreach (var failed in result.Burn.FailedFiles.Take(told))
                     detail += $"\nNot done: {failed.Path}: {failed.Error}";
+                if (result.Burn.FailedFiles.Count > told)
+                    detail += $"\n... and {result.Burn.FailedFiles.Count - told:N0} more not done "
+                        + "(Consolidate Discs... again lists them all).";
                 progressVm.CompleteBurn(true, "", before + detail);
             }
             else

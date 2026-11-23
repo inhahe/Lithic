@@ -2625,11 +2625,21 @@ inserts a blank simulated disc. Without a request a backup burns on whatever is
 in the drive, and the others fail with the reason.
 
 - Once a disc is burned it is recorded, a cancel notwithstanding: written and
-  unrecorded, the next run would append the same paths to it. A cancel during
-  the read-back after the write ends only the read-back (both burners), and the
-  disc is recorded unverified before the run stops.
-- A run stages in a folder of its own (set, run, disc number): another set's
-  run may stage a disc of the same number meanwhile.
+  unrecorded, the next run would append the same paths to it. A burner tells a
+  read-back's end apart from a burn's (`IDiscBurner.BurnAsync`): after the
+  session is written, `ReadBackFailedException` (the session is wrong) or
+  `ReadBackIncompleteException` (unchecked: cancelled, or the disc not readable
+  again). A failed read-back sets the disc aside and burns the slot once more on
+  a blank disc, as a disc that held less than it claimed is (`ReplanFromHere`);
+  a second failure ends the run. An unfinished one, in a backup, records the
+  disc all the same, then stops the run if it was cancelled, or reports the disc
+  as burned and not read back. A consolidation's disc is closed, so nothing will
+  append to it, and an unfinished read-back leaves it unrecorded: the discs it
+  would retire go on its word. A run that burned all its discs is finished, a
+  late cancel notwithstanding.
+- A run stages in a folder per set and disc number: another set's run may
+  stage a disc of that number meanwhile, and the set's next run stages that
+  disc there again, clearing what a run that died left.
 - The disc in the drive is never erased: nothing says which disc it is, and
   the records of the files on it would point at nothing. Nothing in the app
   erases a disc; `RewriteCount` stays in the schema for the catalogs that have
@@ -2665,10 +2675,10 @@ in the drive, and the others fail with the reason.
   got it, its last planned disc's files all dropping out at staging. This
   computer's catalog has it all. The software goes on fresh discs only: an
   appended session would meet its paths on the disc's earlier one.
-- A disc record's `Capacity` is what the disc holds, as a fresh disc for the
-  set is planned (the fresh capacity, or less after one held less than it
-  claimed): never what its files could fill, nor an appended session's share.
-  `FreshDiscCapacity` reads it back.
+- A disc record's `Capacity` is what the disc holds: the fresh capacity
+  planned, no more than the disc in the drive's total, and less after a disc
+  held less than it claimed; never what its files could fill, nor an appended
+  session's share. `FreshDiscCapacity` reads it back.
 - A disc the run opens beyond its plan (to finish a split, or for files put
   off) holds a fresh disc's worth.
 - Discs are numbered by those burned. A planned disc whose files all dropped
@@ -2790,8 +2800,10 @@ a-plan-keeps-the-catalogs-room-within-the-disc,
 a-cancel-after-the-write-still-records-the-disc,
 another-sets-session-does-not-meet-this-ones-catalog,
 full-open-discs-are-not-moved-for-nothing,
-the-software-goes-only-on-a-fresh-disc, and
-an-open-disc-without-room-for-the-catalog-is-not-packed-onto.
+the-software-goes-only-on-a-fresh-disc,
+an-open-disc-without-room-for-the-catalog-is-not-packed-onto,
+a-consolidation-cancelled-in-its-read-back-retires-nothing, and
+a-disc-failing-its-read-back-is-burned-again.
 
 ## Threading rules that bite
 

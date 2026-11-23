@@ -369,7 +369,8 @@ public class SimulatedDiscBurner : IDiscBurner
         OnSessionWritten?.Invoke();
 
         // Post-burn read-back verification, as the real burner does it: of a
-        // session already written, so a cancel ends only the read-back.
+        // session already written, so its end short of a match is a read-back's,
+        // not a burn's (see IDiscBurner.BurnAsync).
         if (options.VerifyAfterBurn)
         {
             try
@@ -386,7 +387,7 @@ public class SimulatedDiscBurner : IDiscBurner
                         Elapsed = sw.Elapsed,
                     });
                     await Task.Delay(300, ct);
-                    throw new BurnException(
+                    throw new ReadBackFailedException(
                         "Simulated post-burn verification failed: data mismatch on disc.");
                 }
 
@@ -402,7 +403,7 @@ public class SimulatedDiscBurner : IDiscBurner
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                // Written, not read back: the caller records it, then stops.
+                throw new ReadBackIncompleteException("The read-back after the burn was cancelled.", cancelled: true);
             }
         }
     }

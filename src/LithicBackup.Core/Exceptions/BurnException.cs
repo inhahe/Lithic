@@ -7,6 +7,22 @@ public class BurnException : Exception
     public BurnException(string message, Exception innerException) : base(message, innerException) { }
 }
 
+/// <summary>
+/// A burn whose session was written, and whose read-back found it not matching
+/// its sources: the disc holds the session, and is not to be trusted.
+/// </summary>
+public class ReadBackFailedException(string message) : BurnException(message);
+
+/// <summary>
+/// A burn whose session was written, and whose read-back did not finish: it was
+/// cancelled (<see cref="Cancelled"/>), or the disc could not be read back to
+/// check. The disc holds the session, unverified.
+/// </summary>
+public class ReadBackIncompleteException(string message, bool cancelled) : BurnException(message)
+{
+    public bool Cancelled { get; } = cancelled;
+}
+
 public class MediaFullException : BurnException
 {
     public long RequiredBytes { get; }

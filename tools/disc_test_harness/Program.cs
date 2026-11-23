@@ -1613,6 +1613,47 @@ await runner.Run("an-open-disc-without-room-for-the-catalog-is-not-packed-onto",
         $"one fresh disc ({second.DiscsWritten}, {string.Join("; ", second.FailedFiles.Select(f => f.Path))})");
 });
 
+await runner.Run("a-consolidation-cancelled-in-its-read-back-retires-nothing", async ws =>
+{
+    // Four runs, a session each; the consolidation onto one fresh disc is
+    // cancelled while that disc is read back. Unverified, the disc is not
+    // recorded, and no disc retires on its word.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("cr/a.bin", 30_000), ("cr/b.bin", 30_000), ("cr/c.bin", 30_000), ("cr/d.bin", 30_000));
+    await ws.BackupEachAsync(burner, srcs);
+    var before = await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId);
+    var orch = ws.BuildOrchestrator(burner);
+    var plan = await orch.PlanConsolidationAsync(ws.JobFor(srcs, capacityBytes: 200_000));
+    ws.Assert(plan.Worthwhile && plan.DiscsNeeded == 1, $"one fresh disc for four ({plan.DiscsNeeded}, {plan.Worthwhile})");
+    using var cts = new CancellationTokenSource();
+    burner.OnSessionWritten = cts.Cancel;
+    bool cancelled = false;
+    try { await orch.ConsolidateAsync(plan, requestBlankDisc: ws.BlankDiscs(burner), ct: cts.Token); }
+    catch (OperationCanceledException) { cancelled = true; }
+    burner.OnSessionWritten = null;
+    var after = await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId);
+    ws.Assert(cancelled, "the consolidation ends cancelled");
+    ws.Assert(after.Count == before.Count && after.All(d => d.Status != BurnSessionStatus.Superseded),
+        $"no disc recorded, none retired ({before.Count} then {after.Count})");
+});
+
+await runner.Run("a-disc-failing-its-read-back-is-burned-again", async ws =>
+{
+    // The first burn's read-back finds it wrong: that disc is set aside, and
+    // the run burns it again on a blank disc, recording that one.
+    int written = 0;
+    var burner = ws.NewBurner(b => b.SimulateVerifyFailure = true);
+    burner.OnSessionWritten = () => { if (++written == 2) burner.SimulateVerifyFailure = false; };
+    var srcs = ws.MakeTree(("rf/a.bin", 40_000));
+    var (_, result) = await ws.Backup(srcs, burner: burner);
+    burner.OnSessionWritten = null;
+    ws.Assert(result.Success && result.DiscsWritten == 1 && burner.BurnsAttempted == 2 && ws.BlankDiscRequests.Count == 1,
+        $"burned twice, recorded once ({result.Success}, {result.DiscsWritten}, {burner.BurnsAttempted} burns, "
+        + $"{ws.BlankDiscRequests.Count} discs asked for)");
+    var r = await ws.RestoreAndVerify(burner, srcs);
+    ws.Assert(r.Mismatches == 0, $"restore from the second disc: {r.Mismatches} mismatches");
+});
+
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);
 return runner.Report();
 

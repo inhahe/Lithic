@@ -41,6 +41,13 @@ the source's path and version, nothing of the set), and IMAPI refuses the
 duplicate name: the backup fails until a blank disc goes in. (The catalogs no
 longer collide: each is named by the run.)
 
+Consolidation's rule for retiring the open discs suffers the same way: it
+retires them when their latest versions take fewer fresh discs than there are
+open records, which, counting sessions, can re-burn a full physical disc onto
+one fresh disc for no gain (five sessions on one full DVD); counting bytes
+instead would refuse to gather several nearly empty physical discs. With a disc
+identity it compares physical discs.
+
 The fix is a physical disc identity. The likely shape: each session written
 carries a small identity file (set id and the disc's first record id); before
 appending, the burner reads the disc in the drive (its volume, through the
@@ -76,7 +83,20 @@ same code that records them in the catalog after it.
 `BackupJob.IncludeSoftwareOnDisc` copies the app's folder onto every disc
 (`CopySoftwareToStaging`), and the plan keeps room for it, but nothing sets it:
 no option in the GUI, none in `JobOptions`. Either expose it (a set option,
-saved with the set) or remove it.
+saved with the set) or remove it. Exposed, the plan's room for it must leave out
+an appended first disc, which the software is not burned on (it is kept on
+every disc now, so a run asks for a blank disc where the session would fit).
+
+## OPEN: a staged path past MAX_PATH fails the burn (seen 2026-11-23)
+
+In copy-to-temp mode a deep source path, under
+`%TEMP%\LithicBackup\set12-disc-7\C\...`, can exceed 260 characters:
+`File.Copy` copes, but `Imapi2DiscBurner` opens each staged file with
+`SHCreateStreamOnFileEx`, and the app declares no `longPathAware`, so the burn
+fails at `AddFile`. Older than the consolidation batch. The fix: declare
+`longPathAware` in the app manifest and confirm `SHCreateStreamOnFileEx` takes
+the long path (or pass it `\\?\`-prefixed), on a machine with long paths
+enabled.
 
 ## FIXED: a disc's plan kept no room for the catalog, and split files the open disc could not hold (seen and fixed 2026-11-23)
 

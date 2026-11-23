@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using LithicBackup.Core;
+using LithicBackup.Core.Exceptions;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 using LithicBackup.Infrastructure.FileSystem;
@@ -297,10 +298,13 @@ public class BackupOrchestrator : IBackupOrchestrator
         // Whether a disc of this run has the catalog, or the run said why not.
         bool catalogAccountedFor = false;
 
-        // This run, among any other set's and any earlier one's: its staging
-        // folders (another set's run may stage a disc of the same number at the
-        // same time) and its catalogs' names (a session appended to an open disc,
-        // the set's or another's, must not meet an earlier session's copy).
+        // Whether the slot being burned has been burned once already, its disc
+        // failing its read-back: a second failure ends the run.
+        bool retriedReadBack = false;
+
+        // This run, among any earlier one's: its catalogs' names (a session
+        // appended to an open disc, the set's or another set's, must not meet an
+        // earlier session's copy).
         string runStamp = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture);
 
         // What a burn to the drive appends: whether the disc in it takes a
@@ -370,8 +374,10 @@ public class BackupOrchestrator : IBackupOrchestrator
             });
 
             // Stage files to a temp directory.
-            string stagingDir = Path.Combine(Path.GetTempPath(), "LithicBackup",
-                $"set{backupSetId}-{runStamp}-disc-{discSequence}");
+            // Staged apart from another set's run (it may stage a disc of the same
+            // number meanwhile), and where the set's next run stages that disc
+            // again, which clears what a run that died left.
+            string stagingDir = Path.Combine(Path.GetTempPath(), "LithicBackup", $"set{backupSetId}-disc-{discSequence}");
             ForceDeleteDirectory(stagingDir);
             Directory.CreateDirectory(stagingDir);
 
@@ -1083,8 +1089,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                         // What the disc holds, as a fresh disc for the set is planned
                         // (read back by FreshDiscCapacity): not what its files could
                         // fill, nor an appended session's share.
-                        Capacity = capacityCap is long held ? Math.Min(freshCapacity, held) : freshCapacity,
-                        BytesUsed = stagedFiles.Sum(sf => sf.StagedSizeBytes),
+                        Capacity = Math.Min(Math.Min(freshCapacity, capacityCap ?? long.MaxValue),
+                            media is { TotalCapacityBytes: > 0 } inDrive ? inDrive.TotalCapacityBytes : long.MaxValue),
+                        BytesUsed = stagedBytes,
                         IsMultisession = consolidating is null,
                         Status = BurnSessionStatus.Completed,
                         CreatedUtc = DateTime.UtcNow,
@@ -1265,31 +1272,12 @@ public class BackupOrchestrator : IBackupOrchestrator
                 if (catalogStagedPath is not null)
                     burnItems.Add(new BurnItem(catalogName, catalogStagedPath));
 
-                try
+                // Every file not yet on a recorded disc, packed again at capacity
+                // onto this slot and after it, the carry, put-off and gap state reset
+                // (the re-packed allocations own the remainder now): for this slot to
+                // be burned again on a fresh disc, the one in the drive abandoned.
+                void ReplanFromHere(long capacity, string why)
                 {
-                    await _burner.BurnAsync(recorderId, burnItems, burnOptions, burnProgress, ct);
-                }
-                catch (DiscCapacityExceededException capEx) when (!hadIncomingCarry)
-                {
-                    // The media physically held less than it reported and ran out of
-                    // room mid-burn. The partially-written disc is abandoned; nothing was
-                    // recorded in the catalog yet (recording happens only after a clean
-                    // burn), so there is nothing to roll back. Cap every future disc to
-                    // the observed real capacity, re-pack every not-yet-burned file at
-                    // that size, splice the fresh allocations into this slot, and retry
-                    // WITHOUT advancing discIndex. The finally below releases the in-place
-                    // read locks and cleans the staging dir before the retry.
-                    //
-                    // (When a split spanned INTO this disc from a prior, already-recorded
-                    // disc — hadIncomingCarry — this handler is skipped and the exception
-                    // aborts the run, because restarting the whole file would double-write
-                    // the chunks already committed to the good disc. That is the existing
-                    // safe fail behaviour, preserved for that narrow case.)
-                    long observed = Math.Max(1, capEx.ObservedCapacityBytes);
-                    capacityCap = capacityCap.HasValue
-                        ? Math.Min(capacityCap.Value, observed)
-                        : observed;
-
                     var remaining = new List<ScannedFile>();
                     var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     void AddRemaining(ScannedFile f)
@@ -1305,12 +1293,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                             if (!takenForward.Contains(f))
                                 AddRemaining(f);
 
-                    var repacked = PackKeepingRoom(
-                        remaining, capacityCap.Value, capacityCap.Value, plan.Job, backupSetId, remaining.Count);
+                    var repacked = PackKeepingRoom(remaining, capacity, capacity, plan.Job, backupSetId, remaining.Count);
                     allocations = allocations.Take(discIndex).Concat(repacked).ToList();
-
-                    // The remainder is now owned by the re-packed allocations; reset the
-                    // carry/overflow/re-queue state so nothing is double-placed.
                     carry = null;
                     overflowFiles.Clear();
                     reQueuedFiles.Clear();
@@ -1320,17 +1304,63 @@ public class BackupOrchestrator : IBackupOrchestrator
                     {
                         CurrentDisc = discSequence,
                         TotalDiscs = Math.Max(Math.Max(plan.TotalDiscsRequired, sequenceBase + allocations.Count), discSequence),
-                        CurrentFile = "Disc over-reported its capacity — re-planning onto more discs...",
-                        StatusMessage = $"Disc {discSequence} holds only ~{observed:N0} bytes; re-planning the remaining files.",
+                        CurrentFile = "Burning the disc again on a blank one...",
+                        StatusMessage = why,
                         BytesWrittenTotal = totalBytesWritten,
                         BytesTotalAll = plan.TotalBytes,
                     });
-
                     abandonedDisc = true;
-                    continue; // retry this disc slot with the smaller allocation
                 }
 
-                long discBytesUsed = stagedFiles.Sum(sf => sf.StagedSizeBytes);
+                // The session written, a read-back unfinished: a backup records the
+                // disc all the same (unrecorded, the next run would append the same
+                // paths to it), then stops if it was cancelled, or says the disc was
+                // not checked. A consolidation's disc is closed, so nothing will
+                // append to it, and is not recorded: the discs it would retire go on
+                // its word.
+                bool readBackCancelled = false;
+                string? notReadBack = null;
+                try
+                {
+                    await _burner.BurnAsync(recorderId, burnItems, burnOptions, burnProgress, ct);
+                }
+                catch (DiscCapacityExceededException capEx) when (!hadIncomingCarry)
+                {
+                    // The media physically held less than it reported and ran out of
+                    // room mid-burn. Nothing was recorded yet (recording follows a
+                    // clean burn), so there is nothing to roll back: every later disc
+                    // is capped to the observed capacity, and this slot burned again.
+                    // (When a split spanned INTO this disc from a prior, recorded
+                    // disc, hadIncomingCarry, the run ends instead: restarting the
+                    // whole file would write again the chunks already on that disc.)
+                    long observed = Math.Max(1, capEx.ObservedCapacityBytes);
+                    capacityCap = capacityCap.HasValue ? Math.Min(capacityCap.Value, observed) : observed;
+                    ReplanFromHere(capacityCap.Value,
+                        $"{discLabel} holds only ~{observed:N0} bytes; re-planning the remaining files.");
+                    continue;
+                }
+                catch (ReadBackFailedException readBack) when (!hadIncomingCarry && !retriedReadBack)
+                {
+                    // Written, and wrong on reading back: the disc is set aside, and
+                    // this slot burned once more on a blank one.
+                    retriedReadBack = true;
+                    ReplanFromHere(Math.Min(freshCapacity, capacityCap ?? long.MaxValue),
+                        $"{discLabel} failed its read-back, and is not to be used: burning it again on a blank disc. "
+                        + readBack.Message);
+                    continue;
+                }
+                catch (ReadBackIncompleteException readBack) when (consolidating is null)
+                {
+                    if (readBack.Cancelled)
+                        readBackCancelled = true;
+                    else
+                        notReadBack = readBack.Message;
+                }
+                catch (ReadBackIncompleteException readBack) when (readBack.Cancelled)
+                {
+                    throw new OperationCanceledException(readBack.Message, readBack, ct);
+                }
+
 
                 // Record this disc and its files in the catalog. Not cut short by a
                 // cancel: the session is on the disc, and unrecorded, the next run
@@ -1341,11 +1371,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // Commit the catalog updates.
                 tx.Complete();
                 tx.Dispose();
-                if (catalogStagedPath is not null)
-                    catalogAccountedFor = true;
-                else if (catalogLeftOut is not null)
+                catalogAccountedFor |= catalogStagedPath is not null || catalogLeftOut is not null;
+                if (catalogLeftOut is not null)
                 {
-                    catalogAccountedFor = true;
                     failedFiles.Add(new FailedFile
                     {
                         Path = catalogName,
@@ -1355,8 +1383,21 @@ public class BackupOrchestrator : IBackupOrchestrator
                     });
                 }
 
+                if (notReadBack is not null)
+                    failedFiles.Add(new FailedFile
+                    {
+                        Path = discLabel,
+                        Error = $"Burned and recorded, not read back: {notReadBack}",
+                        ActionTaken = BurnFailureAction.Skip,
+                        Category = BackupErrorCategory.Other,
+                    });
+
                 discsWritten++;
-                totalBytesWritten += discBytesUsed;
+                totalBytesWritten += stagedBytes;
+                retriedReadBack = false;
+                if (readBackCancelled)
+                    throw new OperationCanceledException(
+                        $"Cancelled during {discLabel}'s read-back: the disc is burned and recorded, not read back.", ct);
             }
             finally
             {
@@ -1400,11 +1441,14 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         // Update the backup set's last backup timestamp (not for a consolidation,
         // which backs up nothing new).
-        var backupSet = consolidating is null ? await _catalog.GetBackupSetAsync(backupSetId, ct) : null;
+        // (Every disc burned and recorded: a cancel now changes nothing.)
+        var backupSet = consolidating is null
+            ? await _catalog.GetBackupSetAsync(backupSetId, CancellationToken.None)
+            : null;
         if (backupSet is not null)
         {
             backupSet.LastBackupUtc = DateTime.UtcNow;
-            await _catalog.UpdateBackupSetMetadataAsync(backupSet, ct);
+            await _catalog.UpdateBackupSetMetadataAsync(backupSet, CancellationToken.None);
         }
 
         return new BackupResult
@@ -2050,7 +2094,17 @@ public class BackupOrchestrator : IBackupOrchestrator
                 .GetFiles(stagingDir, "*", SearchOption.AllDirectories)
                 .Select(f => new BurnItem(Path.GetRelativePath(stagingDir, f), f))
                 .ToList();
-            await _burner.BurnAsync(recorderId, reburnItems, burnOptions, burnProgress, ct);
+            // A replacement disc is closed and must be read back to stand in for
+            // the bad one: a read-back unfinished fails it, a cancelled one as the
+            // cancel it is.
+            try
+            {
+                await _burner.BurnAsync(recorderId, reburnItems, burnOptions, burnProgress, ct);
+            }
+            catch (ReadBackIncompleteException readBack) when (readBack.Cancelled)
+            {
+                throw new OperationCanceledException(readBack.Message, readBack, ct);
+            }
 
             return staged;
         }

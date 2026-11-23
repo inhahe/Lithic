@@ -39,8 +39,8 @@ internal static class BurnVerifier
         CancellationToken ct)
     {
         if (!Directory.Exists(discRootPath))
-            throw new BurnException(
-                $"Verification failed: the burned disc is not readable at {discRootPath}.");
+            throw new ReadBackIncompleteException(
+                $"The burned disc is not readable at {discRootPath} to check it.", cancelled: false);
 
         var failures = new List<string>();
         long bytesVerified = 0;
@@ -107,7 +107,7 @@ internal static class BurnVerifier
 
         if (failures.Count > 0)
         {
-            throw new BurnException(
+            throw new ReadBackFailedException(
                 "Post-burn verification failed — the disc does not match the source:\n"
                 + string.Join("\n", failures));
         }
