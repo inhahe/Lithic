@@ -726,6 +726,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     {
                                         Path = file.FullPath,
                                         Error = ex.Message,
+                                        Category = category,
                                         ActionTaken = BurnFailureAction.Abort,
                                     });
                                     throw new OperationCanceledException(
@@ -783,6 +784,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                                     {
                                                         Path = file.FullPath,
                                                         Error = $"Zip also failed: {zipEx.Message}",
+                                                        Category = zipCategory,
                                                         ActionTaken = BurnFailureAction.Abort,
                                                     });
                                                     throw new OperationCanceledException(
@@ -792,6 +794,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                                     {
                                                         Path = file.FullPath,
                                                         Error = $"Zip also failed: {zipEx.Message}",
+                                                        Category = zipCategory,
                                                         ActionTaken = zipDecision.Action,
                                                     });
                                                     break;
@@ -803,6 +806,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                             {
                                                 Path = file.FullPath,
                                                 Error = $"Zip also failed: {zipEx.Message}",
+                                                Category = zipCategory,
                                                 ActionTaken = BurnFailureAction.Zip,
                                             });
                                         }
@@ -817,6 +821,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                     {
                                         Path = file.FullPath,
                                         Error = ex.Message,
+                                        Category = category,
                                         ActionTaken = action,
                                     });
                                     break;

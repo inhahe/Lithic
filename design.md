@@ -2144,16 +2144,24 @@ files are recovered by keeping their queued deltas, which costs one targeted ret
 **A file another program held is tried again.** A run that fails a file because
 another program kept it to itself (a sharing or lock violation, or let go at
 every read: `FailedFile.Category` is `Locked`) has the Worker try it again after
-30 s, 2 min, 10 min and 1 h (`HeldFileRetryDelays`, `SetState.HeldRetries`),
-queued like a change when each falls due and ready at once. Nothing else would:
-a program that keeps a file it has just saved, then closes it unchanged, leaves
-no journal record. A run that backs the file up, or fails it otherwise, ends the
-tries; after the last, it waits for its next change or the next whole-tree scan.
-Continuous sets only, after their targeted runs and their full ones alike; the
-schedule is kept in memory, so a restart of the service forgets it, and the
-whole-tree scan is the net. `worker_idle_test` C16 holds a new file
-exclusively until the Worker has failed it, lets it go unchanged, and waits for
-the retry to back it up.
+30 s, 2 min, 10 min and 1 h (`HeldFileRetries`, one per set in
+`SetState.HeldRetries`). Nothing else would: a program that keeps a file it has
+just saved, then closes it unchanged, leaves no journal record. A due try is
+queued like a change, ready at once, unless the file has left the selection;
+the loop wakes for it, and so does the journal drain inside another set's long
+full scan. A run that gets through the file (backs it up, or fails it
+otherwise) ends its tries; a change of it starts them over; a run stopped by a
+full destination ends none, not knowing which files it reached; a run that
+throws, or is refused, counts as a try, so that a persisting fault can't keep a
+try falling due. A full run ends only the tries of the files in its plan, not
+those its drain scheduled meanwhile, and a queued change it found held is left
+to the tries. Held at every try, a file is given up, and not tried again until
+a run gets through it or the service restarts: a file some program always holds
+(a registry hive) costs four tries once. Continuous sets only. The schedule is in
+memory; the whole-tree scan is the net. `worker_idle_test` C16 holds a new file
+exclusively until a targeted run has failed it, C17 through the first full
+scan; each then lets it go unchanged and waits for the retry to back it up.
+Part D tests the schedule's rules.
 
 **Continuous sets still need a periodic whole-tree scan.** They were given none,
 on the reasoning that the journal reports everything. It does not: a plain

@@ -49,19 +49,6 @@ public sealed class BackupWorker : BackgroundService
     /// can't spin the worker loop into a busy-poll.</summary>
     private static readonly TimeSpan MinPollInterval = TimeSpan.FromSeconds(5);
 
-    /// <summary>
-    /// When a continuous set's file that failed because another program held it
-    /// (a sharing or lock violation, or let go to its program at every read) is
-    /// tried again: so long after its first failure, after its second, and so
-    /// on. A program that keeps a file it has just saved to itself, and then
-    /// closes it unchanged, leaves no journal record that would bring it back.
-    /// After the last, it waits for its next change, or the next whole-tree scan.
-    /// </summary>
-    private static readonly TimeSpan[] HeldFileRetryDelays =
-    [
-        TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromHours(1),
-    ];
-
     /// <summary>Per-set tracking state.</summary>
     private readonly ConcurrentDictionary<int, SetState> _sets = new();
 
@@ -824,7 +811,8 @@ public sealed class BackupWorker : BackgroundService
     /// when the whole parent directory is gone — so a deleted file whose parent
     /// survives stayed an active catalog row indefinitely.</item>
     /// <item>A file that failed to copy is dropped from the pending queue after
-    /// one retry; nothing revisits it.</item>
+    /// one retry (one another program held, after its last try:
+    /// <see cref="HeldFileRetries"/>); nothing revisits it.</item>
     /// <item>A journal that silently stops advancing (a stale reader handle, say)
     /// looks exactly like "nothing changed", forever.</item>
     /// </list>
@@ -963,14 +951,10 @@ public sealed class BackupWorker : BackgroundService
             if (state.NeedsReconcile)
                 continue;
 
-            foreach (var (path, retry) in state.HeldRetries)
-            {
-                if (state.Pending.ContainsKey(path))
-                    continue;   // queued already: its own deadline counts, below
-                var due = retry.DueUtc - nowUtc;
-                if (due < delay)
-                    delay = due;
-            }
+            // Queued already, a try's own deadline counts, below.
+            if (state.HeldRetries.NextDueUtc(path => !state.Pending.ContainsKey(path)) is { } nextTry
+                && nextTry - nowUtc < delay)
+                delay = nextTry - nowUtc;
 
             if (state.Pending.Count == 0)
                 continue;
@@ -1203,9 +1187,10 @@ public sealed class BackupWorker : BackgroundService
         //    debounce window, or that have been pending past the max-wait cap.
         foreach (var state in continuousSets)
         {
-            if (!state.NeedsReconcile)
-                QueueDueHeldRetries(state, now);
-            if (state.NeedsReconcile || state.Pending.Count == 0 || RunsBlocked(state))
+            if (state.NeedsReconcile)
+                continue;
+            QueueDueHeldRetries(state, now);
+            if (state.Pending.Count == 0 || RunsBlocked(state))
                 continue;
 
             var ready = SelectReadyPaths(state, now);
@@ -1223,56 +1208,69 @@ public sealed class BackupWorker : BackgroundService
     /// </summary>
     private static void QueueDueHeldRetries(SetState state, DateTime now)
     {
-        foreach (var (path, retry) in state.HeldRetries)
+        foreach (var path in state.HeldRetries.Due(now))
         {
-            if (retry.DueUtc <= now && !state.Pending.ContainsKey(path))
+            // Unselected or excluded since: not the set's to back up any more.
+            if (!IsBackupCandidate(state, path))
+                state.HeldRetries.Remove(path);
+            else if (!state.Pending.ContainsKey(path))
                 state.Pending[path] = (now, DateTime.MinValue);   // quiet since ever
         }
     }
 
     /// <summary>
-    /// After a run of a continuous set, which tried <paramref name="paths"/> (null:
-    /// a full run, which tried every file it found changed), and failed
-    /// <paramref name="failed"/>: schedule the next try of each file another
-    /// program held (<see cref="HeldFileRetryDelays"/>), and forget those tried
-    /// and not held - backed up, gone, or failed for another reason.
+    /// After a run of a continuous set got through <paramref name="tried"/> and
+    /// failed <paramref name="failed"/>: record it with the set's
+    /// <see cref="SetState.HeldRetries"/>, which schedules the next try of each
+    /// file another program held, and log what it scheduled.
     /// </summary>
-    private void ScheduleHeldRetries(
-        SetState state, IReadOnlyCollection<string>? paths, IReadOnlyList<FailedFile> failed)
+    private void RecordHeldRetries(SetState state, IEnumerable<string> tried, IReadOnlyList<FailedFile> failed)
     {
         if (state.BackupSet.JobOptions?.Schedule is not { Mode: ScheduleMode.Continuous })
             return;
         var held = failed.Where(f => f.Category == BackupErrorCategory.Locked)
             .Select(f => f.Path)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in (paths ?? state.HeldRetries.Keys).ToList())
-        {
-            if (!held.Contains(path))
-                state.HeldRetries.Remove(path);
-        }
+        // A full destination stops the run where it is, before the rest.
+        bool stoppedEarly = failed.Any(f => f.Category == BackupErrorCategory.DiskFull);
+        LogHeldRetries(state, state.HeldRetries.Record(tried, held, stoppedEarly, DateTime.UtcNow));
+    }
 
-        var now = DateTime.UtcNow;
-        var byDelay = new SortedDictionary<TimeSpan, int>();
-        foreach (var path in held)
-        {
-            int failures = state.HeldRetries.TryGetValue(path, out var retry) ? retry.Failures + 1 : 1;
-            if (failures > HeldFileRetryDelays.Length)
-            {
-                state.HeldRetries.Remove(path);
-                _logger.LogInformation(
-                    "Continuous backup for \"{Name}\": \"{Path}\" was still held by another program after "
-                    + "{Tries} tries. It is backed up at its next change, or the next full scan.",
-                    state.BackupSet.Name, path, failures);
-                continue;
-            }
-            var delay = HeldFileRetryDelays[failures - 1];
-            state.HeldRetries[path] = (failures, now + delay);
-            byDelay[delay] = byDelay.GetValueOrDefault(delay) + 1;
-        }
-        foreach (var (delay, count) in byDelay)
+    private void LogHeldRetries(SetState state, HeldFileRetries.Outcome outcome)
+    {
+        foreach (var (delay, count) in outcome.Scheduled)
             _logger.LogInformation(
                 "Continuous backup for \"{Name}\": {Count} file(s) held by another program; trying again in {Delay}.",
                 state.BackupSet.Name, count, delay);
+        foreach (var path in outcome.GivenUp)
+            _logger.LogInformation(
+                "Continuous backup for \"{Name}\": \"{Path}\" was held by another program at {Tries} tries in a "
+                + "row, and is not tried again until a run gets through it: at its next change, or the next full scan.",
+                state.BackupSet.Name, path, HeldFileRetries.Delays.Count + 1);
+    }
+
+    /// <summary>
+    /// After a full run of a continuous set, planned as <paramref name="planned"/>
+    /// (null: it stopped before planning, so it got through nothing), which began
+    /// at <paramref name="startedUtc"/>: record it. It got through the files of its
+    /// plan; the tries scheduled meanwhile for others, by the targeted runs its
+    /// journal drain made, stand. A queued change it tried and found held is now
+    /// its tries': kept, it would run at once, a try spent on a file just found
+    /// held.
+    /// </summary>
+    private void RecordFullRunHeldRetries(
+        SetState state, BackupDiff? planned, IReadOnlyList<FailedFile> failed, DateTime startedUtc)
+    {
+        var tried = planned is null
+            ? []
+            : planned.NewFiles.Concat(planned.ChangedFiles).Select(f => f.FullPath).ToList();
+        RecordHeldRetries(state, tried, failed);
+        foreach (var f in failed)
+        {
+            if (f.Category == BackupErrorCategory.Locked
+                && state.Pending.TryGetValue(f.Path, out var queued) && queued.Last < startedUtc)
+                state.Pending.Remove(f.Path);
+        }
     }
 
     /// <summary>
@@ -1555,6 +1553,7 @@ public sealed class BackupWorker : BackgroundService
         {
             ct.ThrowIfCancellationRequested();
 
+            QueueDueHeldRetries(state, now);
             if (state.Pending.Count == 0)
                 continue;
 
@@ -2104,7 +2103,10 @@ public sealed class BackupWorker : BackgroundService
             // and the full backup that follows picks these files up anyway.
             if (await RefuseUnusableBackupFolderAsync(state, targetDir, ct)
                 || await RefuseUntrackedDestinationAsync(state, targetDir, ct))
+            {
+                LogHeldRetries(state, state.HeldRetries.Postpone(paths, DateTime.UtcNow));
                 return;
+            }
 
             var job = BuildJob(set, opts, targetDir);
 
@@ -2119,7 +2121,7 @@ public sealed class BackupWorker : BackgroundService
                 job, targetDir, paths, retentionTiers, ct);
 
             state.LastRunUtc = DateTime.UtcNow;
-            ScheduleHeldRetries(state, paths, result.FailedFiles);
+            RecordHeldRetries(state, paths, result.FailedFiles);
 
             if (result.Success)
             {
@@ -2158,6 +2160,7 @@ public sealed class BackupWorker : BackgroundService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Continuous backup failed for \"{Name}\".", state.BackupSet.Name);
+            LogHeldRetries(state, state.HeldRetries.Postpone(paths, DateTime.UtcNow));
         }
         finally
         {
@@ -2407,7 +2410,10 @@ public sealed class BackupWorker : BackgroundService
     /// change, and the first is kept if it was queued already.
     /// </summary>
     private static void Touch(SetState state, string path, DateTime now)
-        => state.Pending[path] = state.Pending.TryGetValue(path, out var t) ? (t.First, now) : (now, now);
+    {
+        state.Pending[path] = state.Pending.TryGetValue(path, out var t) ? (t.First, now) : (now, now);
+        state.HeldRetries.Changed(path);
+    }
 
     /// <summary>
     /// Reconcile a source path that has left the set — either moved to a location
@@ -2607,6 +2613,8 @@ public sealed class BackupWorker : BackgroundService
         }
 
         SetRun? run = null;
+        var startedUtc = DateTime.UtcNow;
+        BackupDiff? planned = null;
         try
         {
             run = StartSetRun(state, stopForApp: true, ct);
@@ -2633,6 +2641,7 @@ public sealed class BackupWorker : BackgroundService
             var job = BuildJob(set, opts, targetDir);
 
             var (diff, totalBytes, totalFiles) = await _directoryBackup.PlanAsync(job, runCt);
+            planned = diff;
 
             if (totalFiles == 0)
             {
@@ -2665,7 +2674,7 @@ public sealed class BackupWorker : BackgroundService
                     set.Name));
 
             state.LastRunUtc = DateTime.UtcNow;
-            ScheduleHeldRetries(state, paths: null, result.FailedFiles);
+            RecordFullRunHeldRetries(state, planned, result.FailedFiles, startedUtc);
 
             if (result.Success)
             {
@@ -2706,7 +2715,7 @@ public sealed class BackupWorker : BackgroundService
             state.LastRunUtc = DateTime.UtcNow;
             state.ConsecutiveFailures = 0;
             MarkFullScanCompleted(state);
-            ScheduleHeldRetries(state, paths: null, ex.FailedFiles);
+            RecordFullRunHeldRetries(state, planned, ex.FailedFiles, startedUtc);
             return ex.FailedFiles.Count == 0
                 ? ReconcileOutcome.RanClean
                 : ReconcileOutcome.RanWithFailures;
@@ -3041,12 +3050,8 @@ public sealed class BackupWorker : BackgroundService
         /// <summary>Full backups in a row that threw; sets the backoff before the next attempt.</summary>
         public int ConsecutiveFailures { get; set; }
 
-        /// <summary>
-        /// Files a run failed because another program held them: path → how many
-        /// runs in a row did, and when it is tried again (see HeldFileRetryDelays).
-        /// </summary>
-        public Dictionary<string, (int Failures, DateTime DueUtc)> HeldRetries { get; } =
-            new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The files a run failed because another program held them, and when each is tried again.</summary>
+        public HeldFileRetries HeldRetries { get; } = new();
 
         /// <summary>
         /// The set's exclusion rules as tests, rebuilt by <see cref="ApplyExclusionRules"/>

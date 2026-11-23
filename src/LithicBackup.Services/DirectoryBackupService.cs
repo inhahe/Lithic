@@ -724,8 +724,7 @@ public class DirectoryBackupService
         // A file whose read was let go so that its program could have it
         // (SourceFileWantedException) is started again from a fresh look at it,
         // SourceFile.MaxStartsOver times at most in one run. After that it fails
-        // as a file another program holds (BackupErrorCategory.Locked), which the
-        // Worker tries again later.
+        // as a file another program holds (BackupErrorCategory.Locked).
         var startedOverWhenWanted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < filesToBackup.Count; i++)

@@ -156,8 +156,7 @@ public class FailedFile
     /// <summary>
     /// What kind of failure it was (<see cref="BackupErrorClassifier"/>), where a
     /// file's own read or write failed; <see cref="BackupErrorCategory.Other"/>
-    /// otherwise. The Worker tries a <see cref="BackupErrorCategory.Locked"/> one
-    /// again later.
+    /// otherwise.
     /// </summary>
     public BackupErrorCategory Category { get; init; }
 }
