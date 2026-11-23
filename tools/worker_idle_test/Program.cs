@@ -1202,8 +1202,9 @@ void PartD()
     s14.Record([a], Failed((a, true)), stoppedEarly: false, t0);
     var late = s14.Record([a], Failed((a, true)), stoppedEarly: false,
         t0 + TimeSpan.FromMinutes(2), startedUtc: t0 + TimeSpan.FromSeconds(1));
-    Check(s14.DueUtc(a) == t0 + delays[0] && late.Tries.Count == 0,
-        "D14 a run begun before the try fell due is judged by its start, however long it took");
+    Check(late.Tries.Count == 0 && s14.DueUtc(a) == t0 + TimeSpan.FromMinutes(2) + delays[0],
+        "D14 a run begun before the try fell due is judged by its start, however long it took, "
+        + "and the try that fell due meanwhile is put off by its delay, not run at once");
 }
 #endif
 

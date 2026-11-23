@@ -2170,7 +2170,9 @@ full scan (not for a set waiting to reconcile, as the loop does not).
   before the try falls due (a full scan's, the reconciling scan that follows it
   when the journal is not to be had) leaves the try as it is: only the tries
   count, so runs that overlap cannot spend a file's tries in seconds. A run is
-  judged by when it began, a long scan reading a file well before it ends.
+  judged by when it began, a long scan reading a file well before it ends; a
+  try that fell due while such a run went on is put off by its delay, not run
+  straight after a run that has just found the file held.
 - A change of the file starts its tries over, even once given up: a document
   saved while its program holds it must be tried until that program lets go.
 - A run stopped by a full destination ends no file's tries, not knowing which

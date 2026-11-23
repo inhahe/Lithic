@@ -61,7 +61,8 @@ public sealed class HeldFileRetries
     /// <paramref name="now"/>: when it is recorded, from which the next tries are
     /// timed. <paramref name="startedUtc"/>: when the run began (by default, now),
     /// by which a failure is judged before its try fell due: a long scan reads a
-    /// file well before it ends.
+    /// file well before it ends. One judged so whose try fell due while the run
+    /// went on has the try put off by its delay, as <see cref="Postpone"/> does.
     /// </summary>
     public Outcome Record(
         IEnumerable<string> tried, IReadOnlyDictionary<string, bool> failed, bool stoppedEarly, DateTime now,
@@ -88,7 +89,14 @@ public sealed class HeldFileRetries
                 continue;
             bool isScheduled = _scheduled.TryGetValue(path, out var entry);
             if (isScheduled && (startedUtc ?? now) < entry.DueUtc)
+            {
+                // Its try fell due while the run went on: put off by its delay
+                // from now, not counted, rather than run straight after a run
+                // that has just found the file held.
+                if (now >= entry.DueUtc)
+                    _scheduled[path] = (entry.Failures, now + Delays[entry.Failures - 1]);
                 continue;
+            }
             int failures = isScheduled ? entry.Failures + 1 : 1;
             bool chronic = _chronic.Contains(path);
             if (failures > Delays.Count)
