@@ -113,9 +113,9 @@ Also from that review:
   capacity and room are reckoned once (`ExtraDisc`); each drive's identity file
   is read once; the disc harness maps each record to the shelf folder holding
   its files.
-- Not done: the in-app restore falls back to no other copy of a version, as
-  the script does. It reads only the discs mounted (nothing in the app asks
-  for a disc), so another copy's disc would rarely be there to try.
+- The in-app restore fell back to no other copy of a version, the script
+  doing so; it now does, and asks for the discs it needs (see design.md, "The
+  in-app restore asks for its discs").
 
 ## FIXED: a held file's retries were spent by runs before its try fell due (seen and fixed 2026-11-23)
 

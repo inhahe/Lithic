@@ -11,6 +11,12 @@ namespace LithicBackup.Services;
 /// there, so a failed or damaged copy never replaces what is at the
 /// destination, which may be the user's own file.
 /// </summary>
+/// <summary>
+/// Writing a restored file to its destination failed (full, gone, refused): the
+/// destination's doing, not the copy's, so no other copy would fare better.
+/// </summary>
+internal sealed class RestoreDestinationException(string message, Exception inner) : IOException(message, inner);
+
 internal static class RestoredFiles
 {
     /// <summary>The suffix of a restore's temporary file, beside its file's name.</summary>
@@ -33,7 +39,14 @@ internal static class RestoredFiles
         string temp = TemporaryPath(destPath);
         try
         {
-            DeleteTemporary(temp);
+            try
+            {
+                DeleteTemporary(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new RestoreDestinationException(ex.Message, ex);
+            }
             string written = await write(temp);
             await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, lastWriteUtc, ct);
         }
@@ -68,18 +81,25 @@ internal static class RestoredFiles
             throw new IOException("its copy is not the content backed up (its hash differs)"
                 + KeepDamaged(temp, destPath) + "; the file at the destination is left as it was.");
         }
-        if (lastWriteUtc is { } written && written != default)
-            File.SetLastWriteTimeUtc(temp, written);
-        if (File.Exists(destPath))
+        try
         {
-            var attributes = File.GetAttributes(destPath);
-            if (attributes.HasFlag(FileAttributes.ReadOnly))
-                File.SetAttributes(destPath, attributes & ~FileAttributes.ReadOnly);
-            File.Replace(temp, destPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            if (lastWriteUtc is { } written && written != default)
+                File.SetLastWriteTimeUtc(temp, written);
+            if (File.Exists(destPath))
+            {
+                var attributes = File.GetAttributes(destPath);
+                if (attributes.HasFlag(FileAttributes.ReadOnly))
+                    File.SetAttributes(destPath, attributes & ~FileAttributes.ReadOnly);
+                File.Replace(temp, destPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(temp, destPath);
+            }
         }
-        else
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            File.Move(temp, destPath);
+            throw new RestoreDestinationException(ex.Message, ex);
         }
         // An earlier restore's damaged copy has no more use; the file is restored
         // whether or not it can go now (open in an editor, say).
@@ -181,8 +201,16 @@ internal static class RestoredFiles
     {
         using var hash = hashIt ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
         var buffer = new byte[1 << 20];
-        await using (var dest = new FileStream(
-            temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length, useAsync: true))
+        FileStream dest;
+        try
+        {
+            dest = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, buffer.Length, useAsync: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new RestoreDestinationException(ex.Message, ex);
+        }
+        await using (dest)
         {
             foreach (var open in sources)
             {
@@ -192,7 +220,14 @@ internal static class RestoredFiles
                 while ((read = await source.ReadAsync(buffer, ct)) > 0)
                 {
                     hash?.AppendData(buffer, 0, read);
-                    await dest.WriteAsync(buffer.AsMemory(0, read), ct);
+                    try
+                    {
+                        await dest.WriteAsync(buffer.AsMemory(0, read), ct);
+                    }
+                    catch (IOException ex)
+                    {
+                        throw new RestoreDestinationException(ex.Message, ex);
+                    }
                 }
             }
         }

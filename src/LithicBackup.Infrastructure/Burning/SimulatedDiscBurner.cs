@@ -117,7 +117,7 @@ public class SimulatedDiscBurner : IDiscBurner
 
     /// <summary>
     /// Get the disc root path for a given recorder and disc number.
-    /// Useful for the restore <c>DiscInsertCallback</c> to locate simulated discs.
+    /// How a restore's disc prompt finds a simulated disc to give it.
     /// </summary>
     public string GetDiscPath(string recorderId, int discNumber) =>
         Path.Combine(ShelfDirectory, recorderId, $"disc-{discNumber}");

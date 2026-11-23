@@ -2680,10 +2680,32 @@ takes a short temporary name drawn from it, so a killed restore's is found by
 the next. Nothing to check against, a file is not hashed. A split file's
 temporary file goes however the restore ends, a cancel included, and one whose
 chunks do not cover it end to end is not restored (what they leave out would
-be zeros). The in-app restore restores each file
-from the copy its record names, off the discs mounted: no other copy of the
-version is tried, as the script tries them, which with discs read one drive at a
-time would rarely be there to try. A run stages in a folder
+be zeros).
+
+**The in-app restore asks for its discs, and falls back to other copies**
+(`RestoreService.RestoreAsync`). Each file to restore is a target, restored in
+rounds: each round restores every target left from the copy it has now, disc by
+disc, the discs to be had without asking first (in a drive, by identity then
+label; a directory set's folder), then those asked for through the
+`DiscInsertRequest` the caller gives (`DiscNeeded`: the label, the identity, how
+many files, a file on it). A disc given that names another, or cannot be read,
+is asked for again, saying so (the same wrong one twice, and it is given up). A
+disc skipped, or not to be found, is not looked for again in that restore. A
+target whose copy is not had, or not right (unreadable, its hash differs), goes
+on to its next copy: another the set has of its content, by hash (any path's, a
+consolidation's, a replacement disc's, the original's; without a hash, its own
+version's at its path), the newest first, until it is restored or has none; a
+destination that fails (`RestoreDestinationException`) ends its tries, no other
+copy faring better. The errors are one line per disc not had, with the files it
+kept back, and one per file whose copies were found but not right. The app asks
+with `DiscInsertPrompt`: an `InsertDiscDialog` (modeless, owned as the blank-disc
+one is) that meanwhile looks for the disc every second or so in the optical
+drives (`DiscPrompting.Find`: its identity, or with none, the file the restore
+reads, or its label) and, with the simulated burner, on its shelf, whose
+sessions are folders of their own; it continues as soon as the disc is found,
+or takes a folder given (refusing one that holds another disc), Skip goes on
+without the disc, the window closed too, and Stop stops the restore.
+`tools\disc_prompt_test` drives it. A run stages in a folder
 named by the set's identity and the disc number.
 
 On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the

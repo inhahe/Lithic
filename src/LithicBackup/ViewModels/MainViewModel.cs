@@ -5145,7 +5145,11 @@ public class MainViewModel : ViewModelBase
         var set = SelectedBackupSet;
         _taskWindows.Show(
             Services.TaskKinds.Restore, set.Id, set.Name,
-            () => new RestoreViewModel(_catalog, _restoreService, set) { DescribeBusy = DescribeHeldRow(set.Id) },
+            () => new RestoreViewModel(_catalog, _restoreService, set)
+            {
+                DescribeBusy = DescribeHeldRow(set.Id),
+                RequestDisc = Services.DiscInsertPrompt.Create(_burner),
+            },
             (vm, close) => ((RestoreViewModel)vm).DoneRequested += close);
         StatusText = $"Restore files from \"{set.Name}\".";
     }
@@ -5295,7 +5299,11 @@ public class MainViewModel : ViewModelBase
 
             _taskWindows.Show(
                 Services.TaskKinds.Restore, backupSet.Id, backupSet.Name,
-                () => new RestoreViewModel(_catalog, _restoreService, backupSet) { DescribeBusy = DescribeHeldRow(backupSet.Id) },
+                () => new RestoreViewModel(_catalog, _restoreService, backupSet)
+                {
+                    DescribeBusy = DescribeHeldRow(backupSet.Id),
+                    RequestDisc = Services.DiscInsertPrompt.Create(_burner),
+                },
                 (vm, close) => ((RestoreViewModel)vm).DoneRequested += close);
             StatusText = $"Restore files from \"{backupSet.Name}\".";
         };

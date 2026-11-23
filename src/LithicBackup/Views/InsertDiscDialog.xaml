@@ -1,0 +1,34 @@
+<Window x:Class="LithicBackup.Views.InsertDiscDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Disc needed"
+        Icon="/Assets/LithicBackup.ico"
+        Width="500" SizeToContent="Height"
+        MinWidth="400"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{StaticResource BackgroundBrush}">
+
+    <StackPanel Margin="20">
+        <TextBlock x:Name="ProblemText" TextWrapping="Wrap" Visibility="Collapsed"
+                   Foreground="#FFCC8833"
+                   Margin="0,0,0,10" />
+        <TextBlock x:Name="AskText" TextWrapping="Wrap" FontWeight="SemiBold"
+                   Foreground="{StaticResource TextPrimaryBrush}"
+                   Margin="0,0,0,6" />
+        <TextBlock x:Name="StatusText" TextWrapping="Wrap"
+                   Foreground="{StaticResource TextSecondaryBrush}"
+                   Margin="0,0,0,6" />
+        <WrapPanel HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Use a folder…" Click="OnUseFolder"
+                    ToolTip="A folder the disc's files were copied to"
+                    Padding="14,6" Margin="0,0,6,0" Cursor="Hand" />
+            <Button Content="Skip this disc" Click="OnSkip" IsCancel="True"
+                    ToolTip="Go on without it: its files are restored from another copy if the set has one"
+                    Padding="14,6" Margin="0,0,6,0" Cursor="Hand" />
+            <Button Content="Stop the restore" Click="OnStop"
+                    Padding="14,6" Cursor="Hand" />
+        </WrapPanel>
+    </StackPanel>
+</Window>

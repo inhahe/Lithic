@@ -50,6 +50,12 @@ public class RestoreViewModel : ViewModelBase
     /// </summary>
     public Func<string?>? DescribeBusy { get; init; }
 
+    /// <summary>
+    /// How a disc the restore needs, not in a drive, is asked for; null to read
+    /// only the discs in the drives.
+    /// </summary>
+    public DiscInsertRequest? RequestDisc { get; init; }
+
     public RestoreViewModel(
         ICatalogRepository catalog,
         IRestoreService restoreService,
@@ -409,7 +415,7 @@ public class RestoreViewModel : ViewModelBase
             });
 
             var result = await _restoreService.RestoreAsync(
-                filesToRestore, mapping, progress, _cts.Token);
+                filesToRestore, mapping, progress, _cts.Token, RequestDisc);
 
             StatusText = result.Success
                 ? "Restore completed successfully."

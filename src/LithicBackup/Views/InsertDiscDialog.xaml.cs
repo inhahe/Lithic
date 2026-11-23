@@ -1,0 +1,99 @@
+using System.IO;
+using System.Windows;
+using LithicBackup.Core.Interfaces;
+using LithicBackup.Services;
+
+namespace LithicBackup.Views;
+
+/// <summary>
+/// Asks for a disc a restore needs, while the disc is looked for (see
+/// <see cref="DiscInsertPrompt"/>). Shown modelessly, like
+/// <see cref="BlankDiscDialog"/>, so a restore waiting for a disc never blocks
+/// the rest of the app. <see cref="Answered"/> says how it ended: the disc's
+/// root (found, or a folder given), null to skip the disc (Skip, or the window
+/// closed), or that the restore is to stop.
+/// </summary>
+public partial class InsertDiscDialog : Window
+{
+    private readonly DiscNeeded _needed;
+    private bool _answered;
+
+    /// <param name="needed">The disc asked for.</param>
+    /// <param name="looking">Where it is looked for, said while it is.</param>
+    public InsertDiscDialog(DiscNeeded needed, string looking)
+    {
+        InitializeComponent();
+        _needed = needed;
+        AskText.Text = $"Put {needed.Label} in a drive: {needed.Files:N0} of this restore's "
+            + $"file{(needed.Files == 1 ? " is" : "s are")} on it.";
+        StatusText.Text = looking;
+        if (needed.Problem is { } problem)
+            ShowProblem(problem);
+        Closed += (_, _) => Answer(null, stop: false);
+    }
+
+    /// <summary>Raised exactly once: the disc's root, or null to skip it; with stop, the restore is to stop.</summary>
+    public event Action<string?, bool>? Answered;
+
+    /// <summary>The disc was found at <paramref name="root"/>: answer with it, unless answered already (skipped meanwhile).</summary>
+    public void Found(string root)
+    {
+        if (_answered)
+            return;
+        Answer(root, stop: false);
+        Close();
+    }
+
+    /// <summary>
+    /// Take <paramref name="folder"/>, given as the disc's: answered with, unless
+    /// it is plainly another disc's (its identity names another), or holds no
+    /// identity and not the file the restore reads off the disc, which is said.
+    /// </summary>
+    internal void UseFolder(string folder)
+    {
+        if (DiscPrompting.Holds(_needed, folder, label: null) is { } why)
+        {
+            ShowProblem(why);
+            return;
+        }
+        Answer(folder, stop: false);
+        Close();
+    }
+
+    private void ShowProblem(string problem)
+    {
+        ProblemText.Text = problem;
+        ProblemText.Visibility = Visibility.Visible;
+    }
+
+    private void Answer(string? root, bool stop)
+    {
+        if (_answered)
+            return;
+        _answered = true;
+        Answered?.Invoke(root, stop);
+    }
+
+    private void OnUseFolder(object sender, RoutedEventArgs e)
+    {
+        using var dialog = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = $"The folder {_needed.Label}'s files are in",
+            UseDescriptionForTitle = true,
+        };
+        if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK && Directory.Exists(dialog.SelectedPath))
+            UseFolder(dialog.SelectedPath);
+    }
+
+    internal void OnSkip(object sender, RoutedEventArgs e)
+    {
+        Answer(null, stop: false);
+        Close();
+    }
+
+    internal void OnStop(object sender, RoutedEventArgs e)
+    {
+        Answer(null, stop: true);
+        Close();
+    }
+}

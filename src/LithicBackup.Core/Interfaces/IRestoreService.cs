@@ -51,13 +51,24 @@ public interface IRestoreService
     /// are recreated, preserving their path below the drive root. For example,
     /// mapping <c>"D"</c> to <c>E:\restored</c> restores <c>D:\docs\a.txt</c> to
     /// <c>E:\restored\docs\a.txt</c>; mapping <c>"D"</c> to <c>D:\</c> restores
-    /// it to its original location. User must insert the required discs.
+    /// it to its original location.
+    /// <para>
+    /// Each file is restored from its copy on the disc its record names, read
+    /// off a disc mounted (or a directory set's folder), the discs mounted first;
+    /// a disc not mounted is asked for through <paramref name="requestDisc"/>
+    /// (with none, its files are not restored from it). A file whose copy cannot
+    /// be had (its disc skipped or not found) or is not right (unreadable, its
+    /// hash differs) is restored from another copy of its content, if the set
+    /// has one: a consolidation's, a replacement disc's, the original's, or the
+    /// same content at another path.
+    /// </para>
     /// </summary>
     Task<RestoreResult> RestoreAsync(
         IReadOnlyList<RestorableFile> files,
         IReadOnlyDictionary<string, string> driveDestinations,
         IProgress<RestoreProgress>? progress = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        DiscInsertRequest? requestDisc = null);
 
     /// <summary>
     /// Integrity-test one already-burned disc against the catalog: confirm every
@@ -156,6 +167,26 @@ public class RestorableFile
     /// <summary>Chunks if the file is split across discs.</summary>
     public IReadOnlyList<FileChunk> Chunks { get; init; } = [];
 }
+
+/// <summary>
+/// A disc a restore needs, to ask the user for: labelled <see cref="Label"/>,
+/// and the disc whose identity file names <see cref="PhysicalDiscId"/> (null
+/// for one burned before discs carried an identity: known by its label alone).
+/// <see cref="Files"/> of the restore's files are to come off it;
+/// <see cref="AFile"/>, the path on the disc of one of them (null for none to
+/// name), by which a folder its files were copied to, or a simulated disc's
+/// session, can be told. <see cref="Problem"/>, when it is asked for again, says
+/// what was wrong with what was given (another disc, a folder that cannot be read).
+/// </summary>
+public sealed record DiscNeeded(string Label, string? PhysicalDiscId, int Files, string? AFile, string? Problem);
+
+/// <summary>
+/// Ask the user for the disc <paramref name="needed"/> describes: the root its
+/// files are at once it is in (a drive's, or a folder they were copied to); null
+/// to go on without it, its files then restored from another copy if the set
+/// has one. Throws <see cref="OperationCanceledException"/> to stop the restore.
+/// </summary>
+public delegate Task<string?> DiscInsertRequest(DiscNeeded needed, CancellationToken ct);
 
 /// <summary>
 /// Result of a restore operation.
