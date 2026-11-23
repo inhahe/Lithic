@@ -197,6 +197,13 @@ public sealed class ConsolidationResult
     /// <summary>Older versions the retired discs still hold, restorable only while those discs are kept.</summary>
     public required int OlderVersionsOnRetired { get; init; }
 
+    /// <summary>
+    /// Open (multisession) discs kept in use though they hold no latest version,
+    /// because another open disc does: the catalog cannot tell which of them are
+    /// sessions of one physical disc.
+    /// </summary>
+    public required int OpenDiscsKept { get; init; }
+
     /// <summary>The set's discs in use afterwards.</summary>
     public required int DiscsInUse { get; init; }
 }

@@ -37,4 +37,12 @@ public class DiscRecord
     public BurnSessionStatus Status { get; set; }
     public DateTime CreatedUtc { get; set; }
     public DateTime? LastWrittenUtc { get; set; }
+
+    /// <summary>
+    /// Whether the disc counts among its set's discs in use: written, and neither
+    /// bad nor retired. (The catalog's count of them, GetIncrementalDiscCountAsync,
+    /// keeps the same rule in SQL.)
+    /// </summary>
+    public bool IsInUse => !IsBad
+        && Status is BurnSessionStatus.Completed or BurnSessionStatus.PartiallyCompleted;
 }

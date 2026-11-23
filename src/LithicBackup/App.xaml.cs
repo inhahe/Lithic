@@ -337,7 +337,7 @@ public partial class App : Application
         var scanner = new FileScanner(_catalog);
         var packer = new BinPacker();
         var zipHandler = new ZipHandler();
-        var sessionStrategy = new DiscSessionStrategy(burner, _catalog);
+        var sessionStrategy = new DiscSessionStrategy(burner);
 
         // Block-level deduplication engine. Deduplicates directly against the
         // destination's content-addressed _blocks store (no catalog index).

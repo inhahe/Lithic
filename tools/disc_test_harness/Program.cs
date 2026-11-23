@@ -861,25 +861,20 @@ await runner.Run("multi-disc-backup-asks-for-each-later-disc", async ws =>
 
 await runner.Run("consolidation-moves-unchanged-latest-versions", async ws =>
 {
-    // Six runs, a disc each: a b c; a changed, d; b changed, e; e changed, f; g; h.
+    // Six runs, each a session on the one open disc in the drive: a b c; a
+    // changed, d; b changed, e; e changed, f; g; h. Nothing has changed since,
+    // so every latest version moves, and with none left on them, all six open
+    // disc records retire.
     var burner = ws.NewBurner();
-    var content = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-    string Put(string rel, int seed)
-    {
-        var bytes = TestRunner.Gen(seed, 30_000 + seed);
-        string path = ws.MakeTreeBytes((rel, bytes)).Single();
-        content[path] = bytes;
-        return path;
-    }
     var all = new List<string>();
     async Task RunAsync(params (string Rel, int Seed)[] changes)
     {
         foreach (var (rel, seed) in changes)
         {
-            string path = Put(rel, seed);
+            string path = ws.MakeTreeBytes((rel, TestRunner.Gen(seed, 30_000 + seed))).Single();
             if (!all.Contains(path)) all.Add(path);
         }
-        var (_, r) = await ws.Backup(all.Where(File.Exists).ToList(), burner: burner,
+        var (_, r) = await ws.Backup(all, burner: burner,
             existingSetId: ws.BackupSetId == 0 ? null : ws.BackupSetId);
         ws.Assert(r.Success && r.DiscsWritten == 1, $"a run should write one disc, wrote {r.DiscsWritten}");
     }
@@ -889,69 +884,133 @@ await runner.Run("consolidation-moves-unchanged-latest-versions", async ws =>
     await RunAsync(("c/e.bin", 15), ("c/f.bin", 6));
     await RunAsync(("c/g.bin", 7));
     await RunAsync(("c/h.bin", 8));
-    var backedUp = new Dictionary<string, byte[]>(content, StringComparer.OrdinalIgnoreCase);
-    string P(string name) => all.Single(p => p.EndsWith(name, StringComparison.OrdinalIgnoreCase));
-
-    // Since: c changed, d gone.
-    File.WriteAllBytes(P("c.bin"), TestRunner.Gen(33, 40_000));
-    File.Delete(P("d.bin"));
+    ws.Assert(ws.BlankDiscRequests.Count == 0, "the runs append to the disc in the drive");
 
     var discsBefore = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).ToList();
     var latestBefore = (await ws.AllFileRecords()).Where(f => !f.IsDeleted)
         .GroupBy(f => f.SourcePath, StringComparer.OrdinalIgnoreCase)
         .ToDictionary(g => g.Key, g => g.OrderByDescending(f => f.Version).ThenByDescending(f => f.Id).First(),
             StringComparer.OrdinalIgnoreCase);
-    ws.Assert(await ws.Catalog.GetIncrementalDiscCountAsync(ws.BackupSetId) == 6, "six discs in use before");
+    ws.Assert(discsBefore.Count == 6 && discsBefore.All(d => d.IsMultisession)
+              && await ws.Catalog.GetIncrementalDiscCountAsync(ws.BackupSetId) == 6, "six open discs in use before");
 
     var orch = ws.BuildOrchestrator(burner);
-    var plan = await orch.PlanConsolidationAsync(ws.JobFor(all.Where(File.Exists).ToList()));
+    var plan = await orch.PlanConsolidationAsync(ws.JobFor(all));
     var moving = plan.ToMove.Select(r => Path.GetFileName(r.SourcePath)).OrderBy(n => n).ToList();
-    ws.Assert(moving.SequenceEqual(["a.bin", "b.bin", "e.bin", "f.bin", "g.bin", "h.bin"]),
+    ws.Assert(moving.SequenceEqual(["a.bin", "b.bin", "c.bin", "d.bin", "e.bin", "f.bin", "g.bin", "h.bin"]),
         $"to move: [{string.Join(",", moving)}]");
-    ws.Assert(plan.Staying.Select(st => Path.GetFileName(st.Record.SourcePath)).OrderBy(n => n).SequenceEqual(["c.bin", "d.bin"]),
-        "c (changed) and d (gone) stay");
+    ws.Assert(plan.Staying.Count == 0, $"nothing stays ({plan.Staying.Count})");
     ws.Assert(plan.DiscsNeeded == 1 && plan.Worthwhile, $"one fresh disc, worthwhile (needed {plan.DiscsNeeded})");
 
-    ws.BlankDiscRequests.Clear();
     var result = await orch.ConsolidateAsync(plan, requestBlankDisc: ws.BlankDiscs(burner));
-    ws.Assert(result.Burn.Success && result.FilesMoved == 6 && result.FilesLeft == 0,
+    ws.Assert(result.Burn.Success && result.FilesMoved == 8 && result.FilesLeft == 0,
         $"moved {result.FilesMoved}, left {result.FilesLeft}, success {result.Burn.Success}");
-    ws.Assert(ws.BlankDiscRequests.Count == 1, $"one blank disc asked for, got {ws.BlankDiscRequests.Count}");
+    ws.Assert(ws.BlankDiscRequests.Count == 1, $"one blank disc asked for, the open one being in the drive ({ws.BlankDiscRequests.Count})");
 
     var discsAfter = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).ToList();
     var fresh = discsAfter.Single(d => discsBefore.All(b => b.Id != d.Id));
     ws.Assert(!fresh.IsMultisession, "the consolidated disc is closed");
     var onFresh = await ws.Catalog.GetFilesOnDiscAsync(fresh.Id);
-    foreach (var name in moving)
+    foreach (var was in latestBefore.Values)
     {
-        var was = latestBefore[P(name)];
         var copy = onFresh.SingleOrDefault(f => f.SourcePath.Equals(was.SourcePath, StringComparison.OrdinalIgnoreCase));
         ws.Assert(copy is not null && copy.Version == was.Version && copy.Hash == was.Hash
                   && copy.BackedUpUtc == was.BackedUpUtc,
-            $"{name}: a copy of version {was.Version} with its hash and backup time on the fresh disc");
+            $"{Path.GetFileName(was.SourcePath)}: a copy of version {was.Version} with its hash and backup time on the fresh disc");
     }
     ws.Assert(onFresh.Count == moving.Count, $"nothing else on the fresh disc ({onFresh.Count})");
 
-    // Retired: the discs holding no latest version (3 to 6); 1 holds c's, 2 d's.
-    var retiredSeqs = result.Retired.Select(d => discsBefore.IndexOf(discsBefore.Single(b => b.Id == d.Id)) + 1)
-        .OrderBy(n => n).ToList();
-    ws.Assert(retiredSeqs.SequenceEqual([3, 4, 5, 6]), $"retired discs [{string.Join(",", retiredSeqs)}]");
-    ws.Assert(discsAfter.Where(d => result.Retired.Any(r => r.Id == d.Id)).All(d => d.Status == BurnSessionStatus.Superseded),
+    ws.Assert(result.Retired.Count == 6 && result.OpenDiscsKept == 0,
+        $"all six open discs retired ({result.Retired.Count}; {result.OpenDiscsKept} kept)");
+    ws.Assert(discsAfter.Where(d => d.Id != fresh.Id).All(d => d.Status == BurnSessionStatus.Superseded),
         "the retired discs are marked superseded");
-    ws.Assert(result.OlderVersionsOnRetired == 1, $"e's first version is the one older version left on them ({result.OlderVersionsOnRetired})");
-    ws.Assert(result.DiscsInUse == 3 && await ws.Catalog.GetIncrementalDiscCountAsync(ws.BackupSetId) == 3,
-        $"three discs in use after ({result.DiscsInUse})");
+    ws.Assert(result.OlderVersionsOnRetired == 3,
+        $"a's, b's and e's first versions are the older versions left on them ({result.OlderVersionsOnRetired})");
+    ws.Assert(result.DiscsInUse == 1 && await ws.Catalog.GetIncrementalDiscCountAsync(ws.BackupSetId) == 1,
+        $"one disc in use after ({result.DiscsInUse})");
 
-    // Restore reads each file's latest recorded version: the moved from the fresh
-    // disc, c's and d's from theirs.
-    var restorePaths = latestBefore.Keys.ToList();
-    var expected = restorePaths.ToDictionary(p => p, p => backedUp[p], StringComparer.OrdinalIgnoreCase);
-    var lz = await ws.RestoreAndVerifyLazy(burner, restorePaths, LazySelectionMode.ByFilePath, expected);
-    ws.Assert(lz.Mismatches == 0 && lz.Restored == restorePaths.Count,
-        $"restore of the latest versions: {lz.Mismatches} mismatches, {lz.Restored}/{restorePaths.Count} restored");
+    // Restore reads each file's latest version from the fresh disc.
+    var lz = await ws.RestoreAndVerifyLazy(burner, all, LazySelectionMode.ByFilePath);
+    ws.Assert(lz.Mismatches == 0 && lz.Restored == all.Count,
+        $"restore of the latest versions: {lz.Mismatches} mismatches, {lz.Restored}/{all.Count} restored");
     var labelToRoot = await ws.BuildLabelToRootAsync(burner);
     var vr = await new RestoreService(ws.Catalog).VerifyDiscAsync(fresh.Id, labelToRoot[fresh.Label], verifyContents: true);
     ws.Assert(vr.Success, $"the fresh disc verifies: {string.Join("; ", vr.Issues.Select(i => $"{i.SourcePath}:{i.Kind}"))}");
+});
+
+await runner.Run("consolidation-keeps-every-open-disc-while-one-is-needed", async ws =>
+{
+    // Three runs, each a session on one open disc: a b; c; d. Then b changes,
+    // not backed up, and its latest version stays on the first record. The
+    // catalog cannot tell which open discs are sessions of one physical disc, so
+    // while one is needed none retires, however little the others hold.
+    var burner = ws.NewBurner();
+    var ab = ws.MakeTree(("k/a.bin", 30_000), ("k/b.bin", 30_000));
+    await ws.Backup(ab, burner: burner);
+    var c = ws.MakeTree(("k/c.bin", 30_000));
+    await ws.Backup(ab.Concat(c).ToList(), burner: burner, existingSetId: ws.BackupSetId);
+    var d = ws.MakeTree(("k/d.bin", 30_000));
+    var all = ab.Concat(c).Concat(d).ToList();
+    await ws.Backup(all, burner: burner, existingSetId: ws.BackupSetId);
+    ws.Assert(await ws.Catalog.GetIncrementalDiscCountAsync(ws.BackupSetId) == 3, "three discs in use before");
+    var bBackedUp = File.ReadAllBytes(ab[1]);
+    File.WriteAllBytes(ab[1], TestRunner.Gen(6060, 33_000));
+
+    var orch = ws.BuildOrchestrator(burner);
+    var plan = await orch.PlanConsolidationAsync(ws.JobFor(all));
+    ws.Assert(plan.ToMove.Count == 3 && plan.Staying.Count == 1,
+        $"a, c and d move, b stays ({plan.ToMove.Count}, {plan.Staying.Count})");
+    ws.Assert(!plan.Worthwhile, "keeping all three open discs, a fresh one leaves more in use: not worthwhile");
+    var result = await orch.ConsolidateAsync(plan, requestBlankDisc: ws.BlankDiscs(burner));
+    ws.Assert(result.Burn.Success && result.FilesMoved == 3, $"moved {result.FilesMoved}");
+    ws.Assert(result.Retired.Count == 0 && result.OpenDiscsKept == 2,
+        $"none retired, the two holding nothing needed kept ({result.Retired.Count}, {result.OpenDiscsKept})");
+    ws.Assert(result.DiscsInUse == 4, $"four discs in use after ({result.DiscsInUse})");
+    var lz = await ws.RestoreAndVerifyLazy(burner, all, LazySelectionMode.ByFilePath,
+        new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase) { [ab[1]] = bBackedUp });
+    ws.Assert(lz.Mismatches == 0 && lz.Restored == all.Count,
+        $"restore gives b's backed-up version, from its open disc, and the rest: {lz.Mismatches} mismatches, {lz.Restored} restored");
+});
+
+await runner.Run("consolidation-retires-closed-discs-one-by-one", async ws =>
+{
+    // A first consolidation puts a b c d on two closed discs, two files each.
+    // Both files of the first are changed and backed up; one of the second is
+    // changed since. A second consolidation retires the first closed disc (only
+    // older versions left on it) and the open one it moved from, and keeps the
+    // second, which holds the version that stays.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("r/a.bin", 30_000), ("r/b.bin", 30_000), ("r/c.bin", 30_000), ("r/d.bin", 30_000));
+    await ws.Backup(srcs, burner: burner);
+    var orch = ws.BuildOrchestrator(burner);
+    var first = await orch.ConsolidateAsync(
+        await orch.PlanConsolidationAsync(ws.JobFor(srcs, capacityBytes: 70_000)),
+        requestBlankDisc: ws.BlankDiscs(burner));
+    ws.Assert(first.Burn.DiscsWritten == 2 && first.Retired.Count == 1 && first.DiscsInUse == 2,
+        $"first: {first.Burn.DiscsWritten} discs written, {first.Retired.Count} retired, {first.DiscsInUse} in use");
+    var closed = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId))
+        .Where(d => d.IsInUse).OrderBy(d => d.Id).ToList();
+    ws.Assert(closed.Count == 2 && closed.All(d => !d.IsMultisession), "two closed discs in use");
+    var onFirst = (await ws.Catalog.GetFilesOnDiscAsync(closed[0].Id)).Select(f => f.SourcePath).ToList();
+    var onSecond = (await ws.Catalog.GetFilesOnDiscAsync(closed[1].Id)).Select(f => f.SourcePath).ToList();
+    ws.Assert(onFirst.Count == 2 && onSecond.Count == 2, $"two files on each ({onFirst.Count}, {onSecond.Count})");
+
+    int seed = 500;
+    foreach (var path in onFirst)
+        File.WriteAllBytes(path, TestRunner.Gen(seed++, 31_000));
+    var (_, backup) = await ws.Backup(srcs, burner: burner, existingSetId: ws.BackupSetId);
+    ws.Assert(backup.Success && backup.DiscsWritten == 1, "the changed pair backed up");
+    File.WriteAllBytes(onSecond[0], TestRunner.Gen(seed++, 32_000));
+
+    var plan = await orch.PlanConsolidationAsync(ws.JobFor(srcs));
+    ws.Assert(plan.ToMove.Count == 3 && plan.Staying.Count == 1 && plan.Worthwhile,
+        $"three move, one stays, worthwhile ({plan.ToMove.Count}, {plan.Staying.Count}, {plan.Worthwhile})");
+    var second = await orch.ConsolidateAsync(plan, requestBlankDisc: ws.BlankDiscs(burner));
+    var retired = second.Retired.Select(d => d.Id).ToHashSet();
+    ws.Assert(second.Retired.Count == 2 && retired.Contains(closed[0].Id) && !retired.Contains(closed[1].Id),
+        $"retired the closed disc of older versions and the open one ({string.Join(",", second.Retired.Select(d => d.Label))})");
+    ws.Assert(second.OlderVersionsOnRetired == 2, $"the pair's first versions are left on them ({second.OlderVersionsOnRetired})");
+    ws.Assert(second.DiscsInUse == 2, $"two discs in use after ({second.DiscsInUse})");
 });
 
 await runner.Run("consolidation-leaves-a-copy-that-is-not-its-version", async ws =>
@@ -1049,6 +1108,125 @@ await runner.Run("replace-disc-records-the-versions-it-holds", async ws =>
     var expected = new Dictionary<string, byte[]> { [srcs[0]] = aV2, [srcs[1]] = bNew };
     var lz = await ws.RestoreAndVerifyLazy(burner, srcs, LazySelectionMode.ByFilePath, expected);
     ws.Assert(lz.Mismatches == 0, $"restore gives a's and b's latest: {lz.Mismatches} mismatches");
+});
+
+await runner.Run("a-disc-whose-files-all-dropped-out-is-skipped", async ws =>
+{
+    // Planned [a b] [c]; a is deleted before the burn. The gap it leaves takes c
+    // onto the first disc, so the second has nothing left: nothing is asked for
+    // or burned for it, and c is on one disc only.
+    var srcs = ws.MakeTree(("e/a.bin", 50_000), ("e/b.bin", 40_000), ("e/c.bin", 40_000));
+    var (_, result) = await ws.Backup(srcs, capacityBytes: 100_000,
+        betweenPlanAndExecute: () => { File.Delete(srcs[0]); return Task.CompletedTask; });
+    ws.Assert(result.DiscsWritten == 1, $"one disc written ({result.DiscsWritten})");
+    ws.Assert(ws.BlankDiscRequests.Count == 0, $"no blank disc asked for ({ws.BlankDiscRequests.Count})");
+    var records = await ws.AllFileRecords();
+    ws.Assert(records.Count(r => r.SourcePath == srcs[2]) == 1, "c recorded once");
+    ws.Assert(result.FailedFiles.Count == 1 && result.FailedFiles[0].Path == srcs[0], "a failed: gone");
+    var discs = await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId);
+    ws.Assert(discs.Count == 1 && discs[0].SequenceNumber == 1, "one disc record, numbered 1");
+});
+
+await runner.Run("a-file-grown-past-its-disc-goes-on-the-next", async ws =>
+{
+    // a, b and c fit one disc as planned; c grows before it is staged, past what
+    // is left of the disc. It goes on a second disc as it now is.
+    var srcs = ws.MakeTree(("g/a.bin", 90_000), ("g/b.bin", 85_000), ("g/c.bin", 80_000));
+    var grown = TestRunner.Gen(3131, 250_000);
+    var (burner, result) = await ws.Backup(srcs, capacityBytes: 300_000,
+        betweenPlanAndExecute: () => { File.WriteAllBytes(srcs[2], grown); return Task.CompletedTask; });
+    ws.Assert(result.Success && result.FailedFiles.Count == 0 && result.DiscsWritten == 2,
+        $"two discs, nothing failed ({result.DiscsWritten}, {result.FailedFiles.Count})");
+    var c = (await ws.AllFileRecords()).Where(r => r.SourcePath == srcs[2]).ToList();
+    ws.Assert(c.Count == 1 && c[0].SizeBytes == grown.Length, $"c recorded once, as it now is ({c.Count})");
+    var r = await ws.RestoreAndVerify(burner, srcs);
+    ws.Assert(r.Mismatches == 0 && r.Restored == 3, $"restore: {r.Mismatches} mismatches, {r.Restored} restored");
+});
+
+await runner.Run("a-split-file-stopped-between-discs-keeps-its-older-version", async ws =>
+{
+    // big's second version is split across two discs, and the run stops when
+    // the second disc is refused. Until its last chunk is recorded, the split
+    // copy is no version to restore: big's first stays its latest.
+    var burner = ws.NewBurner();
+    var big = ws.MakeTree(("sp/big.bin", 100_000));
+    var v1 = File.ReadAllBytes(big[0]);
+    await ws.Backup(big, burner: burner);
+    ws.MakeTreeBytes(("sp/big.bin", TestRunner.Gen(4711, 100_000)));
+    var orch = ws.BuildOrchestrator(burner);
+    var plan = await orch.PlanAsync(ws.JobFor(big, capacityBytes: 60_000, allowSplitting: true));
+    bool stopped = false;
+    try { await orch.ExecuteAsync(plan, requestBlankDisc: ws.BlankDiscs(burner, refuseAt: 1)); }
+    catch (OperationCanceledException) { stopped = true; }
+    ws.Assert(stopped, "refusing the second disc stops the run");
+    var latest = (await ws.Catalog.GetActiveLatestRecordsUnderPrefixAsync(ws.BackupSetId, ""))
+        .Single(f => f.SourcePath.Equals(big[0], StringComparison.OrdinalIgnoreCase));
+    ws.Assert(latest.Version == 1 && !latest.IsSplit, $"big's latest version is still 1 (got {latest.Version})");
+    var lz = await ws.RestoreAndVerifyLazy(burner, big, LazySelectionMode.ByFilePath,
+        new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase) { [big[0]] = v1 });
+    ws.Assert(lz.Mismatches == 0 && lz.Restored == 1,
+        $"restore gives big's first version: {lz.Mismatches} mismatches, {lz.Restored} restored");
+
+    // The hidden copy is no backup of big: the next run backs it up again.
+    var (_, again) = await ws.Backup(big, burner: burner, existingSetId: ws.BackupSetId);
+    ws.Assert(again.Success && again.DiscsWritten == 1, $"the next run backs big up ({again.DiscsWritten} discs)");
+    var now = await ws.RestoreAndVerifyLazy(burner, big, LazySelectionMode.ByFilePath);
+    ws.Assert(now.Mismatches == 0 && now.Restored == 1,
+        $"restore then gives big as it is: {now.Mismatches} mismatches, {now.Restored} restored");
+});
+
+await runner.Run("a-blank-disc-too-small-is-asked-again", async ws =>
+{
+    // The blank disc in the drive holds 40 KB, the disc to burn needs 50 KB: a
+    // bigger one is asked for.
+    var burner = ws.NewBurner(b => b.DiscCapacityBytes = 40_000);
+    ws.OnBlankDisc = b => b.DiscCapacityBytes = 200_000;
+    var srcs = ws.MakeTree(("t/a.bin", 50_000));
+    var (_, result) = await ws.Backup(srcs, burner: burner, capacityBytes: 100_000);
+    ws.Assert(result.Success && result.DiscsWritten == 1, "the run burns once given a big enough disc");
+    ws.Assert(ws.BlankDiscRequests.Count == 1 && ws.BlankDiscRequests[0].Reason.Contains("40,000"),
+        $"one blank disc asked for, saying the one in the drive is too small ({string.Join(" | ", ws.BlankDiscRequests)})");
+});
+
+await runner.Run("a-run-appends-only-when-the-open-disc-has-room", async ws =>
+{
+    // The open disc in the drive has 20 KB left; the next run needs 30 KB, so it
+    // asks for a blank disc rather than appending past the end.
+    var burner = ws.NewBurner(b => b.DiscCapacityBytes = 50_000);
+    var a = ws.MakeTree(("o/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 50_000);
+    var b = ws.MakeTree(("o/b.bin", 30_000));
+    var (_, second) = await ws.Backup(a.Concat(b).ToList(), burner: burner, capacityBytes: 50_000,
+        existingSetId: ws.BackupSetId);
+    ws.Assert(second.Success && ws.BlankDiscRequests.Count == 1,
+        $"one blank disc asked for ({ws.BlankDiscRequests.Count})");
+    var media = await burner.GetMediaInfoAsync(Workspace.RecorderId);
+    ws.Assert(media.SessionCount == 1, $"the run's disc is a fresh one (sessions on it: {media.SessionCount})");
+});
+
+await runner.Run("consolidation-verifies-its-discs-whatever-the-set-says", async ws =>
+{
+    // The set burns without reading back; a consolidation reads its discs back
+    // anyway, since the discs it retires go on their word. A disc that fails the
+    // read-back retires nothing.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("vf/a.bin", 30_000));
+    await ws.Backup(a, burner: burner);
+    var b = ws.MakeTree(("vf/b.bin", 30_000));
+    var both = a.Concat(b).ToList();
+    await ws.Backup(both, burner: burner, existingSetId: ws.BackupSetId);
+    burner.SimulateVerifyFailure = true;
+    var job = ws.JobFor(both);
+    job.VerifyAfterBurn = false;
+    var orch = ws.BuildOrchestrator(burner);
+    var plan = await orch.PlanConsolidationAsync(job);
+    bool failed;
+    try { failed = !(await orch.ConsolidateAsync(plan, requestBlankDisc: ws.BlankDiscs(burner))).Burn.Success; }
+    catch (Exception ex) when (ex is not OperationCanceledException) { failed = true; }
+    ws.Assert(failed, "the failed read-back fails the consolidation");
+    var discs = await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId);
+    ws.Assert(discs.Count(d => d.IsInUse) == 2 && discs.All(d => d.Status != BurnSessionStatus.Superseded),
+        "no disc retired");
 });
 
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);
@@ -1159,19 +1337,23 @@ sealed class Workspace : IDisposable
             FirstFailure = message;
     }
 
-    /// <summary>The blank discs runs asked for (<see cref="BlankDiscs"/>), each as (disc number, discs in run).</summary>
-    public List<(int Disc, int OfDiscs)> BlankDiscRequests { get; } = [];
+    /// <summary>The blank discs runs asked for (<see cref="BlankDiscs"/>), each as (disc number, discs in run, why).</summary>
+    public List<(int Disc, int OfDiscs, string Reason)> BlankDiscRequests { get; } = [];
+
+    /// <summary>What the user does to the burner before inserting each blank disc asked for (a bigger one, say).</summary>
+    public Action<SimulatedDiscBurner>? OnBlankDisc { get; set; }
 
     /// <summary>
     /// What a user asked for a blank disc does: put one into
     /// <paramref name="burner"/>'s drive, or, with <paramref name="refuseAt"/>,
     /// cancel when asked for that many'th disc.
     /// </summary>
-    public BlankDiscRequest BlankDiscs(SimulatedDiscBurner burner, int? refuseAt = null) => (disc, of, _) =>
+    public BlankDiscRequest BlankDiscs(SimulatedDiscBurner burner, int? refuseAt = null) => (disc, of, reason) =>
     {
-        BlankDiscRequests.Add((disc, of));
+        BlankDiscRequests.Add((disc, of, reason));
         if (refuseAt is int n && BlankDiscRequests.Count >= n)
             return Task.FromResult(false);
+        OnBlankDisc?.Invoke(burner);
         burner.InsertBlankDisc(RecorderId);
         return Task.FromResult(true);
     };
@@ -1311,7 +1493,7 @@ sealed class Workspace : IDisposable
         var scanner = new FileScanner(Catalog);
         var packer = new BinPacker();
         var zipHandler = new ZipHandler();
-        var sessionStrategy = new DiscSessionStrategy(burner, Catalog);
+        var sessionStrategy = new DiscSessionStrategy(burner);
         return new BackupOrchestrator(Catalog, burner, scanner, packer, zipHandler,
             sessionStrategy, fileSystemMonitor: null);
     }

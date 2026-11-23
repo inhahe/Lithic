@@ -25,15 +25,58 @@ when its source had changed since; repairing recorded it as that version plus
 one, which could collide with a version backed up since. `ReburnedVersion` now
 records the version the copy is.
 
-## OPEN: a disc record is a session, not a disc
+## OPEN (needs a decision): a disc record is a session, not a disc
 
 Each run appended to a multisession disc gets a disc record of its own, so the
 discs in use, the limit and consolidation count sessions: five small runs on
-one physical disc read as five discs over a limit of five. The fix needs the
-catalog to know which sessions share a physical disc (a disc identity recorded
-when a session is appended), which `DiscSessionStrategy` cannot yet tell: it
-appends to whatever multisession disc with free space is in the drive, without
-checking that it is one of the set's.
+one physical disc read as five discs over a limit of five. Nothing records
+which sessions share a physical disc, so consolidation retires open discs only
+all together (design.md, "A disc set"): a set built from backups keeps every
+open disc while any holds a version that stays, a deleted file's for one, which
+in practice is nearly always. Separately, `DiscSessionStrategy` appends to
+whatever open disc with room is in the drive, without knowing whether it is one
+of the set's, or another set's.
+
+The fix is a physical disc identity. The likely shape: each session written
+carries a small identity file (set id and the disc's first record id); before
+appending, the burner reads the disc in the drive (its volume, through the
+drive letter IMAPI reports) and the orchestrator refuses a disc of another set
+and records the new session against the disc it joins; the discs in use count
+physical discs, and retirement works per physical disc. Needs the user's
+decision: it changes what is written to every disc, discs burned before have no
+identity file (they would stay grouped as now), and reading the drive's volume
+is hardware-untested here.
+
+## FIXED: a full rewritable disc was erased automatically (seen and fixed 2026-11-23)
+
+`DiscSessionStrategy` chose `EraseAndRewrite` for a full rewritable disc in the
+drive, taking it for the set's most recent disc, without anything saying it
+was; the erase destroyed whatever disc it was, and the records of its files
+pointed at nothing. The strategy no longer erases: a run asks for a blank disc
+instead, and `SessionAction.EraseAndRewrite` is gone.
+
+## FIXED: a run could lose, duplicate or half-record files between discs (seen and fixed 2026-11-23)
+
+Found by a review of the consolidation batch, all in `ExecuteAsync`, all older
+than it:
+
+- A file found changed at staging went into a queue of its own disc's, dropped
+  at that disc's end: unless a gap on the same disc took it, it was on no disc
+  and in no failure list. Now it goes on the next disc.
+- A file that never stopped changing, re-queued into a gap on its own disc,
+  was retried forever. Now it is failed after three re-queues.
+- A gap filled from a later disc's files left the file in that disc's plan too:
+  it was burned twice, a second disc asked for to hold only it.
+- A run stopped between the discs of a split file left a record of its new
+  version, chunks missing, as the latest one restore read.
+- A planned disc whose files all dropped out looped forever.
+- `PlanAsync` packed every disc at what the disc in the drive had free.
+
+## FIXED: IMAPI never reported a formatted rewritable disc blank (seen and fixed 2026-11-23)
+
+`Imapi2DiscBurner` read only `MediaPhysicallyBlank`, which a formatted DVD+RW
+or BD-RE never is, so such a disc, empty, was asked to be replaced by a blank
+one forever. It now also takes `MediaHeuristicallyBlank`.
 
 ## FIXED: a network source was staged outside the staging folder (seen and fixed 2026-11-22)
 

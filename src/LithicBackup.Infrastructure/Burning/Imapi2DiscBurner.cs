@@ -45,6 +45,21 @@ public class Imapi2DiscBurner : IDiscBurner
     // GetMediaInfoAsync
     // -------------------------------------------------------------------
 
+    /// <summary>
+    /// Whether the medium <paramref name="format2Data"/> is set to holds nothing:
+    /// physically blank, or (a formatted rewritable disc, never physically blank)
+    /// blank as far as IMAPI's tools can tell. <paramref name="fallback"/> is the
+    /// answer when the drive answers neither.
+    /// </summary>
+    private static bool IsMediaBlank(dynamic format2Data, bool fallback)
+    {
+        bool? physically = null, heuristically = null;
+        try { physically = (bool)format2Data.MediaPhysicallyBlank; } catch { }
+        try { heuristically = (bool)format2Data.MediaHeuristicallyBlank; } catch { }
+        return physically == true || heuristically == true
+            || (physically is null && heuristically is null && fallback);
+    }
+
     public Task<MediaInfo> GetMediaInfoAsync(string recorderId, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -109,9 +124,7 @@ public class Imapi2DiscBurner : IDiscBurner
             int totalSectors = (int)format2Data.TotalSectorsOnMedia;
             int freeSectors = (int)format2Data.FreeSectorsOnMedia;
 
-            bool isBlank;
-            try { isBlank = (bool)format2Data.MediaPhysicallyBlank; }
-            catch { isBlank = freeSectors == totalSectors; }
+            bool isBlank = IsMediaBlank(format2Data, freeSectors == totalSectors);
 
             // Estimate session count from sector addresses.
             int sessionCount = 0;
@@ -207,9 +220,7 @@ public class Imapi2DiscBurner : IDiscBurner
                     if (msInterfaces is not null)
                         fsi.MultisessionInterfaces = msInterfaces;
 
-                    bool blank;
-                    try { blank = (bool)format2Data.MediaPhysicallyBlank; }
-                    catch { blank = false; }
+                    bool blank = IsMediaBlank(format2Data, false);
 
                     // Only import when there's an existing session to carry forward.
                     if (!blank && msInterfaces is not null)
@@ -468,8 +479,7 @@ public class Imapi2DiscBurner : IDiscBurner
                 if (freeSectors <= 0)
                     return false;
 
-                bool isBlank = (bool)format2Data.MediaPhysicallyBlank;
-                if (isBlank)
+                if (IsMediaBlank(format2Data, false))
                     return true; // Blank media can always start a multisession.
 
                 // Non-blank media: check if the disc was left open for more sessions.

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using LithicBackup.Core;
@@ -67,31 +68,30 @@ public class BackupOrchestrator : IBackupOrchestrator
             };
         }
 
-        // 3. Determine disc capacity.
+        // 3. Determine disc capacities: the set's, or else what the disc in the
+        //    drive has free, for the run's first disc, and the full capacity of a
+        //    disc like it for each fresh one after (see ExecuteAsync).
         var recorderIds = _burner.GetRecorderIds();
-        long discCapacity;
-        if (job.CapacityOverrideBytes.HasValue)
+        long? fixedCapacity = job.CapacityOverrideBytes;
+        if (fixedCapacity is null && job.BackupSetId.HasValue)
+            fixedCapacity = (await _catalog.GetBackupSetAsync(job.BackupSetId.Value, ct))?.CapacityOverrideBytes;
+        IReadOnlyList<long> capacities;
+        if (fixedCapacity is long capacity)
+            capacities = [capacity];
+        else if (recorderIds.Count > 0)
         {
-            discCapacity = job.CapacityOverrideBytes.Value;
-        }
-        else if (job.BackupSetId.HasValue)
-        {
-            var set = await _catalog.GetBackupSetAsync(job.BackupSetId.Value, ct);
-            discCapacity = set?.CapacityOverrideBytes
-                ?? (recorderIds.Count > 0
-                    ? (await _burner.GetMediaInfoAsync(recorderIds[0], ct)).FreeSpaceBytes
-                    : 25L * 1024 * 1024 * 1024);
+            var media = await _burner.GetMediaInfoAsync(recorderIds[0], ct);
+            long total = media.TotalCapacityBytes > 0 ? media.TotalCapacityBytes : DefaultDiscCapacity;
+            capacities = media.FreeSpaceBytes > 0 && media.FreeSpaceBytes < total
+                ? [media.FreeSpaceBytes, total]
+                : [total];
         }
         else
-        {
-            discCapacity = recorderIds.Count > 0
-                ? (await _burner.GetMediaInfoAsync(recorderIds[0], ct)).FreeSpaceBytes
-                : 25L * 1024 * 1024 * 1024;
-        }
+            capacities = [DefaultDiscCapacity];
 
         // 4. Bin-pack files to discs.
         var filesToBackup = diff.NewFiles.Concat(diff.ChangedFiles).ToList();
-        var allocations = _packer.Pack(filesToBackup, discCapacity);
+        var allocations = _packer.Pack(filesToBackup, capacities);
 
         return new BackupPlan
         {
@@ -222,9 +222,31 @@ public class BackupOrchestrator : IBackupOrchestrator
 
         var filesystemType = plan.Job.FilesystemType;
 
-        // Files that were found to have changed during staging get re-queued
-        // for the next disc.
+        // Files found changed during staging, by the live coordinator, for the
+        // next disc.
         var reQueuedFiles = new List<ScannedFile>();
+
+        // A file found changed is re-queued at most MaxRequeues times, then
+        // failed: one that never stops changing would otherwise be retried for
+        // ever, in its own disc's gaps or on disc after empty disc.
+        var timesRequeued = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        bool MayRequeue(string path)
+        {
+            int times = timesRequeued.GetValueOrDefault(path);
+            if (times < MaxRequeues)
+            {
+                timesRequeued[path] = times + 1;
+                return true;
+            }
+            failedFiles.Add(new FailedFile
+            {
+                Path = path,
+                Error = $"File kept changing while it was being backed up ({MaxRequeues + 1} tries).",
+                ActionTaken = BurnFailureAction.Skip,
+                Category = BackupErrorCategory.Other,
+            });
+            return false;
+        }
 
         // Whole files bumped off a disc because a split (or a previous file) had
         // already filled it. They are placed on the next disc the loop opens.
@@ -251,13 +273,16 @@ public class BackupOrchestrator : IBackupOrchestrator
         // Set when a disc was abandoned part-written: its retry needs a blank one.
         bool abandonedDisc = false;
 
+        // The files recorded on this run's discs so far.
+        var committedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // Capacity of the most recently opened disc, reused for any discs the loop
         // must open beyond the planned allocations (to finish a spanning file or
         // place overflow). The bin-packer guarantees TotalBytes+FreeBytes == the
         // disc capacity for every allocation.
         long lastCapacity = allocations.Count > 0
             ? allocations[0].TotalBytes + allocations[0].FreeBytes
-            : 25L * 1024 * 1024 * 1024;
+            : DefaultDiscCapacity;
 
         // Live burn coordinator: real-time FSW-based change detection that
         // catches modifications DURING file copy (complements the inline
@@ -286,7 +311,8 @@ public class BackupOrchestrator : IBackupOrchestrator
         // files were bumped off earlier discs (overflowFiles), so a large file can
         // genuinely span multiple physical discs.
         int discIndex = 0;
-        while (discIndex < allocations.Count || carry is not null || overflowFiles.Count > 0)
+        while (discIndex < allocations.Count || carry is not null || overflowFiles.Count > 0
+            || reQueuedFiles.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -300,32 +326,12 @@ public class BackupOrchestrator : IBackupOrchestrator
             if (capacityCap.HasValue)
                 discCapacityForDisc = Math.Min(discCapacityForDisc, capacityCap.Value);
             lastCapacity = discCapacityForDisc;
-            int discSequence = sequenceBase + discIndex + 1;
+            // Numbered by the discs burned: a slot whose files all dropped out
+            // burns nothing, and takes no number.
+            int discSequence = sequenceBase + discsWritten + 1;
 
             // Per-disc "skip all" decision resets at each new disc.
             BurnFailureAction? discSkip = null;
-
-            // --- Disc session strategy: decide write/append/erase ---
-            // A consolidation writes fresh discs only, never appending to or erasing
-            // one of the set's; and a disc after the run's first, or after one
-            // abandoned part-written, is a fresh one, the one in the drive being
-            // full. Each waits for a blank disc.
-            SessionDecision sessionDecision;
-            if (consolidating is not null || ((discIndex > 0 || abandonedDisc) && requestBlankDisc is not null))
-            {
-                await EnsureBlankDiscAsync(
-                    recorderId, discIndex + 1, Math.Max(allocations.Count, discIndex + 1), requestBlankDisc, ct);
-                sessionDecision = new SessionDecision { Action = SessionAction.WriteNewDisc, Reason = "A blank disc." };
-            }
-            else
-            {
-                sessionDecision = await _sessionStrategy.DecideAsync(recorderId, backupSetId, ct);
-            }
-            abandonedDisc = false;
-            if (sessionDecision.Action == SessionAction.EraseAndRewrite)
-            {
-                await _burner.EraseAsync(recorderId, fullErase: false, ct);
-            }
 
             progress?.Report(new BackupProgress
             {
@@ -373,18 +379,25 @@ public class BackupOrchestrator : IBackupOrchestrator
                 var pendingQueue = new Queue<ScannedFile>();
 
                 // A file found changed since it was planned: a backup takes it as it
-                // now is, on a later disc; a consolidation leaves it on its disc,
-                // since what it re-burns is the version recorded.
+                // now is, into a gap on this disc or else on the next disc; a
+                // consolidation leaves it on its disc, since what it re-burns is the
+                // version recorded.
+                var requeued = new List<ScannedFile>();
                 void Requeue(ScannedFile now)
                 {
-                    if (consolidating is null)
-                        pendingQueue.Enqueue(now);
+                    if (consolidating is not null || !MayRequeue(now.FullPath))
+                        return;
+                    pendingQueue.Enqueue(now);
+                    requeued.Add(now);
                 }
 
                 // Include any files re-queued from a previous disc (changed
                 // during staging).
                 foreach (var rq in reQueuedFiles)
+                {
                     pendingQueue.Enqueue(rq);
+                    requeued.Add(rq);
+                }
                 reQueuedFiles.Clear();
 
                 for (int futureDisc = discIndex + 1; futureDisc < allocations.Count; futureDisc++)
@@ -408,6 +421,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                 {
                     var file = filesToProcess[fileIndex];
                     ct.ThrowIfCancellationRequested();
+
+                    // A gap on an earlier disc of this run took it from this one's
+                    // allocation already.
+                    if (committedPaths.Contains(file.FullPath))
+                        continue;
 
                     // --- Live change detection ---
                     // Validate the file hasn't changed since scanning.
@@ -513,7 +531,12 @@ public class BackupOrchestrator : IBackupOrchestrator
                             if (consolidating is not null
                                 && !string.Equals(newCarry.Ctx.Hash, consolidating[file.FullPath].Hash,
                                     StringComparison.OrdinalIgnoreCase))
-                                continue;   // not the version recorded: it stays on its discs
+                            {
+                                // Not the version recorded: it stays on its discs, and
+                                // its snapshot, a disc's worth or more, goes now.
+                                try { ForceDeleteDirectory(Path.GetDirectoryName(newCarry.SpillPath)!); } catch { }
+                                continue;
+                            }
                             carry = await PlaceSplitChunksAsync(
                                 newCarry, stagedFiles, stagingDir, discCapacity, ct);
                             continue;
@@ -887,6 +910,14 @@ public class BackupOrchestrator : IBackupOrchestrator
                     }
                 }
 
+                // Re-queued files no gap on this disc took: to the next disc the
+                // run opens (it opens one while overflowFiles has any).
+                foreach (var f in requeued)
+                {
+                    if (pendingQueue.Contains(f))
+                        overflowFiles.Add(f);
+                }
+
                 // --- Live coordinator post-staging check ---
                 // Detect files that changed DURING the copy (the inline metadata
                 // check above only catches changes BEFORE the copy starts).
@@ -917,7 +948,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 try
                                 {
                                     var freshInfo = new FileInfo(stale.Source.FullPath);
-                                    if (freshInfo.Exists)
+                                    if (freshInfo.Exists && MayRequeue(stale.Source.FullPath))
                                     {
                                         reQueuedFiles.Add(new ScannedFile
                                         {
@@ -935,7 +966,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                 }
 
                 if (stagedFiles.Count == 0)
-                    continue; // All files on this disc failed to stage.
+                {
+                    discIndex++;   // all its files dropped out: on to the next
+                    continue;
+                }
 
                 // --- Include backup software on disc ---
                 if (plan.Job.IncludeSoftwareOnDisc)
@@ -970,15 +1004,14 @@ public class BackupOrchestrator : IBackupOrchestrator
                     })
                     : null;
 
-                // Always leave the disc open (multisession) so future incremental
-                // backups can append to the last disc until it's full.  Consolidation
-                // and disc-replacement burns set Multisession = false explicitly.
+                // A backup leaves the disc open (multisession) so later backups can
+                // append to it until it is full. A consolidated disc is closed, and
+                // always read back: the discs it replaces are retired on its word.
                 var burnOptions = new BurnOptions
                 {
                     FilesystemType = filesystemType,
-                    // A consolidated disc is closed: nothing is appended to it.
                     Multisession = consolidating is null,
-                    VerifyAfterBurn = plan.Job.VerifyAfterBurn,
+                    VerifyAfterBurn = consolidating is not null || plan.Job.VerifyAfterBurn,
                 };
 
                 // Build the burn item list. Plain files staged in-place point at
@@ -1004,6 +1037,24 @@ public class BackupOrchestrator : IBackupOrchestrator
                 }
                 if (catalogStagedPath is not null)
                     burnItems.Add(new BurnItem("LithicBackup-Catalog.db", catalogStagedPath));
+
+                // --- The disc to burn on ---
+                // A consolidation writes fresh, closed discs only. A backup appends
+                // its first disc to the disc in the drive when that can take another
+                // session with room for this one; any other disc is a fresh one, the
+                // one in the drive being full (a disc after the run's first, or a
+                // disc abandoned part-written). A fresh disc is waited for, big
+                // enough for what is staged. The disc in the drive is never erased:
+                // nothing says which disc it is, and its files' records would point
+                // at nothing.
+                long burnBytes = burnItems.Sum(b => new FileInfo(b.SourceAbsolutePath).Length);
+                bool appending = consolidating is null && discsWritten == 0 && !abandonedDisc
+                    && (await _sessionStrategy.DecideAsync(recorderId, burnBytes, ct)).Action
+                        == SessionAction.AppendMultisession;
+                if (!appending && (consolidating is not null || requestBlankDisc is not null))
+                    await EnsureBlankDiscAsync(recorderId, discsWritten + 1,
+                        discsWritten + Math.Max(1, allocations.Count - discIndex), burnBytes, requestBlankDisc, ct);
+                abandonedDisc = false;
 
                 try
                 {
@@ -1071,35 +1122,20 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // Record this disc and its files in the catalog.
                 using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct);
 
-                // If erasing and rewriting, update the existing disc record.
-                DiscRecord discRecord;
-                if (sessionDecision.Action == SessionAction.EraseAndRewrite
-                    && sessionDecision.ExistingDiscId.HasValue)
+                var discRecord = await _catalog.CreateDiscAsync(new DiscRecord
                 {
-                    discRecord = (await _catalog.GetDiscAsync(sessionDecision.ExistingDiscId.Value, ct))!;
-                    discRecord.RewriteCount++;
-                    discRecord.BytesUsed = discBytesUsed;
-                    discRecord.LastWrittenUtc = DateTime.UtcNow;
-                    discRecord.Status = BurnSessionStatus.Completed;
-                    await _catalog.UpdateDiscAsync(discRecord, ct);
-                }
-                else
-                {
-                    discRecord = await _catalog.CreateDiscAsync(new DiscRecord
-                    {
-                        BackupSetId = backupSetId,
-                        Label = $"Disc-{discSequence:D3}",
-                        SequenceNumber = discSequence,
-                        MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
-                        FilesystemType = burnOptions.FilesystemType,
-                        Capacity = discCapacity,
-                        BytesUsed = discBytesUsed,
-                        IsMultisession = burnOptions.Multisession,
-                        Status = BurnSessionStatus.Completed,
-                        CreatedUtc = DateTime.UtcNow,
-                        LastWrittenUtc = DateTime.UtcNow,
-                    }, ct);
-                }
+                    BackupSetId = backupSetId,
+                    Label = $"Disc-{discSequence:D3}",
+                    SequenceNumber = discSequence,
+                    MediaType = (await _burner.GetMediaInfoAsync(recorderId, ct)).MediaType,
+                    FilesystemType = burnOptions.FilesystemType,
+                    Capacity = discCapacity,
+                    BytesUsed = discBytesUsed,
+                    IsMultisession = burnOptions.Multisession,
+                    Status = BurnSessionStatus.Completed,
+                    CreatedUtc = DateTime.UtcNow,
+                    LastWrittenUtc = DateTime.UtcNow,
+                }, ct);
 
                 foreach (var staged in stagedFiles)
                 {
@@ -1124,7 +1160,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                             versionInfo[sc.Source.FullPath] = new FileVersionInfo(
                                 splitVersion, sc.Size, sc.Source.LastWriteUtc, false, false, sc.Hash);
 
-                            var splitRecord = await _catalog.CreateFileRecordAsync(new FileRecord
+                            // Hidden (deleted) until its last chunk is recorded: a
+                            // run stopped between a split's discs must leave the
+                            // file's older copies the ones restore reads, not one
+                            // with chunks missing.
+                            sc.Record = await _catalog.CreateFileRecordAsync(new FileRecord
                             {
                                 DiscId = discRecord.Id,
                                 SourcePath = sc.Source.FullPath,
@@ -1136,13 +1176,19 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 Version = splitVersion,
                                 SourceLastWriteUtc = sc.Source.LastWriteUtc,
                                 BackedUpUtc = BackedUpUtcOf(sc.Source.FullPath),
+                                IsDeleted = true,
                             }, ct);
-                            sc.FileRecordId = splitRecord.Id;
+                            sc.FileRecordId = sc.Record.Id;
                         }
 
                         staged.Chunk.FileRecordId = sc.FileRecordId;
                         staged.Chunk.DiscId = discRecord.Id;
                         await _catalog.CreateFileChunkAsync(staged.Chunk, ct);
+                        if (staged.Chunk.Offset + staged.Chunk.Length >= sc.Size && sc.Record is { } whole)
+                        {
+                            whole.IsDeleted = false;
+                            await _catalog.UpdateFileRecordAsync(whole, ct);
+                        }
                         continue;
                     }
 
@@ -1176,6 +1222,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // Commit the catalog updates.
                 tx.Complete();
                 tx.Dispose();
+                foreach (var sf in stagedFiles)
+                    committedPaths.Add(sf.Source.FullPath);
 
                 discsWritten++;
                 totalBytesWritten += discBytesUsed;
@@ -1234,13 +1282,13 @@ public class BackupOrchestrator : IBackupOrchestrator
             ?? throw new ArgumentException("A consolidation is of an existing backup set.", nameof(job));
         var set = await _catalog.GetBackupSetAsync(backupSetId, ct)
             ?? throw new InvalidOperationException($"Backup set {backupSetId} not found.");
-        var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
+        var discs = await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct);
 
         // What restore would read of each file, its source holding it still (by
         // size and time; the copy's hash decides, as it is staged) or not.
         var toMove = new List<FileRecord>();
         var staying = new List<(FileRecord Record, string Why)>();
-        foreach (var record in LatestActiveRecords(files))
+        foreach (var record in await _catalog.GetActiveLatestRecordsUnderPrefixAsync(backupSetId, "", ct))
         {
             ct.ThrowIfCancellationRequested();
             var info = new FileInfo(record.SourcePath);
@@ -1252,10 +1300,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 toMove.Add(record);
         }
 
-        // Fresh discs: of the set's capacity, or else the full capacity of the
-        // kind of disc in the drive (its free space is no measure: it may be one
-        // of the set's own).
-        long capacity = job.CapacityOverrideBytes ?? set.CapacityOverrideBytes ?? await FreshDiscCapacityAsync(ct);
+        long capacity = job.CapacityOverrideBytes ?? set.CapacityOverrideBytes
+            ?? await FreshDiscCapacityAsync(discs, ct);
         var scanned = toMove.Select(r => new ScannedFile
         {
             FullPath = r.SourcePath,
@@ -1265,11 +1311,8 @@ public class BackupOrchestrator : IBackupOrchestrator
         var allocations = _packer.Pack(scanned, capacity);
         // A file bigger than a disc is packed alone, and split across as many.
         int discsNeeded = allocations.Sum(a => (int)Math.Max(1, (a.TotalBytes + capacity - 1) / capacity));
-
-        int inUse = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct);
-        var stayingOn = await DiscsHoldingAsync(staying.Select(s => s.Record), ct);
-        int keptInUse = (await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct))
-            .Count(d => InUse(d) && stayingOn.Contains(d.Id));
+        int inUse = discs.Count(d => d.IsInUse);
+        int keptInUse = DiscsToKeep(discs, await DiscsHoldingAsync(staying.Select(st => st.Record), ct)).Count;
 
         return new ConsolidationPlan
         {
@@ -1281,7 +1324,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                 DiscAllocations = allocations,
                 TotalDiscsRequired = discsNeeded,
                 TotalBytes = scanned.Sum(f => f.SizeBytes),
-                Consolidating = toMove.ToDictionary(r => r.SourcePath, StringComparer.OrdinalIgnoreCase),
+                Consolidating = toMove.ToDictionary(r => r.SourcePath, AsciiNoCase.Instance),
             },
             ToMove = toMove,
             Staying = staying,
@@ -1309,52 +1352,78 @@ public class BackupOrchestrator : IBackupOrchestrator
         var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
         var onNewDiscs = files
             .Where(f => !f.IsDeleted && !discsBefore.Contains(f.DiscId))
-            .Select(f => (f.SourcePath.ToUpperInvariant(), f.Version))
+            .Select(f => VersionKey(f.SourcePath, f.Version))
             .ToHashSet();
-        int moved = plan.ToMove.Count(r => onNewDiscs.Contains((r.SourcePath.ToUpperInvariant(), r.Version)));
+        int moved = plan.ToMove.Count(r => onNewDiscs.Contains(VersionKey(r.SourcePath, r.Version)));
 
-        var (retired, olderVersions) = await RetireUnneededDiscsAsync(backupSetId, ct);
+        var retirement = await RetireUnneededDiscsAsync(backupSetId, files, ct);
         return new ConsolidationResult
         {
             Burn = burn,
             FilesMoved = moved,
             FilesLeft = plan.ToMove.Count - moved,
-            Retired = retired,
-            OlderVersionsOnRetired = olderVersions,
+            Retired = retirement.Retired,
+            OlderVersionsOnRetired = retirement.OlderVersions,
+            OpenDiscsKept = retirement.OpenDiscsKept,
             DiscsInUse = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct),
         };
     }
 
     /// <summary>
-    /// Retire each of the set's discs in use that no longer holds the latest
-    /// version of any file (its record, or a chunk of it): mark it
-    /// <see cref="BurnSessionStatus.Superseded"/>. Returns the discs retired, and
-    /// how many older versions they still hold, restorable only while they are
-    /// kept.
+    /// Retire each of the set's discs in use that no longer needs keeping
+    /// (<see cref="DiscsToKeep"/>, from the discs holding the latest version of a
+    /// file, its record or a chunk of it): mark it
+    /// <see cref="BurnSessionStatus.Superseded"/>. <paramref name="files"/> are the
+    /// set's records. Returns the discs retired, how many older versions they
+    /// still hold (restorable only while they are kept), and how many open discs
+    /// were kept only for being open.
     /// </summary>
-    private async Task<(List<DiscRecord> Retired, int OlderVersions)> RetireUnneededDiscsAsync(
-        int backupSetId, CancellationToken ct)
+    private async Task<(List<DiscRecord> Retired, int OlderVersions, int OpenDiscsKept)> RetireUnneededDiscsAsync(
+        int backupSetId, IReadOnlyList<FileRecord> files, CancellationToken ct)
     {
-        var files = await _catalog.GetAllFilesForBackupSetAsync(backupSetId, ct);
-        var latest = LatestActiveRecords(files);
-        var needed = await DiscsHoldingAsync(latest, ct);
-        var latestVersion = latest.ToDictionary(r => r.SourcePath, r => r.Version, StringComparer.OrdinalIgnoreCase);
+        var latest = await _catalog.GetActiveLatestRecordsUnderPrefixAsync(backupSetId, "", ct);
+        var holding = await DiscsHoldingAsync(latest, ct);
+        var discs = await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct);
+        var keep = DiscsToKeep(discs, holding);
+        var latestVersion = new Dictionary<string, int>(AsciiNoCase.Instance);
+        foreach (var r in latest)
+            latestVersion[r.SourcePath] = r.Version;
+        var activeByDisc = files.Where(f => !f.IsDeleted).ToLookup(f => f.DiscId);
 
         var retired = new List<DiscRecord>();
         int olderVersions = 0;
-        foreach (var disc in await _catalog.GetDiscsForBackupSetAsync(backupSetId, ct))
+        foreach (var disc in discs)
         {
-            if (!InUse(disc) || needed.Contains(disc.Id))
+            if (!disc.IsInUse || keep.Contains(disc.Id))
                 continue;
             disc.Status = BurnSessionStatus.Superseded;
             await _catalog.UpdateDiscAsync(disc, ct);
             retired.Add(disc);
             // (A copy of a file's latest version is no older one: the moved files'
             // copies left on the disc are the same versions.)
-            olderVersions += files.Count(f => f.DiscId == disc.Id && !f.IsDeleted
-                && f.Version < latestVersion.GetValueOrDefault(f.SourcePath, int.MaxValue));
+            olderVersions += activeByDisc[disc.Id].Count(f =>
+                f.Version < latestVersion.GetValueOrDefault(f.SourcePath, int.MaxValue));
         }
-        return (retired, olderVersions);
+        int openDiscsKept = discs.Count(d => d.IsInUse && d.IsMultisession && keep.Contains(d.Id) && !holding.Contains(d.Id));
+        return (retired, olderVersions, openDiscsKept);
+    }
+
+    /// <summary>
+    /// Of <paramref name="discs"/>, those in use that must stay so, given the
+    /// discs in <paramref name="holding"/> hold a version to keep: each closed
+    /// disc that does; and every open one (a disc backups append sessions to) if
+    /// any open one does. A disc record is a session, and the catalog cannot
+    /// tell which sessions share a physical disc, so retiring one open record
+    /// could tell the user to throw away a disc another needs.
+    /// </summary>
+    private static HashSet<int> DiscsToKeep(IEnumerable<DiscRecord> discs, IReadOnlySet<int> holding)
+    {
+        var inUse = discs.Where(d => d.IsInUse).ToList();
+        var keep = inUse.Where(d => !d.IsMultisession && holding.Contains(d.Id)).Select(d => d.Id).ToHashSet();
+        var open = inUse.Where(d => d.IsMultisession).ToList();
+        if (open.Any(d => holding.Contains(d.Id)))
+            keep.UnionWith(open.Select(d => d.Id));
+        return keep;
     }
 
     /// <summary>The discs <paramref name="records"/> are on: each one's, and each of a split one's chunks'.</summary>
@@ -1371,22 +1440,44 @@ public class BackupOrchestrator : IBackupOrchestrator
         return discs;
     }
 
-    /// <summary>Whether a disc is in use: written, and neither bad nor retired (as GetIncrementalDiscCountAsync counts).</summary>
-    private static bool InUse(DiscRecord disc) =>
-        !disc.IsBad && disc.Status is BurnSessionStatus.Completed or BurnSessionStatus.PartiallyCompleted;
+    /// <summary>A key for one version of one source path, its case folded as SQLite's NOCASE folds it.</summary>
+    private static string VersionKey(string sourcePath, int version) =>
+        AsciiNoCase.Fold(sourcePath) + "|" + version.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
-    /// Each file's latest active record: the one restore reads (the highest
-    /// version, and of copies of it the last recorded).
+    /// Source paths compared as the catalog compares them (COLLATE NOCASE): the
+    /// ASCII letters' case folded, no other's. Paths differing only in another
+    /// letter's case are two files to restore, so they must be two here.
     /// </summary>
-    private static List<FileRecord> LatestActiveRecords(IEnumerable<FileRecord> files) =>
-        files.Where(f => !f.IsDeleted)
-            .GroupBy(f => f.SourcePath, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.OrderByDescending(f => f.Version).ThenByDescending(f => f.Id).First())
-            .ToList();
+    private sealed class AsciiNoCase : IEqualityComparer<string>
+    {
+        public static readonly AsciiNoCase Instance = new();
 
-    /// <summary>The capacity of a fresh disc like the one in the drive; a BD-R's when none can be read.</summary>
-    private async Task<long> FreshDiscCapacityAsync(CancellationToken ct)
+        public static string Fold(string s) =>
+            string.Create(s.Length, s, (span, src) =>
+            {
+                for (int i = 0; i < src.Length; i++)
+                    span[i] = src[i] is >= 'A' and <= 'Z' ? (char)(src[i] + 32) : src[i];
+            });
+
+        public bool Equals(string? x, string? y) =>
+            x is null ? y is null : y is not null && string.Equals(Fold(x), Fold(y), StringComparison.Ordinal);
+
+        public int GetHashCode(string s) => StringComparer.Ordinal.GetHashCode(Fold(s));
+    }
+
+    /// <summary>How many times a run re-queues a file found changed before failing it.</summary>
+    private const int MaxRequeues = 3;
+
+    /// <summary>A BD-R's capacity: what a plan assumes when nothing else says.</summary>
+    private const long DefaultDiscCapacity = 25L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// The capacity of a fresh disc for the set of <paramref name="discs"/>: of a
+    /// disc like the one in the drive, or else the largest of the set's own, or
+    /// else a BD-R's.
+    /// </summary>
+    private async Task<long> FreshDiscCapacityAsync(IReadOnlyList<DiscRecord> discs, CancellationToken ct)
     {
         var recorders = _burner.GetRecorderIds();
         if (recorders.Count > 0)
@@ -1399,10 +1490,11 @@ public class BackupOrchestrator : IBackupOrchestrator
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // No disc in the drive: the default below.
+                // No disc can be read in the drive: the set's own, below.
             }
         }
-        return 25L * 1024 * 1024 * 1024;
+        long ownLargest = discs.Where(d => d.IsInUse).Select(d => d.Capacity).DefaultIfEmpty(0).Max();
+        return ownLargest > 0 ? ownLargest : DefaultDiscCapacity;
     }
 
     /// <summary>
@@ -1665,7 +1757,7 @@ public class BackupOrchestrator : IBackupOrchestrator
 
             // The disc in the drive is the one just tested, most likely: the
             // re-burn needs a blank one.
-            await EnsureBlankDiscAsync(recorderId, 1, 1, requestBlankDisc, ct);
+            await EnsureBlankDiscAsync(recorderId, 1, 1, staged.Sum(st => st.StagedSize), requestBlankDisc, ct);
 
             // Re-burn always copies files to temp staging, so every burn item
             // reads from the staging directory.
@@ -1774,14 +1866,16 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     /// <summary>
-    /// Wait until the drive <paramref name="recorderId"/> holds a blank disc, for
-    /// disc <paramref name="discNumber"/> of about <paramref name="discsInRun"/>,
+    /// Wait until the drive <paramref name="recorderId"/> holds a blank disc with
+    /// room for <paramref name="bytesNeeded"/>, for disc
+    /// <paramref name="discNumber"/> of about <paramref name="discsInRun"/>,
     /// asking the user for one (<paramref name="requestBlankDisc"/>) while it does
     /// not. Throws <see cref="OperationCanceledException"/> when the user cancels,
     /// and <see cref="InvalidOperationException"/> when there is no one to ask.
     /// </summary>
     private async Task EnsureBlankDiscAsync(
-        string recorderId, int discNumber, int discsInRun, BlankDiscRequest? requestBlankDisc, CancellationToken ct)
+        string recorderId, int discNumber, int discsInRun, long bytesNeeded,
+        BlankDiscRequest? requestBlankDisc, CancellationToken ct)
     {
         while (true)
         {
@@ -1789,9 +1883,16 @@ public class BackupOrchestrator : IBackupOrchestrator
             string reason;
             try
             {
-                if ((await _burner.GetMediaInfoAsync(recorderId, ct)).IsBlank)
+                var media = await _burner.GetMediaInfoAsync(recorderId, ct);
+                if (media.MediaType == MediaType.Unknown)
+                    reason = "There is no disc in the drive, or it cannot be read.";
+                else if (!media.IsBlank)
+                    reason = "The disc in the drive is not blank.";
+                else if (media.TotalCapacityBytes > 0 && media.TotalCapacityBytes < bytesNeeded)
+                    reason = $"The blank disc in the drive holds {media.TotalCapacityBytes:N0} bytes; "
+                        + $"this disc needs {bytesNeeded:N0}.";
+                else
                     return;
-                reason = "The disc in the drive is not blank.";
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1974,6 +2075,9 @@ public class BackupOrchestrator : IBackupOrchestrator
         /// </summary>
         public required long Size { get; init; }
         public long FileRecordId { get; set; } = -1;
+
+        /// <summary>The owning record once created: hidden until its last chunk is recorded.</summary>
+        public FileRecord? Record { get; set; }
     }
 
     /// <summary>

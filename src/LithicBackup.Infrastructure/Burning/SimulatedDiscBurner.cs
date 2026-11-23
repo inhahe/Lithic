@@ -107,6 +107,7 @@ public class SimulatedDiscBurner : IDiscBurner
         var state = GetRecorderState(recorderId);
         state.SessionCount = 0;
         state.BytesUsed = 0;
+        state.Closed = false;
     }
 
     /// <summary>
@@ -157,7 +158,7 @@ public class SimulatedDiscBurner : IDiscBurner
             IsBlank = state.SessionCount == 0,
             IsRewritable = true,
             TotalCapacityBytes = DiscCapacityBytes,
-            FreeSpaceBytes = Math.Max(0, DiscCapacityBytes - used),
+            FreeSpaceBytes = state.Closed ? 0 : Math.Max(0, DiscCapacityBytes - used),
             SessionCount = state.SessionCount,
             RecorderName = $"Simulated {SimulatedMediaType} Drive ({recorderId})",
         });
@@ -171,6 +172,8 @@ public class SimulatedDiscBurner : IDiscBurner
         CancellationToken ct = default)
     {
         var state = GetRecorderState(recorderId);
+        if (state.Closed)
+            throw new BurnException("Simulated: the disc in the drive is closed and takes no more sessions.");
 
         // Read each item's real name and size from its source path (a temp
         // staging copy or an in-place original held under a read lock).
@@ -382,6 +385,7 @@ public class SimulatedDiscBurner : IDiscBurner
         state.SessionCount++;
         state.DiscsBurned++;
         state.BytesUsed += totalBytes;
+        state.Closed = !options.Multisession;
     }
 
     public async Task EraseAsync(string recorderId, bool fullErase = false,
@@ -400,11 +404,12 @@ public class SimulatedDiscBurner : IDiscBurner
         state.SessionCount = 0;
         state.DiscsBurned = 0;
         state.BytesUsed = 0;
+        state.Closed = false;
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)
     {
-        return Task.FromResult(true);
+        return Task.FromResult(!GetRecorderState(recorderId).Closed);
     }
 
     // -------------------------------------------------------------------
@@ -443,6 +448,9 @@ public class SimulatedDiscBurner : IDiscBurner
         /// <summary>Sessions on the disc in the drive now, and the bytes they hold.</summary>
         public int SessionCount { get; set; }
         public long BytesUsed { get; set; }
+
+        /// <summary>Whether the disc in the drive was closed (its last burn not multisession): it takes no more.</summary>
+        public bool Closed { get; set; }
 
         /// <summary>
         /// Burns so far, each a numbered disc on the shelf (see GetDiscPath),

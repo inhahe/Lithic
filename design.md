@@ -2599,28 +2599,58 @@ let-go.
 
 ## A disc set: blank discs, consolidation, and the versions re-burns record
 
-**A disc that must be fresh is asked for.** The plan fills each disc, so every
-disc after a run's first must be a blank one; so must each disc of a
-consolidation, the retry of a disc abandoned part-written (it over-reported its
-capacity), and the disc a Test Disc replacement or repair burns (the drive
-holds the disc just tested). `BackupOrchestrator.EnsureBlankDiscAsync` waits
-until the drive holds a blank disc, asking the user through a
-`BlankDiscRequest` (the app's is `BlankDiscPrompt`, a message box) while it
-doesn't, until they cancel. A run's first disc is still decided by
-`DiscSessionStrategy`: appended to a multisession disc, a full rewritable one
-erased, or a blank one written. Nothing asked for the next disc before: on a
-drive, a run's second disc was burned onto whatever the first left there.
-Without a callback, a backup keeps that behaviour, and the others fail with
-the reason. The simulated burner models the swap (`InsertBlankDisc`): the
-sessions on the disc in its drive apart from the numbered discs on its shelf.
+**The disc each burn goes on** is decided once the disc is staged, just before
+its burn. A backup's first disc appends a session to the disc in the drive when
+that disc is open (multisession) and has room for everything staged
+(`DiscSessionStrategy.DecideAsync`, given the bytes). Every other disc must be
+fresh: a backup's later discs (the plan fills each), its first when the disc in
+the drive is closed, full or too small, each disc of a consolidation, the retry
+of a disc abandoned part-written (it over-reported its capacity), and the disc
+a Test Disc replacement or repair burns (the drive holds the disc just tested).
+`BackupOrchestrator.EnsureBlankDiscAsync` waits until the drive holds a blank
+disc big enough for what is staged, asking the user through a
+`BlankDiscRequest`, with the reason (no disc or an unreadable one, not blank,
+too small), until they cancel. The app's request is `BlankDiscPrompt`, a
+message box; with the simulated burner on, its OK inserts a blank simulated
+disc. Without a request a backup burns on whatever is in the drive, and the
+others fail with the reason.
+
+- The disc in the drive is never erased: nothing says which disc it is, and
+  the records of the files on it would point at nothing.
+- IMAPI never reports a formatted rewritable disc (DVD+RW, BD-RE) physically
+  blank; `Imapi2DiscBurner` takes one as blank when IMAPI's heuristic says it
+  is. An empty drive reports `MediaType.Unknown`.
+- The simulated burner models the swap (`InsertBlankDisc`: the sessions on the
+  disc in its drive, apart from the numbered discs on its shelf) and closing: a
+  disc burned without multisession has no free space, takes no further
+  session, and a burn onto it fails.
+
+**A run's discs** (`ExecuteAsync`).
+
+- `PlanAsync` packs a run's first disc at what the disc in the drive has free,
+  and each later one at the full capacity of a disc like it (or at the set's
+  capacity override).
+- Discs are numbered by those burned. A planned disc whose files all dropped
+  out (gone, or taken into an earlier disc's gap) burns nothing, takes no
+  number and asks for no disc. A file taken into an earlier disc's gap is
+  recorded there and skipped where it was planned.
+- A file found changed at staging goes on as it now is: into a gap on the same
+  disc, or else onto the next disc the run opens. Found changed a fourth time,
+  it is failed ("kept changing"): a file that never stops changing would
+  otherwise open disc after empty disc.
+- A file split across discs is recorded hidden (`IsDeleted`) until its last
+  chunk is: a run stopped between its discs leaves its older version the one
+  restore reads, and the next run backs it up again.
 
 **Consolidation** (`PlanConsolidationAsync`, `ConsolidateAsync`). A disc set's
-discs in use (`GetIncrementalDiscCountAsync`: written, neither bad nor retired;
-each session of a multisession disc counts, the catalog having no notion of the
-physical disc) grow with each backup. Past the set's `MaxIncrementalDiscs`, the
-app offers to consolidate after a clean disc backup, when that would leave
-fewer discs in use, in the backup's own panel; "Consolidate Discs..." in the
-set's menu does it at any time.
+discs in use (`DiscRecord.IsInUse`, counted by `GetIncrementalDiscCountAsync`:
+written, neither bad nor retired; each session of a multisession disc counts,
+the catalog having no notion of the physical disc) grow with each backup. Past
+the set's `MaxIncrementalDiscs`, the app offers to consolidate after a clean
+disc backup, when that would leave fewer discs in use: the backup's panel stays
+running while it plans and asks (its Cancel skips the offer), then runs the
+consolidation and reports both. "Consolidate Discs..." in the set's menu does
+it at any time, the row running from the planning on.
 
 - It re-burns the latest version of every file whose source still holds it,
   from the source: chosen by size and time (`ToMove`; nothing is read to plan),
@@ -2630,14 +2660,27 @@ set's menu does it at any time.
   burn.
 - It is the main burn, `ExecuteAsync`, in a consolidating mode
   (`BackupPlan.Consolidating`): zipping, splitting and the catalog on the disc
-  come with it; discs are fresh and closed; each copy keeps its version number,
-  hash and backup time; a changed file is left out, never re-queued as it now
-  is; and the set's last-backup time is not touched.
+  come with it; discs are fresh and closed, and always read back after the
+  burn, whatever the set's option, since the discs retired go on their word;
+  each copy keeps its version number, hash and backup time; a changed file is
+  left out, never re-queued as it now is; and the set's last-backup time is
+  not touched.
 - Both copies of a moved version stay recorded; restore takes the newest record
   of the highest version, the fresh disc's.
-- Then each disc in use that holds no file's latest version (record or split
-  chunk) is retired, `Superseded`. The result says how many older versions the
-  retired discs still hold: restorable only while they are kept.
+- Then each disc in use that need not stay is retired, `Superseded`
+  (`DiscsToKeep`, given the discs holding a file's latest version, its record
+  or a split chunk of it). A closed disc stays when it holds one. The open
+  discs, those backups append sessions to, all stay when any of them holds
+  one: a disc record is a session, and the catalog cannot tell which sessions
+  share a physical disc (known-issues.md, "a disc record is a session"), so
+  retiring one open record could tell the user to throw away a disc another
+  needs. A set built only from backups therefore retires its open discs only
+  when none holds a version that stays, a deleted file's for one. The result
+  counts the open discs kept so (`OpenDiscsKept`), and the plan's `Worthwhile`
+  counts them as staying: the fresh discs and the discs kept must be fewer than
+  the discs in use now.
+- The result says how many older versions the retired discs still hold:
+  restorable only while they are kept.
 - Chosen (2026-11-23) over consolidating from the old discs themselves, each
   inserted in turn, and over a hybrid of the two: no disc swapping, at the
   price of a changed file's latest version staying where it is until a later
@@ -2648,14 +2691,21 @@ disc, and its repair of the files that failed, copy each file from its source.
 A copy that still hashes to the original's version is recorded as that version,
 with its backup time; one that hashes to the path's latest version, as that;
 anything else as a new version after the latest (`ReburnedVersion`). Recorded
-under the original's number whatever it held, a changed file's copy stood for
-content it isn't; a repair's adding one collided with any version backed up
-since.
+under the original's number whatever it held, a changed file's copy would stand
+for content it isn't, and a repair adding one to it collides with any version
+backed up since.
 
 `tools\disc_test_harness` covers them: multi-disc-backup-asks-for-each-later-disc,
-consolidation-moves-unchanged-latest-versions, -leaves-a-copy-that-is-not-its-version,
--leaves-a-file-changed-after-planning, -stops-when-no-blank-disc-is-given,
-replace-disc-records-the-versions-it-holds, and replace-disc-files-repair.
+consolidation-moves-unchanged-latest-versions,
+-keeps-every-open-disc-while-one-is-needed, -retires-closed-discs-one-by-one,
+-leaves-a-copy-that-is-not-its-version, -leaves-a-file-changed-after-planning,
+-stops-when-no-blank-disc-is-given, -verifies-its-discs-whatever-the-set-says,
+replace-disc-records-the-versions-it-holds, replace-disc-files-repair,
+a-disc-whose-files-all-dropped-out-is-skipped,
+a-file-grown-past-its-disc-goes-on-the-next,
+a-split-file-stopped-between-discs-keeps-its-older-version,
+a-blank-disc-too-small-is-asked-again, and
+a-run-appends-only-when-the-open-disc-has-room.
 
 ## Threading rules that bite
 

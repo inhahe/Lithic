@@ -15,7 +15,7 @@ namespace LithicBackup.ViewModels;
 /// <list type="bullet">
 ///   <item><b>Re-burn whole disc</b> — re-stages every file the disc held from
 ///   the live source and burns a fresh replacement disc
-///   (<see cref="IBackupOrchestrator.ReplaceDiscAsync(int, string, IProgress{BackupProgress}?, CancellationToken)"/>).</item>
+///   (<see cref="IBackupOrchestrator.ReplaceDiscAsync"/>).</item>
 ///   <item><b>Re-burn affected files</b> — re-burns only the files that failed
 ///   the test onto a new supplementary disc, superseding the bad records
 ///   (<see cref="IBackupOrchestrator.ReplaceDiscFilesAsync"/>).</item>
@@ -546,7 +546,7 @@ public class TestDiscViewModel : ViewModelBase
                 int burned = await Task.Run(
                     () => _orchestrator.ReplaceDiscFilesAsync(
                         discId, _failedFileRecordIds, recorderId, progress,
-                        BlankDiscPrompt.Create(), cts.Token), cts.Token);
+                        BlankDiscPrompt.Create(_burner), cts.Token), cts.Token);
                 Remediated = true;
                 SummaryText = burned > 0
                     ? $"Re-burned {burned:N0} affected file(s) onto a new supplementary disc. "
@@ -558,7 +558,7 @@ public class TestDiscViewModel : ViewModelBase
             {
                 await Task.Run(
                     () => _orchestrator.ReplaceDiscAsync(
-                        discId, recorderId, progress, BlankDiscPrompt.Create(), cts.Token), cts.Token);
+                        discId, recorderId, progress, BlankDiscPrompt.Create(_burner), cts.Token), cts.Token);
                 Remediated = true;
                 SummaryText = "Burned a fresh replacement disc from the live sources. "
                     + "Label it and discard the old disc.";

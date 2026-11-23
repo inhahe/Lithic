@@ -1,25 +1,29 @@
-using LithicBackup.Core.Models;
-
 namespace LithicBackup.Core.Interfaces;
 
 /// <summary>
-/// Decides whether to write a new disc, append via multisession, or erase and rewrite.
+/// Decides whether a burn appends a session to the disc in the drive or needs a blank one.
 /// </summary>
 public interface IDiscSessionStrategy
 {
-    Task<SessionDecision> DecideAsync(string recorderId, int backupSetId, CancellationToken ct = default);
+    /// <summary>
+    /// What a burn of <paramref name="bytesNeeded"/> to the drive
+    /// <paramref name="recorderId"/> should do with the disc it holds: append only
+    /// when the disc has room for all of it.
+    /// </summary>
+    Task<SessionDecision> DecideAsync(string recorderId, long bytesNeeded, CancellationToken ct = default);
 }
 
 public enum SessionAction
 {
+    /// <summary>Write a fresh disc: the one in the drive if it is blank, else one the user inserts.</summary>
     WriteNewDisc,
+
+    /// <summary>Append a session to the multisession disc in the drive.</summary>
     AppendMultisession,
-    EraseAndRewrite,
 }
 
 public class SessionDecision
 {
     public SessionAction Action { get; init; }
-    public int? ExistingDiscId { get; init; }
     public string Reason { get; init; } = "";
 }
