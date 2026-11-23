@@ -2051,34 +2051,214 @@ await runner.Run("the-restore-script-takes-another-copy-of-a-version", async ws 
 await runner.Run("a-damaged-copy-is-kept-aside-not-restored", async ws =>
 {
     // The only copy given of a is damaged (a copy of the disc, its bytes
-    // flipped). a is not restored, its damaged content is kept as
-    // a.bin.damaged; given the disc itself, a restores and that goes.
+    // flipped). a is not restored, and its damaged content is kept as
+    // a.bin.lithic-damaged. Given the damaged copy and the disc in one run, a
+    // restores from the disc and the run's damaged copy goes; a file of that
+    // name the run did not make is never written over or removed.
     var burner = ws.NewBurner();
     var a = ws.MakeTree(("dc/a.bin", 30_000));
     await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
     string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string script = Path.Combine(disc, "lithic_restore.py");
     string copy = Path.Combine(ws.Dir, "disc copy");
-    foreach (string file in Directory.GetFiles(disc, "*", SearchOption.AllDirectories))
-    {
-        string to = Path.Combine(copy, Path.GetRelativePath(disc, file));
-        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-        File.Copy(file, to);
-    }
+    CopyTreeAs(disc, copy);
     string onCopy = Directory.GetFiles(copy, "a.bin", SearchOption.AllDirectories).Single();
     byte[] bad = File.ReadAllBytes(onCopy);
     bad[100] ^= 0xFF;
     File.WriteAllBytes(onCopy, bad);
+    string Restored(string output) => Path.Combine(ws.Dir, output, a[0][3..]);
+
+    var (exit, said) = await Workspace.RunScriptAsync(script, copy, "--map", $"C={Path.Combine(ws.Dir, "one")}", "--no-prompt");
+    string one = Restored("one");
+    ws.Assert(exit != 0 && !File.Exists(one) && SameBytes(one + ".lithic-damaged", bad),
+        $"a is not restored, its damaged copy kept aside (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+
+    (exit, said) = await Workspace.RunScriptAsync(script, copy, disc, "--map", $"C={Path.Combine(ws.Dir, "two")}", "--no-prompt");
+    string two = Restored("two");
+    ws.Assert(exit == 0 && SameBytes(two, File.ReadAllBytes(a[0])) && !File.Exists(two + ".lithic-damaged"),
+        $"given the disc too, a restores from it, and the run's damaged copy goes (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+
+    string three = Restored("three");
+    Directory.CreateDirectory(Path.GetDirectoryName(three)!);
+    File.WriteAllText(three + ".lithic-damaged", "a file of the user's");
+    (exit, said) = await Workspace.RunScriptAsync(script, copy, "--map", $"C={Path.Combine(ws.Dir, "three")}", "--no-prompt");
+    ws.Assert(exit != 0 && File.ReadAllText(three + ".lithic-damaged") == "a file of the user's"
+              && said.Contains("not kept", StringComparison.Ordinal),
+        $"a file of that name is left as it was (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    File.WriteAllBytes(three, [1, 2, 3]);
+    File.Delete(three);
+    (exit, said) = await Workspace.RunScriptAsync(script, disc, "--map", $"C={Path.Combine(ws.Dir, "three")}", "--no-prompt");
+    ws.Assert(exit == 0 && File.ReadAllText(three + ".lithic-damaged") == "a file of the user's",
+        $"nor removed when a restores (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
+await runner.Run("a-copy-that-cannot-be-read-gives-way-to-the-next", async ws =>
+{
+    // a zipped; given first, a copy of the disc whose zip is not a zip (a
+    // read gone wrong), then the disc: the zip that cannot be read is passed
+    // over for the disc's own. And a stale a.bin.lithic-part, a killed run's,
+    // is written over and goes.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("cr/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, zipMode: ZipMode.All, capacityBytes: 4_700_000, includeCatalog: true,
+        includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string copy = Path.Combine(ws.Dir, "disc copy");
+    CopyTreeAs(disc, copy);
+    string zip = Directory.GetFiles(copy, "*.zip", SearchOption.AllDirectories).Single();
+    File.WriteAllText(zip, "not a zip");
     string output = Path.Combine(ws.Dir, "script-restore");
     string restored = Path.Combine(output, a[0][3..]);
+    Directory.CreateDirectory(Path.GetDirectoryName(restored)!);
+    File.WriteAllText(restored + ".lithic-part", "a killed run's");
     var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
-        copy, "--map", $"C={output}", "--no-prompt");
-    ws.Assert(exit != 0 && !File.Exists(restored) && SameBytes(restored + ".damaged", bad),
-        $"a is not restored, its damaged copy kept aside (exit {exit}): {said[..Math.Min(800, said.Length)]}");
-    (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
-        disc, "--map", $"C={output}", "--no-prompt");
-    ws.Assert(exit == 0 && SameBytes(restored, File.ReadAllBytes(a[0])) && !File.Exists(restored + ".damaged"),
-        $"given the disc, a restores, and the damaged copy goes (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+        copy, disc, "--map", $"C={output}", "--no-prompt");
+    ws.Assert(exit == 0 && SameBytes(restored, File.ReadAllBytes(a[0])),
+        $"a restores from the disc (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+    ws.Assert(!File.Exists(restored + ".lithic-part"), "and the stale part file is gone");
 });
+
+await runner.Run("the-restore-script-asks-for-another-copys-disc", async ws =>
+{
+    // a's newest copy is on the disc given, damaged; another copy of its version
+    // is on Disc-009, not given (recorded by a newer catalog). Asked, the script
+    // asks for Disc-009, and restores a from it.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("ak/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string damaged = Path.Combine(ws.Dir, "damaged disc");
+    CopyTreeAs(disc, damaged);
+    string onDamaged = Directory.GetFiles(damaged, "a.bin", SearchOption.AllDirectories).Single();
+    byte[] bad = File.ReadAllBytes(onDamaged);
+    bad[100] ^= 0xFF;
+    File.WriteAllBytes(onDamaged, bad);
+    // Disc-009: a's file where the disc has it, and an identity naming it.
+    string nine = Path.Combine(ws.Dir, "disc nine");
+    string onDisc = Directory.GetFiles(disc, "a.bin", SearchOption.AllDirectories).Single();
+    string onNine = Path.Combine(nine, Path.GetRelativePath(disc, onDisc));
+    Directory.CreateDirectory(Path.GetDirectoryName(onNine)!);
+    File.Copy(onDisc, onNine);
+    string set = File.ReadAllLines(Path.Combine(disc, "LithicBackup-Disc.id")).First(l => l.StartsWith("set "))[4..];
+    File.WriteAllText(Path.Combine(nine, "LithicBackup-Disc.id"),
+        $"LithicBackup disc\nset {set}\ndisc ffffffffffffffffffffffffffffffff\n");
+    // The newer catalog: Disc-009, and a's copy on it, older than the disc's.
+    string later = Path.Combine(ws.Dir, "later disc");
+    Directory.CreateDirectory(later);
+    string catalog = Path.Combine(later, "LithicBackup-Catalog-Disc-009-29990101T000000000Z.db");
+    File.Copy(Workspace.CatalogOn(burner, 1, "Disc-001")!, catalog);
+    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={catalog};Pooling=False"))
+    {
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TEMP TABLE d AS SELECT * FROM Discs LIMIT 1;
+            UPDATE d SET Id = 999, Label = 'Disc-009', PhysicalDiscId = 'ffffffffffffffffffffffffffffffff',
+                CreatedUtc = '2999-01-01T00:00:00.0000000Z';
+            INSERT INTO Discs SELECT * FROM d;
+            INSERT INTO Files (Id, DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                               IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
+                SELECT 0, 999, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                       IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
+                FROM Files WHERE SourcePath LIKE '%a.bin';
+            """;
+        cmd.ExecuteNonQuery();
+    }
+    string output = Path.Combine(ws.Dir, "script-restore");
+    var (exit, said) = await Workspace.RunPythonAsync(
+        [Path.Combine(disc, "lithic_restore.py"), damaged, later, "--map", $"C={output}"], input: nine + "\n");
+    ws.Assert(exit == 0 && said.Contains("Disc-009", StringComparison.Ordinal)
+              && SameBytes(Path.Combine(output, a[0][3..]), File.ReadAllBytes(a[0])),
+        $"it asks for Disc-009, and restores a from it (exit {exit}): {said[..Math.Min(1000, said.Length)]}");
+});
+
+await runner.Run("a-newer-catalog-of-no-set-is-not-taken-for-this-sets", async ws =>
+{
+    // Beside a set's disc, a newer catalog without a set identity: once a set
+    // has one, its catalogs carry it, so that catalog is another set's, and the
+    // script asks which set to restore rather than restoring it.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("ns/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000, includeCatalog: true, includeScript: true);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string other = Path.Combine(ws.Dir, "older build's disc");
+    Directory.CreateDirectory(other);
+    string catalog = Path.Combine(other, "LithicBackup-Catalog-Disc-001-29990101T000000000Z.db");
+    File.Copy(Workspace.CatalogOn(burner, 1, "Disc-001")!, catalog);
+    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={catalog};Pooling=False"))
+    {
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DROP TABLE SetIdentity; UPDATE Discs SET CreatedUtc = '2999-01-01T00:00:00.0000000Z';";
+        cmd.ExecuteNonQuery();
+    }
+    var (exit, said) = await Workspace.RunScriptAsync(Path.Combine(disc, "lithic_restore.py"),
+        disc, other, "--map", $"C={Path.Combine(ws.Dir, "script-restore")}", "--no-prompt");
+    ws.Assert(exit != 0 && said.Contains("more than one backup set", StringComparison.Ordinal),
+        $"it does not restore the other catalog's set unasked (exit {exit}): {said[..Math.Min(800, said.Length)]}");
+});
+
+await runner.Run("an-in-app-restore-replaces-no-file-with-a-damaged-copy", async ws =>
+{
+    // The disc's copy of a is damaged, and the destination already has a file
+    // at a's name. The restore says a's copy is not what was backed up, and
+    // leaves the destination's file as it was. A split file with a damaged
+    // chunk is not restored either.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("ir/a.bin", 30_000), ("ir/big.bin", 2_500_000));
+    await ws.Backup(srcs, burner: burner, capacityBytes: 1_000_000, allowSplitting: true);
+    foreach (var name in new[] { "a.bin" })
+    {
+        string onDisc = burner.GetAllDiscPaths()
+            .Select(d => Directory.GetFiles(d, name, SearchOption.AllDirectories).FirstOrDefault())
+            .First(f => f is not null)!;
+        byte[] bytes = File.ReadAllBytes(onDisc);
+        bytes[100] ^= 0xFF;
+        File.SetAttributes(onDisc, FileAttributes.Normal);
+        File.WriteAllBytes(onDisc, bytes);
+    }
+    string chunk = burner.GetAllDiscPaths()
+        .SelectMany(d => Directory.GetFiles(d, "*.discburn-split", SearchOption.AllDirectories)).First();
+    byte[] part = File.ReadAllBytes(chunk);
+    part[100] ^= 0xFF;
+    File.SetAttributes(chunk, FileAttributes.Normal);
+    File.WriteAllBytes(chunk, part);
+
+    var labelToRoot = await ws.BuildLabelToRootAsync(burner);
+    var restore = new RestoreService(ws.Catalog)
+    {
+        DiscInsertCallback = label => Task.FromResult(labelToRoot.TryGetValue(label, out var root) ? root : null),
+    };
+    string output = Path.Combine(ws.Dir, "app-restore");
+    string restoredA = Path.Combine(output, srcs[0][3..]);
+    string restoredBig = Path.Combine(output, srcs[1][3..]);
+    Directory.CreateDirectory(Path.GetDirectoryName(restoredA)!);
+    File.WriteAllText(restoredA, "the user's own a");
+    var files = await restore.GetRestorableFilesAsync(ws.BackupSetId);
+    var result = await restore.RestoreAsync(files, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        [srcs[0][..1].ToUpperInvariant()] = output,
+    });
+    ws.Assert(File.ReadAllText(restoredA) == "the user's own a"
+              && result.Errors.Any(e => e.Contains("a.bin", StringComparison.Ordinal) && e.Contains("hash differs", StringComparison.Ordinal)),
+        $"a's damaged copy does not replace the destination's file ({string.Join("; ", result.Errors)})");
+    ws.Assert(!File.Exists(restoredBig)
+              && result.Errors.Any(e => e.Contains("big.bin", StringComparison.Ordinal) && e.Contains("hash differs", StringComparison.Ordinal))
+              && !result.Errors.Any(e => e.Contains("chunk", StringComparison.Ordinal)),
+        $"nor is the split file restored with a damaged chunk, its chunks all read ({string.Join("; ", result.Errors)})");
+    var left = Directory.GetFiles(output, "*.lithic-part*", SearchOption.AllDirectories);
+    ws.Assert(left.Length == 0 && result.FilesRestored == 0, $"and no part file is left ({left.Length}), nothing counted restored ({result.FilesRestored})");
+});
+
+static void CopyTreeAs(string from, string to)
+{
+    foreach (string file in Directory.GetFiles(from, "*", SearchOption.AllDirectories))
+    {
+        string target = Path.Combine(to, Path.GetRelativePath(from, file));
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.Copy(file, target);
+    }
+}
 
 await runner.Run("the-restore-script-restores-a-name-near-the-longest", async ws =>
 {
@@ -2460,10 +2640,14 @@ await runner.Run("an-extra-disc-past-the-plan-keeps-room-for-the-runs-catalog", 
 
     // Once a disc has turned out to hold less than it claimed, the room comes
     // out of what such a disc really holds.
-    var extra = typeof(BackupOrchestrator).GetMethod("ExtraDiscCapacity",
+    var extra = typeof(BackupOrchestrator).GetMethod("ExtraDisc",
         System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
-    long Extra(long fresh, long? cap, long every, long last) =>
-        (long)extra.Invoke(null, [fresh, cap, (every, last)])!;
+    long Extra(long fresh, long? cap, long every, long last)
+    {
+        var (capacity, reserve) = ((long, long))extra.Invoke(null, [fresh, cap, (every, last)])!;
+        ws.Assert(capacity + reserve == Math.Min(fresh, cap ?? long.MaxValue), "what it holds and keeps add up to the disc");
+        return capacity;
+    }
     ws.Assert(Extra(10_000_000, 7_000_000, 0, 3_300_000) == 3_700_000,
         $"a disc 7 MB really holds keeps 3.3 MB of it (holds {Extra(10_000_000, 7_000_000, 0, 3_300_000):N0} for files)");
     ws.Assert(Extra(10_000_000, null, 0, 3_300_000) == 6_700_000, "a fresh disc keeps it of its own capacity");
@@ -2887,13 +3071,6 @@ sealed class Workspace : IDisposable
 
     // -- restore + verify --------------------------------------------
 
-    /// <summary>
-    /// Map each catalog disc label to its shelf directory. The simulated burner
-    /// writes the k-th successful burn to shelf <c>disc-k</c>, and catalog disc
-    /// records are created in that same burn order, so ordering the set's discs by
-    /// Id and assigning shelf numbers 1..n is robust even for re-burn/repair discs
-    /// whose labels don't encode their shelf number.
-    /// </summary>
     /// <summary>Every file record across all discs in the current backup set.</summary>
     public async Task<List<FileRecord>> AllFileRecords()
     {
@@ -2905,19 +3082,19 @@ sealed class Workspace : IDisposable
     }
 
     /// <summary>
-    /// Each of the set's disc labels, to the shelf disc that is it. The shelf
-    /// holds a folder per session burned, in order (only a disc's first carries
-    /// its identity file), the records one per session recorded, in order; a
-    /// disc set aside (it failed its read-back, so a blank one was burned in its
-    /// place) is on the shelf but not recorded, and is passed over: its identity
-    /// names a disc no record has.
+    /// Each of the set's disc labels, to the shelf folder that is it. The shelf
+    /// holds a folder per session burned, of every set, in order, set aside or
+    /// recorded (only a disc's first session carries its identity file). Each
+    /// record, in order, takes the first folder not yet taken that holds one of
+    /// its files and whose identity names its disc, or names none (a later
+    /// session); one whose identity names it first. A record with no file to
+    /// look for takes the next folder whose identity does not name another disc.
     /// </summary>
     public async Task<Dictionary<string, string>> BuildLabelToRootAsync(SimulatedDiscBurner burner)
     {
         var discs = (await Catalog.GetDiscsForBackupSetAsync(BackupSetId))
             .OrderBy(d => d.Id).ToList();
-        var recorded = discs.Select(d => d.PhysicalDiscId).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var shelf = new List<string>();
+        var shelf = new List<(string Root, string? Id)>();
         for (int n = 1; Directory.Exists(burner.GetDiscPath(RecorderId, n)); n++)
         {
             string root = burner.GetDiscPath(RecorderId, n);
@@ -2925,12 +3102,23 @@ sealed class Workspace : IDisposable
                 .Select(name => Path.Combine(root, name)).FirstOrDefault(File.Exists);
             string? id = file is null ? null : File.ReadAllLines(file)
                 .FirstOrDefault(l => l.StartsWith("disc ", StringComparison.Ordinal))?[5..].Trim();
-            if (id is null || recorded.Contains(id))
-                shelf.Add(root);
+            shelf.Add((root, id));
         }
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < discs.Count; i++)
-            map[discs[i].Label] = i < shelf.Count ? shelf[i] : burner.GetDiscPath(RecorderId, i + 1);
+        {
+            var disc = discs[i];
+            string? probe = (await Catalog.GetFilesOnDiscAsync(disc.Id))
+                .Where(f => !f.IsFileRef && !f.IsSplit).Select(f => f.DiscPath).FirstOrDefault();
+            bool Names(string? id) => id is not null && string.Equals(id, disc.PhysicalDiscId, StringComparison.OrdinalIgnoreCase);
+            var fits = shelf.Where(s => !taken.Contains(s.Root) && (s.Id is null || Names(s.Id))
+                && (probe is null || File.Exists(Path.Combine(s.Root, probe))));
+            string root = fits.OrderBy(s => Names(s.Id) ? 0 : 1).Select(s => s.Root).FirstOrDefault()
+                ?? burner.GetDiscPath(RecorderId, i + 1);
+            taken.Add(root);
+            map[disc.Label] = root;
+        }
         return map;
     }
 

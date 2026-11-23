@@ -8,7 +8,7 @@ namespace LithicBackup.Services;
 /// drive, to append to, from any other, and which of the set's records are
 /// sessions of one physical disc.
 /// </summary>
-internal static class DiscIdentity
+public static class DiscIdentity
 {
     public const string FileName = "LithicBackup-Disc.id";
 

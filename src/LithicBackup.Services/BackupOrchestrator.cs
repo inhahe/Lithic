@@ -299,11 +299,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         // be the last): for what every fresh disc carries, and the catalog; as
         // much of it as a disc of what such a disc really holds keeps.
         var extraWanted = RoomWanted(plan.Job, backupSetId, plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles));
-        long ExtraReserve()
-        {
-            var (every, last) = RoomOn(Math.Min(freshCapacity, capacityCap ?? long.MaxValue), extraWanted);
-            return every + last;
-        }
+        long ExtraReserve() => ExtraDisc(freshCapacity, capacityCap, extraWanted).Reserve;
 
         // Whether a planned file will still be burned when its disc comes: there,
         // and for a consolidation (which takes no changed file) unchanged.
@@ -369,7 +365,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             // Never exceed a real capacity already discovered on an earlier disc.
             long discCapacityForDisc = allocation is not null
                 ? Math.Min(allocation.TotalBytes + allocation.FreeBytes, capacityCap ?? long.MaxValue)
-                : ExtraDiscCapacity(freshCapacity, capacityCap, extraWanted);
+                : ExtraDisc(freshCapacity, capacityCap, extraWanted).Capacity;
             // Numbered by the discs burned: a slot whose files all dropped out
             // burns nothing, and takes no number.
             int discSequence = sequenceBase + discsWritten + 1;
@@ -1977,17 +1973,18 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     /// <summary>
-    /// What a disc the run opens past its allocations holds for files: a fresh
-    /// disc's capacity (<paramref name="fresh"/>), within the real capacity an
-    /// earlier disc turned out to have (<paramref name="cap"/>, if one fell
-    /// short), less the room of <paramref name="wanted"/> a disc of that size
-    /// keeps (<see cref="RoomOn"/>) in case it is the last.
+    /// A disc the run opens past its allocations, which holds a fresh disc's
+    /// capacity (<paramref name="fresh"/>) within the real capacity an earlier
+    /// disc turned out to have (<paramref name="cap"/>, if one fell short): the
+    /// room of <paramref name="wanted"/> it keeps in case it is the last
+    /// (<see cref="RoomOn"/>), and what it holds for files, the rest. One
+    /// reckoning, so the two add up to what the disc holds.
     /// </summary>
-    private static long ExtraDiscCapacity(long fresh, long? cap, (long EveryDisc, long LastDisc) wanted)
+    private static (long Capacity, long Reserve) ExtraDisc(long fresh, long? cap, (long EveryDisc, long LastDisc) wanted)
     {
         long holds = Math.Min(fresh, cap ?? long.MaxValue);
         var (everyDisc, lastDisc) = RoomOn(holds, wanted);
-        return Math.Max(1, holds - everyDisc - lastDisc);
+        return (Math.Max(1, holds - everyDisc - lastDisc), everyDisc + lastDisc);
     }
 
     /// <summary>

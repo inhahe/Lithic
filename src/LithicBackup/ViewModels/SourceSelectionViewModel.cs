@@ -1672,8 +1672,9 @@ public class SourceSelectionViewModel : ViewModelBase, IDisposable
     /// that holds it; else the sources below it, the folders the user chose;
     /// else a source of its own, added, kept as "not found" when it cannot be
     /// reached now (as a saved source is). Whether they can be reached is asked
-    /// of each share once, every share at once, off the UI thread: a server that
-    /// is off takes many seconds to answer each question.
+    /// off the UI thread, of each share once and of every share at once: the
+    /// first question to a server that does not answer takes some 20 seconds
+    /// (Windows then remembers it for a while, so its other folders cost little).
     /// </summary>
     internal async Task SelectSeededFoldersAsync(IReadOnlyList<string> paths)
     {

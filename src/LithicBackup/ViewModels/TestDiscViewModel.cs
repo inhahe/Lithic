@@ -346,7 +346,8 @@ public class TestDiscViewModel : ViewModelBase
             string label;
             try { label = drive.VolumeLabel; }
             catch { label = ""; }
-            Drives.Add(new OpticalDriveOption(drive.RootDirectory.FullName, label));
+            string root = drive.RootDirectory.FullName;
+            Drives.Add(new OpticalDriveOption(root, label, DiscIdentity.ReadAt(root)?.Disc));
         }
 
         // Preserve the prior pick if still present, else auto-detect by label.
@@ -357,14 +358,21 @@ public class TestDiscViewModel : ViewModelBase
         RaiseCanChanged();
     }
 
-    /// <summary>Pick the mounted drive whose volume label matches the selected disc.</summary>
+    /// <summary>
+    /// Pick the mounted drive holding the selected disc: the one whose identity
+    /// file names it, else one with its volume label whose identity names no
+    /// other disc (every set's discs are numbered from Disc-001, and a
+    /// multisession disc's label can be a later session's).
+    /// </summary>
     private void AutoSelectDrive()
     {
         if (_selectedDrive is not null || _selectedDisc is null)
             return;
 
-        var match = Drives.FirstOrDefault(d =>
-            string.Equals(d.Label, _selectedDisc.Disc.Label, StringComparison.OrdinalIgnoreCase));
+        string? id = _selectedDisc.Disc.PhysicalDiscId;
+        var match = Drives.FirstOrDefault(d => d.Names(id))
+            ?? Drives.FirstOrDefault(d => d.DiscId is null
+                && string.Equals(d.Label, _selectedDisc.Disc.Label, StringComparison.OrdinalIgnoreCase));
         if (match is not null)
         {
             _selectedDrive = match;
@@ -387,9 +395,11 @@ public class TestDiscViewModel : ViewModelBase
         var drive = _selectedDrive;
 
         // Guard: the mounted disc's label should match the one we're testing.
-        // Warn but let the user proceed (labels can be edited/blank).
+        // Warn but let the user proceed (labels can be edited/blank). Its
+        // identity, naming this disc, settles it.
         string labelWarning = "";
-        if (!string.Equals(drive.Label, disc.Label, StringComparison.OrdinalIgnoreCase))
+        if (!drive.Names(disc.PhysicalDiscId)
+            && !string.Equals(drive.Label, disc.Label, StringComparison.OrdinalIgnoreCase))
             labelWarning = $" (warning: inserted disc is labelled \"{drive.Label}\", "
                 + $"expected \"{disc.Label}\")";
 
@@ -652,11 +662,19 @@ public class DiscOption
 /// <summary>A mounted optical drive, shown in the drive picker.</summary>
 public class OpticalDriveOption
 {
-    public OpticalDriveOption(string root, string label)
+    public OpticalDriveOption(string root, string label, string? discId = null)
     {
         Root = root;
         Label = label ?? "";
+        DiscId = discId;
     }
+
+    /// <summary>The disc the inserted disc's identity file names; null without one.</summary>
+    public string? DiscId { get; }
+
+    /// <summary>Whether the inserted disc's identity names the disc <paramref name="physicalDiscId"/>.</summary>
+    public bool Names(string? physicalDiscId) =>
+        physicalDiscId is { Length: > 0 } && string.Equals(DiscId, physicalDiscId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Mounted volume root, e.g. <c>"E:\"</c>.</summary>
     public string Root { get; }

@@ -1698,8 +1698,9 @@ only if they agree. A drive's path goes under its letter (`C:\Users\f` under
 `Path.Combine` takes for the whole path, and two shares' files would meet. The
 seed reads `_` back as shares, and the editor's seed ticks each share's top
 folders as sources (`SelectSeededFoldersAsync`), as it ticks a drive's; whether
-they can be reached is asked of each share once, all at once, off the UI
-thread, a server that is off taking many seconds to answer each question.
+they can be reached is asked off the UI thread, of each share once and every
+share at once: the first question to a server that does not answer takes some
+20 seconds (Windows then remembers it for a while).
 
 **The seed** now walks each drive folder and its `{drive}_prev` twin together,
 folder by folder, so all stored forms and versions of one source path are in hand
@@ -2655,7 +2656,14 @@ and the same path on another disc holds other content. The in-app restore
 finds a mounted disc by its identity first, then by label (`FindDiscRoot`), and
 restores nothing from one that names another disc, saying so; Test Disc
 (`VerifyDiscAsync`) refuses one (`WrongDiscException`), so it reports no files
-missing and offers no re-burn for a disc that was never this one. A run stages in a folder
+missing and offers no re-burn for a disc that was never this one, and its drive
+is picked by the identity first. The in-app restore writes each file to
+`name.lithic-part` and moves it to its name only once its hash checks out
+(`RestoreVerifiedAsync`; a record seeded without a hash is not checked), so a
+damaged copy never replaces the file at the destination. It restores each file
+from the copy its record names, off the discs mounted: no other copy of the
+version is tried, as the script tries them, which with discs read one drive at a
+time would rarely be there to try. A run stages in a folder
 named by the set's identity and the disc number.
 
 On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
@@ -2896,11 +2904,13 @@ file names another disc is passed over, the same path there holding other
 content); names matched whatever their case, as a case-sensitive mount shows an
 ISO 9660 disc's; zipped files unzipped, split files rejoined at their chunks'
 offsets, file references resolved through the catalog by hash. Each file is
-written to a temporary file of its folder (a short name of its own: a name near
-the longest takes no suffix) and moved to its name only once whole and its
-hash checked, so a failed one leaves nothing a rerun would skip; a copy whose
-hash differs is passed over for the next, and when none is right the last is
-kept as `name.damaged`. A disc given alone without a catalog is known by its
+written to `name.lithic-part` (for a name too long to take that, a short name
+of the process's own) and moved to its name only once whole and its
+hash checked, so a failed one leaves nothing a rerun would skip; a copy that
+cannot be read, or whose hash differs, is passed over for the next (every root
+given that holds it, then, asking, each copy whose disc was not given), and
+when none is right the last wrong one is kept as `name.lithic-damaged`, unless a
+file has that name already. A disc given alone without a catalog is known by its
 identity file and the disc with the catalog asked for. A directory backup it
 restores without a catalog, and without `sqlite3`, imported only if the Python
 has it. The `the-restore-script-*` cases run it on the simulated discs.

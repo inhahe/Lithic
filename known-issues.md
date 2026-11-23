@@ -1,5 +1,46 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: the in-app restore copied a damaged file over the destination's, unchecked (seen and fixed 2026-11-23)
+
+Found by the Opus review (xhigh) of 5bc2408..c84187c. The restore copied each
+file straight to its name, over whatever was there (the user's own copy,
+say), with no check of its content: a disc gone bad, or a file of another
+disc's, replaced it without a word. Each file, split files' too, is now
+written to `name.lithic-part`, checked against its recorded hash, and moved to
+its name only if right (`RestoreVerifiedAsync`); a wrong one is said, and the
+destination's file is left as it was
+(an-in-app-restore-replaces-no-file-with-a-damaged-copy).
+
+Also from that review:
+
+- **The restore script stopped at a copy it could not read** (a scratched
+  disc's read error, a zip that is not one), not trying the other copies; and
+  it tried a copy only on the first root that held it, so a damaged copy of a
+  disc given before the disc itself shadowed it. Each copy is tried on every
+  root holding it (a-copy-that-cannot-be-read-gives-way-to-the-next).
+- **Asking, it asked only for the newest copy's disc**, which may be the one
+  given and damaged; it now asks for each copy whose disc was not given
+  (the-restore-script-asks-for-another-copys-disc).
+- **Its damaged copy, `name.damaged`, could overwrite, or remove, a file of
+  that name.** It is `name.lithic-damaged`, never written over a file the run
+  did not make, and removed only by the run that made it
+  (a-damaged-copy-is-kept-aside-not-restored).
+- **A newer catalog with no set identity went with the one identified set**,
+  restoring another set's files; once a set has an identity its catalogs carry
+  it, so such a catalog is now treated as another set's
+  (a-newer-catalog-of-no-set-is-not-taken-for-this-sets).
+- **A killed run left an anonymous temporary file.** It is `name.lithic-part`,
+  which says whose it is, and the next run writes over it.
+- A split file's chunk on another disc was reported as "could not mount";
+  Test Disc picks the drive whose identity names the disc before one by label,
+  and gives no label warning when the identity settles it; an extra disc's
+  capacity and room are reckoned once (`ExtraDisc`); each drive's identity file
+  is read once; the disc harness maps each record to the shelf folder holding
+  its files.
+- Not done: the in-app restore falls back to no other copy of a version, as
+  the script does. It reads only the discs mounted (nothing in the app asks
+  for a disc), so another copy's disc would rarely be there to try.
+
 ## FIXED: a held file's retries were spent by runs before its try fell due (seen and fixed 2026-11-23)
 
 C17 holds a file through the Worker's first full scan, lets it go once that
