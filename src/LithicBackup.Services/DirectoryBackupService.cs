@@ -3566,9 +3566,17 @@ public class DirectoryBackupService
             : "_";
     }
 
-    /// <summary>Get relative path without drive: "C:\Users\foo\file.txt" -> "Users\foo\file.txt"</summary>
+    /// <summary>
+    /// Get relative path without drive: "C:\Users\foo\file.txt" -> "Users\foo\file.txt";
+    /// a share's, "\\server\share\dir\file.txt", keeps its server and share,
+    /// "server\share\dir\file.txt", as a disc stages it: its rest alone is
+    /// rooted, which Path.Combine takes for the whole path (outside the
+    /// destination), and two shares' files would meet.
+    /// </summary>
     private static string GetRelativePath(string fullPath)
     {
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+            return fullPath.TrimStart('\\');
         string root = Path.GetPathRoot(fullPath) ?? "";
         return fullPath[root.Length..];
     }

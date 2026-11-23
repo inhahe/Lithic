@@ -227,7 +227,9 @@ def source_path_for(base, rel):
     rel = rel.replace("/", "\\")
     if len(base) == 1 and base.isalpha():
         return f"{base}:\\{rel}"
-    return f"{base}\\{rel}"  # non-drive ("_") or unusual prefix
+    if base == "_":
+        return f"\\\\{rel}"  # a share: _\server\share\... is \\server\share\...
+    return f"{base}\\{rel}"  # an unusual prefix
 
 
 def iter_drive_files(drive_dir, base, is_prev):

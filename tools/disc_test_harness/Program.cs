@@ -1939,6 +1939,39 @@ await runner.Run("the-restore-script-restores-a-disc-set", async ws =>
     }
 });
 
+await runner.Run("a-network-source-stays-inside-backup-and-restore", async ws =>
+{
+    // A file backed up from a share restores below the "_" destination, by
+    // server and share: not at the rest of its path on the current drive, and
+    // apart from another share's file of the same rest.
+    var split = typeof(RestoreService).GetMethod("SplitSourcePath",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    (string Drive, string Relative) Split(string path)
+    {
+        var tuple = (System.Runtime.CompilerServices.ITuple)split.Invoke(null, [path])!;
+        return ((string)tuple[0]!, (string)tuple[1]!);
+    }
+    string dest = @"E:\restored";
+    var one = Split(@"\\server\share\dir\file.txt");
+    var other = Split(@"\\other\docs\dir\file.txt");
+    string onePath = Path.Combine(dest, one.Relative);
+    string otherPath = Path.Combine(dest, other.Relative);
+    ws.Assert(one.Drive == "_" && onePath == @"E:\restored\server\share\dir\file.txt",
+        $"a share's file restores inside the destination (got {one.Drive}, {onePath})");
+    ws.Assert(onePath != otherPath, $"two shares' files apart (got {onePath}, {otherPath})");
+    var local = Split(@"C:\Users\me\file.txt");
+    ws.Assert(local == ("C", @"Users\me\file.txt"), $"a drive's file as before (got {local})");
+
+    // A directory backup keeps it below "_" by server and share too, inside the
+    // destination folder.
+    var discPath = typeof(DirectoryBackupService).GetMethod("GetCurrentDiscPath",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    string stored = (string)discPath.Invoke(null, [@"\\server\share\dir\file.txt", false, false])!;
+    ws.Assert(stored == @"_\server\share\dir\file.txt",
+        $"a directory backup stores a share's file inside its destination (got {stored})");
+    await Task.CompletedTask;
+});
+
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);
 return runner.Report();
 

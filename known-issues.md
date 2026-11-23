@@ -116,6 +116,20 @@ than it:
 or BD-RE never is, so such a disc, empty, was asked to be replaced by a blank
 one forever. It now also takes `MediaHeuristicallyBlank`.
 
+## FIXED: a network source's files went outside the destination, backed up and restored (seen and fixed 2026-11-23)
+
+The same flaw as the staging folder's below, in two more places. A share's
+path, `\\server\share\dir\file`, was cut at its root, leaving `\dir\file`,
+which is rooted: `Path.Combine` takes it for the whole path. So a directory
+backup (`DirectoryBackupService.GetRelativePath`) wrote a share's files to
+`\dir\file` on the current drive instead of under the destination, and a
+restore (`RestoreService.SplitSourcePath`) wrote them there instead of under
+the destination chosen; two shares' files of the same rest met. Both now keep
+the server and share below `_` (`_\server\share\dir\file`), as a disc stages
+it; `tools/lithic_restore.py` reads `_` back as a share
+(a-network-source-stays-inside-backup-and-restore). Records written before
+keep their stored paths.
+
 ## FIXED: a network source was staged outside the staging folder (seen and fixed 2026-11-22)
 
 **Fixed.** `BackupOrchestrator.GetRelativeStagingPath` keeps a network path's
