@@ -2607,9 +2607,15 @@ disc settled on is then read once, for its type in the records and its room for
 the catalog. A backup appends only to an open disc of its own set still in use:
 the disc in the drive names its set and itself in its identity file
 (`DiscIdentity`, `LithicBackup-Disc.id`, read through
-`IDiscBurner.ReadDiscFileAsync`). Another set's disc, one written by other
-software or before discs carried an identity, and one retired or bad, are not
-appended to: a blank disc is asked for.
+`IDiscBurner.ReadDiscFileAsync`: IMAPI's import of the disc's own file system
+first, the mounted volume, which can lag the last session, after). Another
+set's disc, one written by other software or before discs carried an identity,
+and one any session of which is bad, retired or closed, are not appended to: a
+blank disc is asked for (`OwnOpenDiscInDriveAsync`, which the plan asks too,
+packing a first disc at the drive's free space only for a disc it will append
+to, and the run asks again once the disc is staged). A session appended to the
+set's disc that fails its read-back closes that disc in the catalog: kept, its
+earlier sessions needed, appended to no more.
 
 **A physical disc's identity.** Each fresh disc's first session carries the
 identity file: the set's identity (`GetSetDiscIdentityAsync`, kept in the set's
@@ -2620,7 +2626,15 @@ replacement and repair discs are fresh, so they carry one too. The plan keeps a
 sector for it on every fresh disc. The discs in use, and so the set's limit,
 count physical discs (`GetIncrementalDiscCountAsync`); a record without an
 identity, from before, counts as a disc of its own. A set database made before
-the column gets it on opening. A backup's first disc appends a session to the disc in the
+the column gets it on opening (two processes doing so at once tolerated).
+Imported beside the set it came from, a history snapshot's set takes a new
+identity, the discs staying the other's to append to. A run stages in a folder
+named by the set's identity and the disc number.
+
+On an ISO 9660-only disc (8.3 names) the app's own files are named to fit: the
+identity `LBDISC.ID`, the catalog `LBC00007.DB` (by the disc's number), the
+restore script `LBRESTOR.PY`, and the app as one zip, `LBAPP.ZIP`. A file that
+cannot be read back off the disc is a read-back failure, as a mismatch is. A backup's first disc appends a session to the disc in the
 drive when that disc is open (multisession) and has room for it, the room kept
 for the catalog included (`DiscSessionStrategy.DecideAsync`, given the bytes).
 Every other disc must be fresh: a backup's later discs (the plan fills each),
@@ -2813,7 +2827,6 @@ a-consolidation-rescues-what-is-only-on-a-bad-disc,
 the-catalog-fits-the-disc-in-the-drive,
 a-plan-keeps-the-catalogs-room-within-the-disc,
 a-cancel-after-the-write-still-records-the-disc,
-another-sets-session-does-not-meet-this-ones-catalog,
 full-open-discs-are-not-moved-for-nothing,
 the-software-goes-only-on-a-fresh-disc,
 an-open-disc-without-room-for-the-catalog-is-not-packed-onto,

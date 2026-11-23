@@ -257,7 +257,7 @@ await runner.Run("readonly-source-main-path-no-staging-leak", async ws =>
     string lithicTmp = Path.Combine(Path.GetTempPath(), "LithicBackup");
     HashSet<string> Staging() => Directory.Exists(lithicTmp)
         ? Directory.GetDirectories(lithicTmp, "*")
-            .Where(d => { var n = Path.GetFileName(d); return n.StartsWith("disc-") || n.StartsWith("spill-"); })
+            .Where(d => { var n = Path.GetFileName(d); return n.StartsWith("set-") || n.StartsWith("spill-"); })
             .ToHashSet(StringComparer.OrdinalIgnoreCase)
         : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     var before = Staging();
@@ -1405,7 +1405,8 @@ await runner.Run("the-catalog-on-the-last-disc-knows-that-disc", async ws =>
     ws.Assert(imported == 2, $"both files' records imported ({imported})");
     string original = await ws.Catalog.GetSetDiscIdentityAsync(ws.BackupSetId);
     string carried = await ws.Catalog.GetSetDiscIdentityAsync(fresh.Id);
-    ws.Assert(carried == original, "the imported set keeps the set's identity on its discs");
+    ws.Assert(carried != original,
+        "imported beside the set it came from, the copy gets an identity of its own: the discs stay that set's");
     ws.BackupSetId = fresh.Id;
     var lz = await ws.RestoreAndVerifyLazy(burner, all, LazySelectionMode.ByFilePath);
     ws.Assert(lz.Mismatches == 0 && lz.Restored == 2,
@@ -1789,6 +1790,98 @@ await runner.Run("the-open-disc-keeps-no-room-for-the-app", async ws =>
     var media = await burner.GetMediaInfoAsync(Workspace.RecorderId);
     ws.Assert(first.Success && second.Success && media.SessionCount == 2,
         $"the second run appends ({second.Success}, {media.SessionCount} sessions)");
+});
+
+await runner.Run("a-disc-copy-unreadable-in-the-read-back-is-burned-again", async ws =>
+{
+    // A file of the first burn cannot be read back off the disc: a read-back
+    // failure like a mismatch, the slot burned again on a blank disc.
+    var burner = ws.NewBurner();
+    FileStream? held = null;
+    burner.OnSessionWritten = () =>
+    {
+        if (held is not null)
+            return;
+        var copy = Directory.EnumerateFiles(burner.GetDiscPath(Workspace.RecorderId, 1), "*.bin", SearchOption.AllDirectories)
+            .First();
+        held = new FileStream(copy, FileMode.Open, FileAccess.Read, FileShare.None);
+    };
+    var srcs = ws.MakeTree(("ur/a.bin", 40_000));
+    var (_, result) = await ws.Backup(srcs, burner: burner);
+    burner.OnSessionWritten = null;
+    held?.Dispose();
+    ws.Assert(result.Success && result.DiscsWritten == 1 && burner.BurnsAttempted == 2,
+        $"burned twice, recorded once ({result.Success}, {result.DiscsWritten}, {burner.BurnsAttempted} burns)");
+});
+
+await runner.Run("another-sets-open-disc-is-not-planned-onto", async ws =>
+{
+    // Set A's disc, 600 KB free, is in the drive. Set B's plan does not pack a
+    // first disc at that free space, A's disc not being one B appends to: its
+    // 700 KB go on one fresh disc.
+    var burner = ws.NewBurner(b => b.DiscCapacityBytes = 1_000_000);
+    var a = ws.MakeTree(("ap/a.bin", 400_000));
+    await ws.Backup(a, burner: burner, useCapacityOverride: false);
+    var b = ws.MakeTree(("ap/b.bin", 400_000), ("ap/c.bin", 300_000));
+    var (_, second) = await ws.Backup(b, burner: burner, useCapacityOverride: false);
+    ws.Assert(second.Success && second.DiscsWritten == 1, $"one fresh disc for B ({second.DiscsWritten})");
+});
+
+await runner.Run("a-disc-with-a-bad-session-is-not-appended-to", async ws =>
+{
+    // Two runs append to one disc; Test Disc finds the second session bad. The
+    // next run does not append to that disc.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("bs/a.bin", 30_000));
+    await ws.Backup(srcs, burner: burner);
+    srcs.AddRange(ws.MakeTree(("bs/b.bin", 30_000)));
+    await ws.Backup(srcs, burner: burner, existingSetId: ws.BackupSetId);
+    var second = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).Last();
+    await ws.Catalog.MarkDiscAsBadAsync(second.Id);
+    ws.BlankDiscRequests.Clear();
+    srcs.AddRange(ws.MakeTree(("bs/c.bin", 30_000)));
+    var (_, third) = await ws.Backup(srcs, burner: burner, existingSetId: ws.BackupSetId);
+    ws.Assert(third.Success && ws.BlankDiscRequests.Count == 1, $"a blank disc asked for ({ws.BlankDiscRequests.Count})");
+});
+
+await runner.Run("an-appended-session-failing-its-read-back-closes-its-disc", async ws =>
+{
+    // The second run's session, appended to the first's disc, fails its
+    // read-back. The run burns it again on a blank disc, and closes the first
+    // disc in the catalog: kept, its first session's versions needed, but
+    // appended to no more.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("ac/a.bin", 30_000));
+    await ws.Backup(srcs, burner: burner);
+    int written = 0;
+    burner.SimulateVerifyFailure = true;
+    burner.OnSessionWritten = () => { if (++written == 2) burner.SimulateVerifyFailure = false; };
+    srcs.AddRange(ws.MakeTree(("ac/b.bin", 30_000)));
+    var (_, second) = await ws.Backup(srcs, burner: burner, existingSetId: ws.BackupSetId);
+    burner.OnSessionWritten = null;
+    burner.SimulateVerifyFailure = false;
+    var discs = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).OrderBy(d => d.Id).ToList();
+    ws.Assert(second.Success && discs.Count == 2 && !discs[0].IsMultisession && discs[0].IsInUse
+              && discs[1].PhysicalDiscId != discs[0].PhysicalDiscId,
+        $"the first disc closed, in use; the session on a disc of its own ({second.Success}, {discs.Count}, "
+        + $"{discs.FirstOrDefault()?.IsMultisession})");
+});
+
+await runner.Run("an-iso9660-disc-carries-8.3-names", async ws =>
+{
+    // An ISO 9660-only set's discs carry the identity and the catalog under 8.3
+    // names, and a second run appends, reading the identity back.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("is/A.TXT", 20_000));
+    await ws.Backup(srcs, burner: burner, filesystemType: FilesystemType.ISO9660, includeCatalog: true);
+    string disc1 = burner.GetDiscPath(Workspace.RecorderId, 1);
+    ws.Assert(File.Exists(Path.Combine(disc1, "LBDISC.ID")) && Directory.GetFiles(disc1, "LBC*.DB").Length == 1,
+        $"LBDISC.ID and an LBC*.DB on the disc ({string.Join(", ", Directory.GetFiles(disc1).Select(Path.GetFileName))})");
+    srcs.AddRange(ws.MakeTree(("is/B.TXT", 20_000)));
+    var (_, second) = await ws.Backup(srcs, burner: burner, filesystemType: FilesystemType.ISO9660, includeCatalog: true,
+        existingSetId: ws.BackupSetId);
+    var media = await burner.GetMediaInfoAsync(Workspace.RecorderId);
+    ws.Assert(second.Success && media.SessionCount == 2, $"the second run appends ({media.SessionCount} sessions)");
 });
 
 runner.Record("the harness leaves no scratch folder behind", ScratchFolder.Delete(root), root);

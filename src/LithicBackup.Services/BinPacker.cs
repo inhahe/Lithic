@@ -81,6 +81,7 @@ public class BinPacker : IBinPacker
 
         return bins.Where(b => b.Files.Count > 0).Select((b, i) => new DiscAllocation
         {
+            CapacityIndex = Math.Min(bins.IndexOf(b), discCapacities.Count - 1),
             DiscSequence = i + 1,
             Files = b.Files,
             TotalBytes = b.Used,

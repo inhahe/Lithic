@@ -5420,8 +5420,8 @@ public class MainViewModel : ViewModelBase
             AskOverApp(
                 $"Nothing in \"{set.Name}\" can be consolidated: every disc in use holds a file's latest "
                 + "version that changed or is gone since it was backed up, or is more than half full of "
-                + "latest versions. (The discs backups append to retire only all together, and only when "
-                + "their files would take fewer fresh discs than they are.)",
+                + "latest versions. (Open discs burned before discs carried an identity retire only all "
+                + "together, and only when their files would take fewer fresh discs than they are.)",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             Abandon();
             return;
@@ -5496,7 +5496,7 @@ public class MainViewModel : ViewModelBase
             // A physical disc retired is named once, by its first session's label
             // (the one written on it), whatever sessions it holds.
             var retiredDiscs = result.Retired
-                .GroupBy(d => d.PhysicalDiscId ?? $"record {d.Id}")
+                .GroupBy(d => d.PhysicalDiscKey)
                 .Select(physical => physical.OrderBy(d => d.SequenceNumber).ToList())
                 .Select(sessions => sessions.Count == 1
                     ? sessions[0].Label

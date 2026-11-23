@@ -459,12 +459,16 @@ public class Imapi2DiscBurner : IDiscBurner
     {
         ct.ThrowIfCancellationRequested();
 
-        // Read through the volume the disc is mounted as, which shows every
-        // session's files together.
+        // Read the disc's own file system first, its sessions imported as a burn
+        // appending to it imports them: the volume Windows mounted can show the
+        // disc as it was before its last session until the disc is reloaded.
+        // The volume is the fallback.
         return StaThread.RunAsync<string?>(() =>
         {
             dynamic recorder = new MsftDiscRecorder2();
             recorder.InitializeDiscRecorder(recorderId);
+            if (TryReadImported(recorder, discPath) is string imported)
+                return imported;
             if (TryGetVolumePath(recorder) is not string volume)
                 return null;
             try
@@ -477,6 +481,41 @@ public class Imapi2DiscBurner : IDiscBurner
                 return null;
             }
         });
+    }
+
+    /// <summary>
+    /// The text of the small file at <paramref name="discPath"/> in the file
+    /// system of the disc in <paramref name="recorder"/>'s drive, its sessions
+    /// imported; null when there is none to import, no such file, or IMAPI will
+    /// not say (the caller falls back to the mounted volume).
+    /// </summary>
+    private static string? TryReadImported(dynamic recorder, string discPath)
+    {
+        try
+        {
+            dynamic format2Data = new MsftDiscFormat2Data();
+            if (!(bool)format2Data.IsRecorderSupported((object)recorder))
+                return null;
+            format2Data.Recorder = (object)recorder;
+            if (IsMediaBlank(format2Data, false))
+                return null;
+            dynamic fsi = new MsftFileSystemImage();
+            fsi.MultisessionInterfaces = format2Data.MultisessionInterfaces;
+            fsi.ImportFileSystem();
+            dynamic item = fsi.Root.Item[@"\" + discPath];
+            var stream = (System.Runtime.InteropServices.ComTypes.IStream)item.Data;
+            stream.Stat(out var stat, 1);
+            if (stat.cbSize is <= 0 or > 64 * 1024)
+                return null;
+            var buffer = new byte[stat.cbSize];
+            stream.Read(buffer, buffer.Length, IntPtr.Zero);
+            return System.Text.Encoding.UTF8.GetString(buffer);
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException
+                                   or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+        {
+            return null;
+        }
     }
 
     public Task<bool> CanMultisessionAsync(string recorderId, CancellationToken ct = default)

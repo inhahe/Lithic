@@ -115,7 +115,11 @@ internal sealed class SqliteSetDatabase : IDisposable
         {
             cols.CommandText = "SELECT COUNT(*) FROM pragma_table_info('Discs') WHERE name = 'PhysicalDiscId'";
             if (Convert.ToInt64(cols.ExecuteScalar()) == 0)
-                Execute("ALTER TABLE Discs ADD COLUMN PhysicalDiscId TEXT");
+            {
+                // Another process opening the database too may add it first.
+                try { Execute("ALTER TABLE Discs ADD COLUMN PhysicalDiscId TEXT"); }
+                catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase)) { }
+            }
         }
 
         // Stamp a new database's schema version. Checked with a read first: an
@@ -662,6 +666,27 @@ internal sealed class SqliteSetDatabase : IDisposable
             write.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
             return (string)write.ExecuteScalar()!;
         }
+    }
+
+    /// <summary>The set's identity on its discs if it has one yet, else null.</summary>
+    public async Task<string?> GetIdentityAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var _ = await LockAsync(ct).ConfigureAwait(false);
+        using var read = _connection.CreateCommand();
+        read.CommandText = "SELECT Id FROM SetIdentity LIMIT 1";
+        return read.ExecuteScalar() as string;
+    }
+
+    /// <summary>Give the set a new identity: its discs, which name the old one, are then not its to append to.</summary>
+    public async Task ReplaceIdentityAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var _ = await WriteLockAsync(ct).ConfigureAwait(false);
+        using var write = _connection.CreateCommand();
+        write.CommandText = "DELETE FROM SetIdentity; INSERT INTO SetIdentity (Id) VALUES ($id);";
+        write.Parameters.AddWithValue("$id", Guid.NewGuid().ToString("N"));
+        write.ExecuteNonQuery();
     }
 
     public async Task MarkDiscAsBadAsync(int discId, CancellationToken ct = default)

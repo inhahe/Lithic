@@ -54,4 +54,11 @@ public class DiscAllocation
     /// software, and on the run's last disc the catalog.
     /// </summary>
     public long ReservedBytes { get; init; }
+
+    /// <summary>
+    /// Which of the capacities Pack was given this disc was packed at (the last
+    /// for every disc beyond them): 0, given a first capacity of an open disc's
+    /// free space, for the disc to append to it.
+    /// </summary>
+    public int CapacityIndex { get; init; }
 }

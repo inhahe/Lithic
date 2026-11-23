@@ -43,6 +43,13 @@ public class DiscRecord
     public string? PhysicalDiscId { get; set; }
 
     /// <summary>
+    /// The physical disc as the set's discs in use are counted: its identity, or
+    /// for a record without one the record itself. (GetIncrementalDiscCountAsync
+    /// keeps the same rule in SQL.)
+    /// </summary>
+    public string PhysicalDiscKey => PhysicalDiscId ?? $"record {Id}";
+
+    /// <summary>
     /// Whether the disc counts among its set's discs in use: written, and neither
     /// bad nor retired. (The catalog's count of them, GetIncrementalDiscCountAsync,
     /// keeps the same rule in SQL.)

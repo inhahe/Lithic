@@ -64,26 +64,35 @@ internal static class BurnVerifier
                 Elapsed = stopwatch.Elapsed,
             });
 
-            if (!File.Exists(discPath))
+            try
             {
-                failures.Add($"{rel}: missing on disc");
-                bytesVerified += sourceInfo.Length;
-                continue;
-            }
+                if (!File.Exists(discPath))
+                {
+                    failures.Add($"{rel}: missing on disc");
+                    bytesVerified += sourceInfo.Length;
+                    continue;
+                }
 
-            var discInfo = new FileInfo(discPath);
-            if (discInfo.Length != sourceInfo.Length)
+                var discInfo = new FileInfo(discPath);
+                if (discInfo.Length != sourceInfo.Length)
+                {
+                    failures.Add(
+                        $"{rel}: size mismatch (source {sourceInfo.Length:N0} B, disc {discInfo.Length:N0} B)");
+                    bytesVerified += sourceInfo.Length;
+                    continue;
+                }
+
+                string sourceHash = await HashAsync(sourcePath, ct);
+                string discHash = await HashAsync(discPath, ct);
+                if (!string.Equals(sourceHash, discHash, StringComparison.OrdinalIgnoreCase))
+                    failures.Add($"{rel}: content mismatch (disc copy differs from source)");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                failures.Add(
-                    $"{rel}: size mismatch (source {sourceInfo.Length:N0} B, disc {discInfo.Length:N0} B)");
-                bytesVerified += sourceInfo.Length;
-                continue;
+                // The disc copy (or its source) unreadable: as wrong as a
+                // mismatch, the session being on the disc all the same.
+                failures.Add($"{rel}: unreadable ({ex.Message})");
             }
-
-            string sourceHash = await HashAsync(sourcePath, ct);
-            string discHash = await HashAsync(discPath, ct);
-            if (!string.Equals(sourceHash, discHash, StringComparison.OrdinalIgnoreCase))
-                failures.Add($"{rel}: content mismatch (disc copy differs from source)");
 
             bytesVerified += sourceInfo.Length;
 

@@ -977,8 +977,27 @@ public class SqliteCatalogRepository : ICatalogRepository
             for (int i = 0; i < oldDiscIds.Count; i++)
                 map[oldDiscIds[i]] = newIds[i];
 
-            return await Task.Run(() => db.ImportHistoryFromAsync(sourceDatabasePath, map, rowsImported, ct), ct)
+            int imported = await Task.Run(() => db.ImportHistoryFromAsync(sourceDatabasePath, map, rowsImported, ct), ct)
                 .ConfigureAwait(false);
+
+            // The set takes the snapshot's identity, so it may go on appending to
+            // its discs; unless another set here has it (the export imported
+            // beside the set it came from), when two sets would append to, and
+            // retire, the same discs: then a new one, and the discs are not its
+            // to append to.
+            if (await db.GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) is string identity)
+            {
+                foreach (var other in await GetAllBackupSetsAsync(CancellationToken.None).ConfigureAwait(false))
+                {
+                    if (other.Id != backupSetId
+                        && await GetSet(other.Id).GetIdentityAsync(CancellationToken.None).ConfigureAwait(false) == identity)
+                    {
+                        await db.ReplaceIdentityAsync(CancellationToken.None).ConfigureAwait(false);
+                        break;
+                    }
+                }
+            }
+            return imported;
         }
         catch
         {

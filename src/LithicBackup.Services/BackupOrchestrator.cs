@@ -87,7 +87,12 @@ public class BackupOrchestrator : IBackupOrchestrator
                 ? await _catalog.GetDiscsForBackupSetAsync(id, ct)
                 : [];
             fresh = FreshDiscCapacity(media, setDiscs);
-            first = media is { FreeSpaceBytes: > 0 } open && open.FreeSpaceBytes < fresh ? open.FreeSpaceBytes : fresh;
+            first = media is { FreeSpaceBytes: > 0 } open && open.FreeSpaceBytes < fresh
+                    && job.BackupSetId is int setOfJob && _burner.GetRecorderIds() is { Count: > 0 } drives
+                    && await OwnOpenDiscInDriveAsync(drives[0], await _catalog.GetSetDiscIdentityAsync(setOfJob, ct),
+                        setDiscs, job.FilesystemType, ct) is not null
+                ? open.FreeSpaceBytes
+                : fresh;
         }
 
         // 4. Bin-pack files to discs, keeping room for what is burned beside them.
@@ -207,14 +212,9 @@ public class BackupOrchestrator : IBackupOrchestrator
             ? existingDiscsForSet.Max(d => d.SequenceNumber)
             : 0;
 
-        // The set's identity, written on each disc it burns fresh, and its open
-        // discs in use: the only discs a backup appends to (not another set's, one
-        // retired or bad, nor one burned before discs carried an identity).
+        // The set's identity, written on each disc it burns fresh, and with it its
+        // discs (OwnOpenDiscInDriveAsync says which is one to append to).
         string setIdentity = await _catalog.GetSetDiscIdentityAsync(backupSetId, ct);
-        var ownOpenDiscs = existingDiscsForSet
-            .Where(d => d.IsInUse && d.IsMultisession && d.PhysicalDiscId is not null)
-            .Select(d => d.PhysicalDiscId!)
-            .ToHashSet(StringComparer.Ordinal);
 
         // Build a lookup of max existing version per source path so we can
         // increment version numbers for changed files.  Uses a lightweight
@@ -384,9 +384,11 @@ public class BackupOrchestrator : IBackupOrchestrator
 
             // Stage files to a temp directory.
             // Staged apart from another set's run (it may stage a disc of the same
-            // number meanwhile), and where the set's next run stages that disc
-            // again, which clears what a run that died left.
-            string stagingDir = Path.Combine(Path.GetTempPath(), "LithicBackup", $"set{backupSetId}-disc-{discSequence}");
+            // number meanwhile; another catalog's set may have the same id, so the
+            // set's identity names it), and where the set's next run stages that
+            // disc again, which clears what a run that died left.
+            string stagingDir = Path.Combine(Path.GetTempPath(), "LithicBackup",
+                $"set-{setIdentity[..Math.Min(8, setIdentity.Length)]}-disc-{discSequence}");
             ForceDeleteDirectory(stagingDir);
             Directory.CreateDirectory(stagingDir);
 
@@ -423,12 +425,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                 bool anyLeft = carry is not null || overflowFiles.Count > 0 || reQueuedFiles.Count > 0
                     || allocations.Skip(discIndex).Any(a => a.Files.Any(f =>
                         !takenForward.Contains(f) && StillToBurn(f)));
-                string? driveDisc = null;
-                if (anyLeft && consolidating is null && discsWritten == 0 && !abandonedDisc
-                    && DiscIdentity.Parse(await _burner.ReadDiscFileAsync(recorderId, DiscIdentity.FileName, ct))
-                        is { } named
-                    && named.Set == setIdentity && ownOpenDiscs.Contains(named.Disc))
-                    driveDisc = named.Disc;
+                string? driveDisc = anyLeft && consolidating is null && discsWritten == 0 && !abandonedDisc
+                    ? await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
+                    : null;
                 bool appending = driveDisc is not null
                     && await AppendsAsync(plannedBytes + (allocation?.ReservedBytes ?? 0));
                 if (anyLeft && !appending && (consolidating is not null || requestBlankDisc is not null))
@@ -1054,7 +1053,9 @@ public class BackupOrchestrator : IBackupOrchestrator
                 bool lastDisc = carry is null && overflowFiles.Count == 0 && reQueuedFiles.Count == 0
                     && allocations.Skip(discIndex + 1).All(a => a.Files.All(f =>
                         takenForward.Contains(f) || !StillToBurn(f)));
-                string catalogName = $"LithicBackup-Catalog-{discLabel}-{runStamp}.db";
+                string catalogName = filesystemType == FilesystemType.ISO9660
+                    ? $"LBC{discSequence:D5}.DB"
+                    : $"LithicBackup-Catalog-{discLabel}-{runStamp}.db";
 
                 // --- The disc, checked again now it is staged ---
                 // What was staged may differ from the plan (a file grown): an append
@@ -1063,7 +1064,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // the files. Each returns at once when the disc settled on still does.
                 // Settled before the software and the catalog, which go by it.
                 long stagedBytes = stagedFiles.Sum(sf => sf.StagedSizeBytes);
-                if (appending && !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? 0)))
+                if (appending
+                    && (await OwnOpenDiscInDriveAsync(recorderId, setIdentity, existingDiscsForSet, filesystemType, ct)
+                            != driveDisc
+                        || !await AppendsAsync(stagedBytes + (allocation?.ReservedBytes ?? 0))))
                     appending = false;
                 if (!appending && (consolidating is not null || requestBlankDisc is not null))
                     await EnsureBlankDiscAsync(recorderId, discLabel, discsWritten + 1, discsInRunNow,
@@ -1084,16 +1088,18 @@ public class BackupOrchestrator : IBackupOrchestrator
 
                 // The software, on a fresh disc only: an appended session would meet
                 // its paths on the disc's earlier one.
-                if (plan.Job.IncludeSoftwareOnDisc && !appending)
-                    CopySoftwareToStaging(stagingDir);
+                var softwareItems = plan.Job.IncludeSoftwareOnDisc && !appending
+                    ? StageSoftware(stagingDir, zipped: filesystemType == FilesystemType.ISO9660)
+                    : [];
 
                 // The physical disc this session is on: the one appended to, or a
                 // fresh one, which its first session names (with the set).
                 string physicalDiscId = appending ? driveDisc! : DiscIdentity.NewDisc();
+                string identityName = DiscIdentity.FileNameFor(filesystemType);
                 string? identityStagedPath = null;
                 if (!appending)
                 {
-                    identityStagedPath = Path.Combine(stagingDir, DiscIdentity.FileName);
+                    identityStagedPath = Path.Combine(stagingDir, identityName);
                     File.WriteAllText(identityStagedPath, DiscIdentity.Text(setIdentity, physicalDiscId));
                 }
 
@@ -1228,8 +1234,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                     }
                     // Room: what the plan kept, and no more than the disc settled on
                     // holds (a disc smaller than planned may still hold the files).
-                    string softwareDir = Path.Combine(stagingDir, "LithicBackup-Software");
-                    long besideIt = stagedBytes + (Directory.Exists(softwareDir) ? DirectoryBytes(softwareDir) : 0);
+                    long besideIt = stagedBytes + softwareItems.Sum(b => new FileInfo(b.SourceAbsolutePath).Length);
                     long room = discCapacity + (allocation?.ReservedBytes ?? 0) - besideIt;
                     long holds = media is null ? 0
                         : media.FreeSpaceBytes > 0 ? media.FreeSpaceBytes : media.TotalCapacityBytes;
@@ -1286,19 +1291,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                     burnItems.Add(new BurnItem(VersionedDiscPath(sf.StagedPath, sf.Version), src));
                 }
                 // Software payload and exported catalog always live under staging.
-                if (plan.Job.IncludeSoftwareOnDisc)
-                {
-                    string swDir = Path.Combine(stagingDir, "LithicBackup-Software");
-                    if (Directory.Exists(swDir))
-                    {
-                        foreach (var f in Directory.GetFiles(swDir, "*", SearchOption.AllDirectories))
-                            burnItems.Add(new BurnItem(Path.GetRelativePath(stagingDir, f), f));
-                    }
-                }
+                burnItems.AddRange(softwareItems);
                 if (catalogStagedPath is not null)
                     burnItems.Add(new BurnItem(catalogName, catalogStagedPath));
                 if (identityStagedPath is not null)
-                    burnItems.Add(new BurnItem(DiscIdentity.FileName, identityStagedPath));
+                    burnItems.Add(new BurnItem(identityName, identityStagedPath));
 
                 // Every file not yet on a recorded disc, packed again at capacity
                 // onto this slot and after it, the carry, put-off and gap state reset
@@ -1322,7 +1319,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 AddRemaining(f);
 
                     var repacked = PackKeepingRoom(remaining, capacity, capacity, plan.Job, backupSetId, remaining.Count);
-                    allocations = allocations.Take(discIndex).Concat(repacked).ToList();
+                    // Spliced in at this slot, or, a slot opened past the plan,
+                    // where the plan ends, the loop going on from there.
+                    int at = Math.Min(discIndex, allocations.Count);
+                    allocations = allocations.Take(at).Concat(repacked).ToList();
+                    discIndex = at;
                     carry = null;
                     overflowFiles.Clear();
                     reQueuedFiles.Clear();
@@ -1369,12 +1370,31 @@ public class BackupOrchestrator : IBackupOrchestrator
                 }
                 catch (ReadBackFailedException readBack) when (!hadIncomingCarry && !retriedReadBack)
                 {
-                    // Written, and wrong on reading back: the disc is set aside, and
-                    // this slot burned once more on a blank one.
+                    // Written, and wrong on reading back: this slot is burned once
+                    // more on a blank disc. A fresh disc is set aside. One of the
+                    // set's discs appended to keeps its earlier sessions, which hold
+                    // versions restore needs, but is closed in the catalog, so that
+                    // nothing more is appended over the bad session.
                     retriedReadBack = true;
-                    ReplanFromHere(Math.Min(freshCapacity, capacityCap ?? long.MaxValue),
-                        $"{discLabel} failed its read-back, and is not to be used: burning it again on a blank disc. "
-                        + readBack.Message);
+                    string why;
+                    if (appending)
+                    {
+                        var sessions = existingDiscsForSet.Where(d => d.PhysicalDiscId == driveDisc).ToList();
+                        foreach (var session in sessions)
+                        {
+                            session.IsMultisession = false;
+                            await _catalog.UpdateDiscAsync(session, CancellationToken.None);
+                        }
+                        string first = sessions.OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault()
+                            ?? "the disc in the drive";
+                        why = $"The session appended to {first} failed its read-back. Keep {first}: its earlier "
+                            + "sessions are needed, but nothing more will be added to it. Burning "
+                            + $"{discLabel} again on a blank disc. {readBack.Message}";
+                    }
+                    else
+                        why = $"{discLabel} failed its read-back, and is not to be used: burning it again on a "
+                            + $"blank disc. {readBack.Message}";
+                    ReplanFromHere(Math.Min(freshCapacity, capacityCap ?? long.MaxValue), why);
                     continue;
                 }
                 catch (ReadBackIncompleteException readBack) when (consolidating is null)
@@ -1594,7 +1614,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             },
             ToMove = toMove,
             Staying = staying,
-            DiscsInUse = inUse.GroupBy(d => d.PhysicalDiscId ?? $"record {d.Id}").Count(),
+            DiscsInUse = await _catalog.GetIncrementalDiscCountAsync(backupSetId, ct),
             DiscsToRetire = discsToRetire,
             Rescued = rescues.Count,
         };
@@ -1769,6 +1789,25 @@ public class BackupOrchestrator : IBackupOrchestrator
     /// <summary>A BD-R's capacity: what a plan assumes when nothing else says.</summary>
     private const long DefaultDiscCapacity = 25L * 1024 * 1024 * 1024;
 
+    /// <summary>
+    /// The disc in the drive <paramref name="recorderId"/>, if a backup of the set
+    /// <paramref name="setIdentity"/>, with the discs <paramref name="setDiscs"/>,
+    /// appends to it: an open disc of the set's (its identity file, named as a
+    /// <paramref name="filesystemType"/> disc names it, says so), every session of
+    /// which is in use, none bad, retired or closed. Its identity; else null.
+    /// </summary>
+    private async Task<string?> OwnOpenDiscInDriveAsync(
+        string recorderId, string setIdentity, IReadOnlyList<DiscRecord> setDiscs,
+        FilesystemType filesystemType, CancellationToken ct)
+    {
+        var named = DiscIdentity.Parse(
+            await _burner.ReadDiscFileAsync(recorderId, DiscIdentity.FileNameFor(filesystemType), ct));
+        if (named is not { } disc || disc.Set != setIdentity)
+            return null;
+        var sessions = setDiscs.Where(d => d.PhysicalDiscId == disc.Disc).ToList();
+        return sessions.Count > 0 && sessions.All(d => d.IsInUse && d.IsMultisession) ? disc.Disc : null;
+    }
+
     /// <summary>What the first drive holds; null when there is no drive, or no disc it can read.</summary>
     private async Task<MediaInfo?> ReadDriveAsync(CancellationToken ct)
     {
@@ -1823,13 +1862,18 @@ public class BackupOrchestrator : IBackupOrchestrator
         if ((everyDisc + lastDisc) * 2 > freshCapacity)
             lastDisc = 0;
 
-        // An open disc's first slot is appended to, without the software (it
-        // goes on fresh discs only): no room is kept for it there.
+        // An open disc's first slot is appended to, without the identity and the
+        // software (they go on fresh discs only): no room is kept for them there.
         bool openFirst = firstCapacity < freshCapacity;
         IReadOnlyList<long> Capacities(long reserve) => openFirst && firstCapacity > reserve - everyDisc
             ? [firstCapacity - (reserve - everyDisc), freshCapacity - reserve]
             : [freshCapacity - reserve];
-        var packed = _packer.Pack(files, Capacities(everyDisc)).ToList();
+        // Each disc packed, with whether it is that slot: packed at the first of
+        // two capacities.
+        List<(DiscAllocation Disc, bool OnOpen)> PackAt(IReadOnlyList<ScannedFile> some, IReadOnlyList<long> capacities) =>
+            _packer.Pack(some, capacities).Select(a => (a, capacities.Count == 2 && a.CapacityIndex == 0)).ToList();
+        var packed = PackAt(files, Capacities(everyDisc));
+
         // The last disc keeps the catalog's room out of what its files may fill:
         // taken from its free space when that has it, else by packing its files
         // again with the room kept, on it and what no longer fits on a disc after.
@@ -1838,15 +1882,16 @@ public class BackupOrchestrator : IBackupOrchestrator
         long keptOnLast = 0;
         if (lastDisc > 0 && packed.Count > 0)
         {
-            var last = packed[^1];
+            var (last, lastOnOpen) = packed[^1];
             if (last.FreeBytes >= lastDisc)
             {
-                packed[^1] = new DiscAllocation
+                packed[^1] = (new DiscAllocation
                 {
                     Files = last.Files,
                     TotalBytes = last.TotalBytes,
                     FreeBytes = last.FreeBytes - lastDisc,
-                };
+                    CapacityIndex = last.CapacityIndex,
+                }, lastOnOpen);
                 keptOnLast = lastDisc;
             }
             else if (!last.Files.Any(f => f.SizeBytes > freshCapacity - everyDisc - lastDisc
@@ -1854,19 +1899,19 @@ public class BackupOrchestrator : IBackupOrchestrator
             {
                 packed.RemoveAt(packed.Count - 1);
                 packed.AddRange(packed.Count == 0
-                    ? _packer.Pack(last.Files, Capacities(everyDisc + lastDisc))
-                    : _packer.Pack(last.Files, freshCapacity - everyDisc - lastDisc));
+                    ? PackAt(last.Files, Capacities(everyDisc + lastDisc))
+                    : PackAt(last.Files, [freshCapacity - everyDisc - lastDisc]));
                 keptOnLast = lastDisc;
             }
         }
-        return packed.Select((a, i) => new DiscAllocation
+        return packed.Select((p, i) => new DiscAllocation
         {
             DiscSequence = i + 1,
-            Files = a.Files,
-            TotalBytes = a.TotalBytes,
-            FreeBytes = a.FreeBytes,
-            ReservedBytes = (i == 0 && openFirst && a.TotalBytes + a.FreeBytes < freshCapacity - everyDisc ? 0 : everyDisc)
-                + (i == packed.Count - 1 ? keptOnLast : 0),
+            Files = p.Disc.Files,
+            TotalBytes = p.Disc.TotalBytes,
+            FreeBytes = p.Disc.FreeBytes,
+            CapacityIndex = p.Disc.CapacityIndex,
+            ReservedBytes = (p.OnOpen ? 0 : everyDisc) + (i == packed.Count - 1 ? keptOnLast : 0),
         }).ToList();
     }
 
@@ -2091,7 +2136,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         ForceDeleteDirectory(stagingDir);
         Directory.CreateDirectory(stagingDir);
         // The disc's identity, burned with it (the staging folder is burned whole).
-        File.WriteAllText(Path.Combine(stagingDir, DiscIdentity.FileName),
+        File.WriteAllText(Path.Combine(stagingDir, DiscIdentity.FileNameFor(filesystemType)),
             DiscIdentity.Text(await _catalog.GetSetDiscIdentityAsync(backupSetId, ct), physicalDiscId));
 
         try
@@ -2337,24 +2382,33 @@ public class BackupOrchestrator : IBackupOrchestrator
     }
 
     /// <summary>
-    /// Copy the running application's EXE directory to a subfolder in staging.
+    /// Stage the running application's folder for a fresh disc: as it is, under
+    /// LithicBackup-Software, or, for a file system that takes 8.3 names only
+    /// (<paramref name="zipped"/>), as one zip, LBAPP.ZIP, whose names inside it
+    /// keep. Returns what it staged, as burn items.
     /// </summary>
-    private static void CopySoftwareToStaging(string stagingDir)
+    private static List<BurnItem> StageSoftware(string stagingDir, bool zipped)
     {
         string appDir = AppDomain.CurrentDomain.BaseDirectory;
-        string destDir = Path.Combine(stagingDir, "LithicBackup-Software");
-        Directory.CreateDirectory(destDir);
+        if (zipped)
+        {
+            string zip = Path.Combine(stagingDir, "LBAPP.ZIP");
+            if (File.Exists(zip))
+                File.Delete(zip);
+            ZipFile.CreateFromDirectory(appDir, zip, CompressionLevel.Optimal, includeBaseDirectory: false);
+            return [new BurnItem("LBAPP.ZIP", zip)];
+        }
 
+        string destDir = Path.Combine(stagingDir, "LithicBackup-Software");
+        var items = new List<BurnItem>();
         foreach (var file in Directory.EnumerateFiles(appDir, "*", SearchOption.AllDirectories))
         {
-            string relativePath = Path.GetRelativePath(appDir, file);
-            string destPath = Path.Combine(destDir, relativePath);
-            string? parentDir = Path.GetDirectoryName(destPath);
-            if (parentDir is not null)
-                Directory.CreateDirectory(parentDir);
-
+            string destPath = Path.Combine(destDir, Path.GetRelativePath(appDir, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
             File.Copy(file, destPath, overwrite: true);
+            items.Add(new BurnItem(Path.GetRelativePath(stagingDir, destPath), destPath));
         }
+        return items;
     }
 
     /// <summary>

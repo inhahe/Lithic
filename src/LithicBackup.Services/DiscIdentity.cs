@@ -1,3 +1,5 @@
+using LithicBackup.Core.Models;
+
 namespace LithicBackup.Services;
 
 /// <summary>
@@ -9,6 +11,13 @@ namespace LithicBackup.Services;
 internal static class DiscIdentity
 {
     public const string FileName = "LithicBackup-Disc.id";
+
+    /// <summary>The name on a disc whose file system takes 8.3 names only (ISO 9660).</summary>
+    public const string ShortFileName = "LBDISC.ID";
+
+    /// <summary>The identity file's name on a disc of <paramref name="filesystemType"/>.</summary>
+    public static string FileNameFor(FilesystemType filesystemType) =>
+        filesystemType == FilesystemType.ISO9660 ? ShortFileName : FileName;
 
     private const string Header = "LithicBackup disc";
 
