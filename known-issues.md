@@ -1,5 +1,41 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: a restore took a disc without an identity for one that has one, and the script asked for a multisession disc by labels it never carried (seen and fixed 2026-11-23)
+
+Found by the Opus review (max) of ebb359a..65a901e. A drive whose disc carries
+no identity file was taken for a disc the catalog says carries one, on one of
+its paths being there: an old disc gone bad in the drive was read in place of
+its replacement, which was never asked for. A drive must now carry the
+identity of a disc that has one; a folder need not, copied without it. The
+restore script asked for a multisession disc by each session's label, and a
+disc declined was asked for again under its other sessions'; it asks once, by
+the label written on it
+(the-restore-script-asks-for-a-multisession-disc-once-by-its-first-label).
+
+Also from that review:
+
+- A folder carrying the disc's identity but not the files the restore reads
+  (a simulated disc's first session, a partial copy) was taken when given,
+  though refused when remembered; `DiscIdentity.Holds` now asks for the file
+  in every case, and its three special cases went (the multisession case).
+- The empty files' pass took no cancel and reported no progress; an empty
+  file recorded without a hash waited for its disc; and an empty file's error
+  other than the destination's (a date no file can carry) ended the whole
+  restore (an-in-app-restore-makes-empty-files-without-their-disc).
+- Each split file's temporary file took its whole size before any of the
+  round's whole files was written, and kept it once the file was given up; it
+  is made at its first chunk, and goes once given up
+  (an-in-app-restore-takes-no-room-for-a-split-file-before-it-must).
+- The catalog-free restore made each file's folder outside the file's own
+  error handling, so one it could not make ended the restore
+  (a-catalog-free-restore-goes-on-past-a-folder-it-cannot-make).
+- After Skip, the restore waited for a look in the drives already going,
+  which a drive spinning up can make seconds (disc_prompt_test, section 6); a
+  look that kept failing logged every 1.5 s, now once a prompt.
+- A disc's first session was worked out in four places, and the restore had
+  its own physical-disc key beside `DiscRecord.PhysicalDiscKey`: one of each
+  (`DiscRecord.FirstSessionOf`). Dead code went.
+
 ## FIXED: every real disc was burned with the volume name DISCBURN (seen and fixed 2026-11-23)
 
 `Imapi2DiscBurner` set `fsi.VolumeName = "DISCBURN"` for every burn;

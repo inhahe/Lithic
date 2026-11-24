@@ -50,6 +50,27 @@ public class DiscRecord
     public string PhysicalDiscKey => PhysicalDiscId ?? $"record {Id}";
 
     /// <summary>
+    /// The first session, by sequence then record, among
+    /// <paramref name="setDiscs"/> (a set's disc records) of the physical disc
+    /// <paramref name="physicalDiscId"/> names: the one whose label is written on
+    /// the disc, and burned as its volume name. Null for no identity, or none
+    /// among them.
+    /// </summary>
+    public static DiscRecord? FirstSessionOf(string? physicalDiscId, IEnumerable<DiscRecord> setDiscs) =>
+        physicalDiscId is { Length: > 0 }
+            ? setDiscs.Where(d => string.Equals(d.PhysicalDiscId, physicalDiscId, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(d => d.SequenceNumber).ThenBy(d => d.Id).FirstOrDefault()
+            : null;
+
+    /// <summary>
+    /// The first session of this record's physical disc among
+    /// <paramref name="setDiscs"/> (<see cref="FirstSessionOf"/>); this record
+    /// when it has no identity, or is the first.
+    /// </summary>
+    public DiscRecord FirstSessionAmong(IEnumerable<DiscRecord> setDiscs) =>
+        FirstSessionOf(PhysicalDiscId, setDiscs) ?? this;
+
+    /// <summary>
     /// Whether the disc counts among its set's discs in use: written, and neither
     /// bad nor retired. (The catalog's count of them, GetIncrementalDiscCountAsync,
     /// keeps the same rule in SQL.)

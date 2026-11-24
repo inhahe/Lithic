@@ -72,9 +72,6 @@ public class CatalogFreeRestoreService : ICatalogFreeRestoreService
                 TotalBytes = totalBytes,
                 Percentage = totalBytes > 0 ? (double)bytesCompleted / totalBytes * 100 : 0,
             });
-            string? destDir = Path.GetDirectoryName(destPath);
-            if (destDir is not null)
-                Directory.CreateDirectory(destDir);
 
             // Each file is written beside its name and put there only once
             // whole, and checked where a hash is recorded (a plain copy has

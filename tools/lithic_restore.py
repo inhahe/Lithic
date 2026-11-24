@@ -686,6 +686,21 @@ class DiscFinder:
         self._listings.clear()
         self._identities.clear()
 
+    def _carried(self, disc_id):
+        """
+        The physical disc the record disc_id is a session of: its key (its
+        identity; a record without one is its own), and the label written on
+        it, its first session's, by which it is asked for and declined once
+        for all its sessions.
+        """
+        disc = self.discs.get(disc_id, {})
+        want = (disc.get("PhysicalDiscId") or "").lower()
+        if not want:
+            return f"record {disc_id}", disc.get("Label") or f"disc {disc_id}"
+        sessions = [d for d in self.discs.values() if (d.get("PhysicalDiscId") or "").lower() == want]
+        first = min(sessions, key=lambda d: (d.get("SequenceNumber") or 0, d["Id"]))
+        return want, first.get("Label") or f"disc {disc_id}"
+
     def _find(self, root, disc_path, want):
         found = self._identity(root)
         if want and found and found != want:
@@ -712,10 +727,9 @@ class DiscFinder:
         found = next(self.locate_all(disc_path, disc_id), None)
         if found:
             return found
-        disc = self.discs.get(disc_id, {})
-        want = (disc.get("PhysicalDiscId") or "").lower() or None
-        label = disc.get("Label") or f"disc {disc_id}"
-        if not ask or not self.interactive or label in self.declined:
+        want = (self.discs.get(disc_id, {}).get("PhysicalDiscId") or "").lower() or None
+        key, label = self._carried(disc_id)
+        if not ask or not self.interactive or key in self.declined:
             return None
         while True:
             try:
@@ -724,7 +738,7 @@ class DiscFinder:
             except EOFError:
                 ans = ""
             if not ans:
-                self.declined.add(label)
+                self.declined.add(key)
                 return None
             ans = os.path.abspath(ans)
             self._forget()

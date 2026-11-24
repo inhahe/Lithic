@@ -140,6 +140,11 @@ internal static class Program
                 "a folder without an identity that holds the file the restore reads does");
             Check(DiscPrompting.Holds(needed, empty, volumeLabel: null)?.Contains(File1) == true,
                 "one that does not hold it does not, and says which file it lacks");
+            string partial = Disc(null, 0, "aaaa", Path.Combine(root, "partial"));
+            Check(DiscPrompting.Holds(needed, partial, volumeLabel: null)?.Contains(File1) == true,
+                "one whose identity names it, without the file the restore reads, does not, and says which");
+            Check(DiscPrompting.Holds(needed, copied, volumeLabel: "DISC_002")?.Contains("identity") == true,
+                "a drive whose disc carries no identity is not a disc that carries one, whatever files it holds");
             var unnamed = needed with { PhysicalDiscId = null, AFile = null };
             Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_002") is null
                   && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_003") is not null
@@ -226,6 +231,24 @@ internal static class Program
             dialog.UseFolder(right);
             var (ended, got, thrown) = await Outcome(asked, 2000);
             Check(ended && got == right && thrown is null, $"a folder of its files is answered with (got {got ?? thrown?.Message})");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("=== 6. an answer is not held up by a look still going ===");
+        {
+            // A look in a drive spinning up can take seconds.
+            var look = new TaskCompletionSource();
+            var asked = ModelessPrompt.AskAsync<InsertDiscDialog, (string? Root, bool Stop)>(answer =>
+            {
+                var dialog = new InsertDiscDialog(needed, "Looking for it in the drives…");
+                dialog.Answered += (given, stopped) => answer((given, stopped));
+                return dialog;
+            }, (_, _) => look.Task, default);
+            await WaitFor(() => Dialogs().Length == 1, 5000);
+            Dialogs().Single().OnSkip(null!, null!);
+            bool ended = await Task.WhenAny(asked, Task.Delay(2000)) == asked;
+            look.SetResult();
+            Check(ended, "Skip answers at once, the look still going");
         }
     }
 

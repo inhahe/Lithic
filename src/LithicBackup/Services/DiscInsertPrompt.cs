@@ -1,4 +1,3 @@
-using System.IO;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Infrastructure.Burning;
 using LithicBackup.Infrastructure.Diagnostics;
@@ -22,7 +21,14 @@ public static class DiscInsertPrompt
     public static DiscInsertRequest Create(IDiscBurner burner) => async (needed, ct) =>
     {
         var simulated = ModelessPrompt.SimulatedOf(burner);
-        if (await DiscPrompting.TryFindAsync(needed, simulated) is { } found)
+        // A look that fails fails again every second or so: logged once.
+        int logged = 0;
+        void LogOnce(Exception ex)
+        {
+            if (Interlocked.Exchange(ref logged, 1) == 0)
+                CrashLogger.Log(ex, $"GUI: looking for {needed.Label} in the drives");
+        }
+        if (await DiscPrompting.TryFindAsync(needed, simulated, LogOnce) is { } found)
             return found;
 
         var (root, stop) = await ModelessPrompt.AskAsync<InsertDiscDialog, (string? Root, bool Stop)>(answer =>
@@ -50,7 +56,7 @@ public static class DiscInsertPrompt
                 {
                     return;
                 }
-                if (await DiscPrompting.TryFindAsync(needed, simulated) is { } there)
+                if (await DiscPrompting.TryFindAsync(needed, simulated, LogOnce) is { } there)
                 {
                     await dialog.Dispatcher.InvokeAsync(() => dialog.Found(there));
                     return;
@@ -65,27 +71,27 @@ internal static class DiscPrompting
 {
     /// <summary>
     /// <see cref="Find"/>, off the UI thread; a look that fails (a drive that
-    /// cannot be read mid-way, say) is logged and finds nothing, the disc then
-    /// looked for again or asked for.
+    /// cannot be read mid-way, say) is given to <paramref name="failed"/> and
+    /// finds nothing, the disc then looked for again or asked for.
     /// </summary>
-    public static Task<string?> TryFindAsync(DiscNeeded needed, SimulatedDiscBurner? simulated) => Task.Run(() =>
-    {
-        try
+    public static Task<string?> TryFindAsync(DiscNeeded needed, SimulatedDiscBurner? simulated, Action<Exception> failed) =>
+        Task.Run(() =>
         {
-            return Find(needed, simulated);
-        }
-        catch (Exception ex)
-        {
-            CrashLogger.Log(ex, $"GUI: looking for {needed.Label} in the drives");
-            return null;
-        }
-    });
+            try
+            {
+                return Find(needed, simulated);
+            }
+            catch (Exception ex)
+            {
+                failed(ex);
+                return null;
+            }
+        });
 
     /// <summary>
     /// The root of the disc <paramref name="needed"/> asks for: an optical
     /// drive's that holds it, or, with <paramref name="simulated"/>, a simulated
-    /// disc's on its shelf (each session a folder of its own there, so one that
-    /// holds the file the restore reads, when it names one); null when none does.
+    /// disc's on its shelf; null when none does.
     /// </summary>
     public static string? Find(DiscNeeded needed, SimulatedDiscBurner? simulated)
     {
@@ -94,16 +100,7 @@ internal static class DiscPrompting
             if (Holds(needed, root, volumeLabel) is null)
                 return root;
         }
-        if (simulated is not null)
-        {
-            foreach (string root in simulated.GetAllDiscPaths())
-            {
-                if (Holds(needed, root, volumeLabel: null) is null
-                    && (needed.AFile is null || File.Exists(Path.Combine(root, needed.AFile))))
-                    return root;
-            }
-        }
-        return null;
+        return simulated?.GetAllDiscPaths().FirstOrDefault(root => Holds(needed, root, volumeLabel: null) is null);
     }
 
     /// <summary>

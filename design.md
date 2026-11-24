@@ -2678,13 +2678,14 @@ the file removes that, if it can (the file is restored either way). Written
 fresh, a restored file is not read-only. A name too long for `.lithic-part`
 takes a short temporary name drawn from it, so a killed restore's is found by
 the next. Nothing to check against, a file is not hashed. A split file's
-temporary file goes however the restore ends, a cancel included, and one whose
-chunks do not cover it end to end is not restored (what they leave out would
-be zeros).
+temporary file is made, its whole size, when its first chunk is read, and goes
+as soon as the file is given up, or however the restore ends, a cancel
+included; one whose chunks do not cover it end to end is not restored (what
+they leave out would be zeros).
 
 **The in-app restore asks for its discs, and falls back to other copies**
-(`RestoreService.RestoreAsync`, run off the UI thread). An empty file is
-restored first, needing no disc (`EmptyContent`). Every other file to restore
+(`RestoreService.RestoreAsync`, run off the UI thread). An empty file (its
+hash `EmptyContent`'s, or none recorded) is restored first, needing no disc. Every other file to restore
 is a target, restored in rounds: each round restores every target left from
 the copy it has now, reading each disc once, for its whole files and its
 chunks of split files alike (`DiscWork`). A physical disc's sessions (one per
@@ -2696,9 +2697,13 @@ root given earlier in the restore that still holds it and the file read off
 it), then those asked for through the `DiscInsertRequest` the caller gives
 (`DiscNeeded`: the label, the identity, how many files, a file on it); a disc
 holding only chunks of split files already given up is not asked for. Whether
-a drive or folder is the disc is one rule, `DiscIdentity.Holds`, the restore's
-and the prompt's alike: the identity file says, else the file read off it,
-else a drive's volume name (`DiscVolumeName.Names`). A disc given that names another, or cannot be
+a drive or folder holds the disc is one rule, `DiscIdentity.Holds`, the
+restore's and the prompt's alike, for a root however it came
+(`DiscIdentity.VolumeLabelOf` tells a drive's from a folder): an identity file
+there must name the disc; a drive must carry one when the disc does (a folder
+need not, copied without it); the file the restore reads off it must be there
+(a copy may be partial, a simulated disc's sessions are folders of their
+own); with neither, a drive's volume name (`DiscVolumeName.Names`). A disc given that names another, or cannot be
 read, is asked for again, saying so (the same wrong one twice, and it is given
 up). A disc skipped, or not to be found, is not looked for again in that
 restore. A target whose copy is not had, or not right (unreadable, its hash
@@ -2954,8 +2959,9 @@ restore that set (`run_disc_restore`). Each file's latest active version, the
 newest copy of the highest, as the app's restore picks it, and with `--prev`
 each earlier one beside it as `name.vN.ext`, is taken from the first of that
 version's copies (`restore_version`: a consolidation's, a replacement disc's,
-the original) found on the discs given, the newest then asked for by its
-label; found by path on the disc its record names (a disc given whose identity
+the original) found on the discs given, the newest then asked for by the
+label written on its disc (a multisession disc's first session's, the disc
+asked for and declined once for all its sessions); found by path on the disc its record names (a disc given whose identity
 file names another disc is passed over, the same path there holding other
 content); names matched whatever their case, as a case-sensitive mount shows an
 ISO 9660 disc's; zipped files unzipped, split files rejoined at their chunks'

@@ -162,7 +162,7 @@ python lithic_restore.py D:\MyBackup --map C=E:\restored --map D=F:\ ^
     --include "C:\Users\me\projects\*" --exclude "*\node_modules\*"
 ```
 
-**Disc sets.** The same script restores a disc set, through the catalog its discs carry (each backup's last disc has one, its own files included). Give it the discs' folders, where each is mounted or a folder its files were copied to; it restores each file's latest version from the disc that holds it (unzipping zipped files, rejoining files split across discs), asks for a disc it needs by its label (put it in, give its folder; `--no-prompt` reports instead), and checks every file against its recorded SHA-256:
+**Disc sets.** The same script restores a disc set, through the catalog its discs carry (each backup's last disc has one, its own files included). Give it the discs' folders, where each is mounted or a folder its files were copied to; it restores each file's latest version from the disc that holds it (unzipping zipped files, rejoining files split across discs), asks for a disc it needs by its label, once (a disc you appended several backups to by the label it was given first; put it in, give its folder; `--no-prompt` reports instead), and checks every file against its recorded SHA-256:
 
 ```
 python lithic_restore.py E:\ --map C=D:\restored

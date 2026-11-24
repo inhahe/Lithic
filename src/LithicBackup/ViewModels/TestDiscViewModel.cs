@@ -383,12 +383,7 @@ public class TestDiscViewModel : ViewModelBase
     /// The label written on the disc <paramref name="disc"/> (a session) is on,
     /// and burned as its volume name: its first session's.
     /// </summary>
-    private string CarriedLabel(DiscRecord disc) =>
-        disc.PhysicalDiscId is { Length: > 0 } id
-            ? Discs.Select(o => o.Disc)
-                .Where(d => string.Equals(d.PhysicalDiscId, id, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault() ?? disc.Label
-            : disc.Label;
+    private string CarriedLabel(DiscRecord disc) => disc.FirstSessionAmong(Discs.Select(o => o.Disc)).Label;
 
     private async Task RunTestAsync()
     {

@@ -1281,16 +1281,15 @@ public class BackupOrchestrator : IBackupOrchestrator
                     })
                     : null;
 
-                // A backup leaves the disc open (multisession) so later backups can
-                // append to it until it is full. A consolidated disc is closed, and
-                // always read back: the discs it replaces are retired on its word.
                 // Named as the label written on the disc: its first session's,
                 // which a session appended to it keeps.
                 string discName = appending
-                    ? existingDiscsForSet
-                        .Where(d => string.Equals(d.PhysicalDiscId, driveDisc, StringComparison.OrdinalIgnoreCase))
-                        .OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault() ?? discLabel
+                    ? DiscRecord.FirstSessionOf(driveDisc, existingDiscsForSet)?.Label ?? discLabel
                     : discLabel;
+
+                // A backup leaves the disc open (multisession) so later backups can
+                // append to it until it is full. A consolidated disc is closed, and
+                // always read back: the discs it replaces are retired on its word.
                 var burnOptions = new BurnOptions
                 {
                     FilesystemType = filesystemType,
@@ -1405,8 +1404,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                             session.IsMultisession = false;
                             await _catalog.UpdateDiscAsync(session, CancellationToken.None);
                         }
-                        string first = sessions.OrderBy(d => d.SequenceNumber).Select(d => d.Label).FirstOrDefault()
-                            ?? "the disc in the drive";
+                        string first = DiscRecord.FirstSessionOf(driveDisc, sessions)?.Label ?? "the disc in the drive";
                         why = $"The session appended to {first} failed its read-back. Keep {first}: its earlier "
                             + "sessions are needed, but nothing more will be added to it. Burning "
                             + $"{discLabel} again on a blank disc. {readBack.Message}";

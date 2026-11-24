@@ -2329,23 +2329,7 @@ await runner.Run("an-in-app-restore-takes-another-copy-of-a-file", async ws =>
     var a = ws.MakeTree(("ac/a.bin", 30_000));
     await ws.Backup(a, burner: burner, capacityBytes: 4_700_000);
     string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
-    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(
-        $"Data Source={Path.Combine(ws.SetsDir, $"set-{ws.BackupSetId}.db")};Pooling=False"))
-    {
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            CREATE TEMP TABLE d AS SELECT * FROM Discs LIMIT 1;
-            UPDATE d SET Id = 999, Label = 'Disc-009', PhysicalDiscId = 'ffffffffffffffffffffffffffffffff';
-            INSERT INTO Discs SELECT * FROM d;
-            INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
-                               IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
-                SELECT 999, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
-                       IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
-                FROM Files WHERE SourcePath LIKE '%a.bin';
-            """;
-        cmd.ExecuteNonQuery();
-    }
+    RecordCopiesOnDiscNine(ws, "%a.bin", whole: false);
     // Disc-009: a copy of the disc, its identity naming Disc-009, a's copy damaged.
     string nine = Path.Combine(ws.Dir, "disc nine");
     CopyTreeAs(disc, nine);
@@ -2498,6 +2482,99 @@ await runner.Run("an-in-app-restore-makes-empty-files-without-their-disc", async
         dests("empty"), requestDisc: skip);
     ws.Assert(result.Errors.Count == 0 && result.FilesRestored == 2 && asked.Count == 0,
         $"e and f alone ask for no disc (asked {asked.Count}; {string.Join("; ", result.Errors)})");
+
+    // f recorded without a hash (as a seed without hashing records it) is
+    // made all the same. e, dated before any date a file can carry, is not,
+    // and says so, the restore going on. Each is reported as the file at hand.
+    // A restore cancelled before it starts makes none.
+    ExecuteOnSet(ws, "UPDATE Files SET Hash = '' WHERE SourcePath LIKE '%f.txt'; "
+        + "UPDATE Files SET SourceLastWriteUtc = '1500-01-01T00:00:00.0000000Z' WHERE SourcePath LIKE '%e.txt';");
+    var emptyOnes = await restore.MaterializeSelectionAsync(ws.BackupSetId, [], srcs.Take(2).ToList());
+    var reported = new List<string>();
+    asked.Clear();
+    result = await restore.RestoreAsync(emptyOnes, dests("odd"), new Recorded<RestoreProgress>(p => reported.Add(p.CurrentFile)),
+        requestDisc: skip);
+    ws.Assert(File.Exists(Made("odd", srcs[1])) && !File.Exists(Made("odd", srcs[0])) && asked.Count == 0
+              && result.Errors.Count == 1 && result.Errors[0].Contains("e.txt", StringComparison.Ordinal),
+        $"f, without a hash, is made; e, not to be dated, is not, and says so (asked {asked.Count}; {string.Join("; ", result.Errors)})");
+    ws.Assert(srcs.Take(2).All(reported.Contains), $"each is reported as the file at hand ({string.Join(", ", reported)})");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    Exception? stopped = null;
+    try
+    {
+        await restore.RestoreAsync(emptyOnes, dests("cancelled"), ct: cancelled.Token, requestDisc: skip);
+    }
+    catch (Exception ex)
+    {
+        stopped = ex;
+    }
+    ws.Assert(stopped is OperationCanceledException && !Directory.Exists(Path.Combine(ws.Dir, "cancelled")),
+        $"cancelled before it starts, it makes none ({stopped?.GetType().Name ?? "not stopped"})");
+});
+
+await runner.Run("an-in-app-restore-takes-no-room-for-a-split-file-before-it-must", async ws =>
+{
+    // a whole on a later disc than big's first, big split across three discs;
+    // Disc-002 skipped. Asked for Disc-001, the restore has made no temporary
+    // file for big yet; asked for a's disc, big given up, its temporary file
+    // is gone. a restores.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("tr/a.bin", 30_000), ("tr/big.bin", 2_500_000));
+    await ws.Backup(srcs, burner: burner, capacityBytes: 1_000_000, allowSplitting: true);
+    var records = await ws.AllFileRecords();
+    var whole = records.Single(r => r.SourcePath.EndsWith("a.bin", StringComparison.Ordinal));
+    var split = records.Single(r => r.IsSplit);
+    var chunks = await ws.Catalog.GetChunksForFileAsync(split.DiscId, split.Id);
+    var discs = (await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId)).ToDictionary(d => d.Id);
+    string aLabel = discs[whole.DiscId].Label;
+    ws.Assert(chunks.Select(c => discs[c.DiscId].Label).Distinct().SequenceEqual(["Disc-001", "Disc-002", "Disc-003"])
+              && aLabel != "Disc-001" && aLabel != "Disc-002",
+        $"set-up: big's chunks on Disc-001 to Disc-003, a on {aLabel}");
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var parts = new List<string>();
+    var restore = new RestoreService(ws.Catalog);
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [srcs[0][..1].ToUpperInvariant()] = output },
+        requestDisc: (needed, ct) =>
+        {
+            int left = Directory.Exists(output) ? Directory.GetFiles(output, "*.lithic-part*", SearchOption.AllDirectories).Length : 0;
+            parts.Add($"{needed.Label} {left}");
+            return needed.Label == "Disc-002" ? Task.FromResult<string?>(null) : Workspace.Shelf(burner)(needed, ct);
+        });
+    ws.Assert(string.Join(", ", parts) == $"Disc-001 0, Disc-002 1, {aLabel} 0",
+        $"no temporary file before big's first chunk, none once it is given up (asked, with part files: {string.Join(", ", parts)})");
+    ws.Assert(SameBytes(Path.Combine(output, srcs[0][3..]), File.ReadAllBytes(srcs[0])) && !File.Exists(Path.Combine(output, srcs[1][3..]))
+              && result.Errors.SequenceEqual(["Disc 'Disc-002' was not inserted. Skipping 1 file."]),
+        $"a restores, big does not ({string.Join("; ", result.Errors)})");
+});
+
+await runner.Run("a-catalog-free-restore-goes-on-past-a-folder-it-cannot-make", async ws =>
+{
+    // A directory backup's f and g, in folders of their own; a file stands
+    // where f's folder is to be. f is not restored, and says so; g is.
+    string backup = Path.Combine(ws.Dir, "directory backup");
+    byte[] f = TestRunner.Gen(8181, 10_000), g = TestRunner.Gen(8282, 10_000);
+    Directory.CreateDirectory(Path.Combine(backup, "C", "docs"));
+    Directory.CreateDirectory(Path.Combine(backup, "C", "other"));
+    File.WriteAllBytes(Path.Combine(backup, "C", "docs", "f.bin"), f);
+    File.WriteAllBytes(Path.Combine(backup, "C", "other", "g.bin"), g);
+    string output = Path.Combine(ws.Dir, "free-restore");
+    Directory.CreateDirectory(Path.Combine(output, "C"));
+    File.WriteAllText(Path.Combine(output, "C", "docs"), "a file where f's folder is to be");
+    RestoreResult? result = null;
+    Exception? thrown = null;
+    try
+    {
+        result = await new CatalogFreeRestoreService().RestoreAsync(backup, output);
+    }
+    catch (Exception ex)
+    {
+        thrown = ex;
+    }
+    ws.Assert(thrown is null && result!.Errors.Count == 1 && result.Errors[0].Contains("f.bin", StringComparison.Ordinal)
+              && SameBytes(Path.Combine(output, "C", "other", "g.bin"), g),
+        $"f is not restored, and says so; g is ({thrown?.GetType().Name ?? string.Join("; ", result!.Errors)})");
 });
 
 await runner.Run("an-in-app-restore-asks-once-for-a-disc-given-as-a-folder", async ws =>
@@ -2548,22 +2625,13 @@ await runner.Run("an-in-app-restore-reads-a-disc-once-for-its-files-and-chunks",
     string onFirst = Path.Combine((await ws.BuildLabelToRootAsync(burner))[firstLabel], whole.DiscPath);
     Directory.CreateDirectory(Path.GetDirectoryName(onFirst)!);
     File.Copy(burner.GetAllDiscPaths().Select(p => Path.Combine(p, whole.DiscPath)).First(File.Exists), onFirst);
-    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(
-        $"Data Source={Path.Combine(ws.SetsDir, $"set-{ws.BackupSetId}.db")};Pooling=False"))
-    {
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
-                               IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
-                SELECT $disc, replace(SourcePath, 'a.bin', 'b.bin'), DiscPath, SizeBytes, Hash, IsZipped, IsSplit,
-                       IsDeduped, IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
-                FROM Files WHERE Id = $a;
-            """;
-        cmd.Parameters.AddWithValue("$disc", firstChunkDisc);
-        cmd.Parameters.AddWithValue("$a", whole.Id);
-        cmd.ExecuteNonQuery();
-    }
+    ExecuteOnSet(ws, """
+        INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                           IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
+            SELECT $disc, replace(SourcePath, 'a.bin', 'b.bin'), DiscPath, SizeBytes, Hash, IsZipped, IsSplit,
+                   IsDeduped, IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
+            FROM Files WHERE Id = $a;
+        """, ("$disc", firstChunkDisc), ("$a", whole.Id));
     string b = Path.Combine(Path.GetDirectoryName(srcs[0])!, "b.bin");
     var asked = new List<string>();
     var restore = new RestoreService(ws.Catalog);
@@ -2649,29 +2717,48 @@ await runner.Run("an-in-app-restore-asks-for-a-multisession-disc-once-by-its-fir
     ws.Assert(Asked() == "Disc-001 (2)"
               && result.Errors.SequenceEqual(["Disc 'Disc-001' was not inserted. Skipping 2 files."]),
         $"the third session's files alone, it is asked for as Disc-001 (asked {Asked()}; {string.Join("; ", result.Errors)})");
+
+    // Given for them the first session's folder, which carries the disc's
+    // identity but not their files, it says so and asks again.
+    asked.Clear();
+    var answers = new Queue<string>([burner.GetDiscPath(Workspace.RecorderId, 1), mounted]);
+    result = await restore.RestoreAsync(await restore.MaterializeSelectionAsync(ws.BackupSetId, [], srcs[4..]),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [srcs[0][..1].ToUpperInvariant()] = Path.Combine(ws.Dir, "third given") },
+        requestDisc: (needed, _) =>
+        {
+            asked.Add(needed);
+            return Task.FromResult<string?>(answers.Dequeue());
+        });
+    ws.Assert(asked.Count == 2 && asked[1].Problem?.Contains("does not hold", StringComparison.Ordinal) == true
+              && result.Errors.Count == 0 && srcs[4..].All(s => SameBytes(Path.Combine(ws.Dir, "third given", s[3..]), File.ReadAllBytes(s))),
+        $"given a folder without their files, it asks again, saying so ({string.Join(" | ", asked.Select(n => n.Problem ?? "-"))}; {string.Join("; ", result.Errors)})");
 });
 
 // Record in ws's set a disc, Disc-009 (on no shelf), and on it the newest
 // copy of each file whose source path is LIKE the pattern given: stored as
 // the set has it, or, with whole, whole; as a consolidation records the
 // copies it makes.
-static void RecordCopiesOnDiscNine(Workspace ws, string like, bool whole)
+static void RecordCopiesOnDiscNine(Workspace ws, string like, bool whole) => ExecuteOnSet(ws, $"""
+    CREATE TEMP TABLE d AS SELECT * FROM Discs LIMIT 1;
+    UPDATE d SET Id = 999, Label = 'Disc-009', PhysicalDiscId = 'ffffffffffffffffffffffffffffffff';
+    INSERT INTO Discs SELECT * FROM d;
+    INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
+                       IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
+        SELECT 999, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, {(whole ? "0" : "IsSplit")}, IsDeduped,
+               IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
+        FROM Files WHERE SourcePath LIKE $like;
+    """, ("$like", like));
+
+// Run sql, with its parameters, on ws's set's own database.
+static void ExecuteOnSet(Workspace ws, string sql, params (string Name, object Value)[] parameters)
 {
     using var conn = new Microsoft.Data.Sqlite.SqliteConnection(
         $"Data Source={Path.Combine(ws.SetsDir, $"set-{ws.BackupSetId}.db")};Pooling=False");
     conn.Open();
     using var cmd = conn.CreateCommand();
-    cmd.CommandText = $"""
-        CREATE TEMP TABLE d AS SELECT * FROM Discs LIMIT 1;
-        UPDATE d SET Id = 999, Label = 'Disc-009', PhysicalDiscId = 'ffffffffffffffffffffffffffffffff';
-        INSERT INTO Discs SELECT * FROM d;
-        INSERT INTO Files (DiscId, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, IsSplit, IsDeduped,
-                           IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc)
-            SELECT 999, SourcePath, DiscPath, SizeBytes, Hash, IsZipped, {(whole ? "0" : "IsSplit")}, IsDeduped,
-                   IsFileRef, Version, IsDeleted, SourceLastWriteUtc, BackedUpUtc
-            FROM Files WHERE SourcePath LIKE $like;
-        """;
-    cmd.Parameters.AddWithValue("$like", like);
+    cmd.CommandText = sql;
+    foreach (var (name, value) in parameters)
+        cmd.Parameters.AddWithValue(name, value);
     cmd.ExecuteNonQuery();
 }
 
@@ -2701,15 +2788,8 @@ await runner.Run("a-split-file-whose-chunks-are-not-all-recorded-is-not-restored
     var burner = ws.NewBurner();
     var big = ws.MakeTree(("nc/big.bin", 2_500_000));
     await ws.Backup(big, burner: burner, capacityBytes: 1_000_000, allowSplitting: true);
-    using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(
-        $"Data Source={Path.Combine(ws.SetsDir, $"set-{ws.BackupSetId}.db")};Pooling=False"))
-    {
-        conn.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM FileChunks WHERE Sequence = (SELECT MAX(Sequence) FROM FileChunks); "
-            + "UPDATE Files SET Hash = '' WHERE IsSplit = 1;";
-        cmd.ExecuteNonQuery();
-    }
+    ExecuteOnSet(ws, "DELETE FROM FileChunks WHERE Sequence = (SELECT MAX(Sequence) FROM FileChunks); "
+        + "UPDATE Files SET Hash = '' WHERE IsSplit = 1;");
     var restore = new RestoreService(ws.Catalog);
     string output = Path.Combine(ws.Dir, "app-restore");
     var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
@@ -2901,6 +2981,34 @@ await runner.Run("the-restore-script-asks-for-another-copys-disc", async ws =>
     ws.Assert(exit == 0 && said.Contains("Disc-009", StringComparison.Ordinal)
               && SameBytes(Path.Combine(output, a[0][3..]), File.ReadAllBytes(a[0])),
         $"it asks for Disc-009, and restores a from it (exit {exit}): {said[..Math.Min(1000, said.Length)]}");
+});
+
+await runner.Run("the-restore-script-asks-for-a-multisession-disc-once-by-its-first-label", async ws =>
+{
+    // Three backups appended to one disc (sessions Disc-001 to Disc-003), the
+    // script given only the newest catalog. It asks for the disc once, as
+    // Disc-001, the label written on it; declined, not again.
+    var burner = ws.NewBurner();
+    var srcs = new List<string>();
+    for (int run = 1; run <= 3; run++)
+    {
+        srcs.AddRange(ws.MakeTree(($"sm/{run}.bin", 30_000)));
+        await ws.Backup(srcs.ToList(), burner: burner, existingSetId: run == 1 ? null : ws.BackupSetId,
+            includeCatalog: true, includeScript: true);
+    }
+    var sessions = await ws.Catalog.GetDiscsForBackupSetAsync(ws.BackupSetId);
+    ws.Assert(sessions.Count == 3 && sessions.Select(d => d.PhysicalDiscId).Distinct().Count() == 1,
+        $"set-up: three sessions of one disc ({string.Join(", ", sessions.Select(d => $"{d.Label} {d.PhysicalDiscId}"))})");
+    string catalogOnly = Path.Combine(ws.Dir, "the catalog");
+    Directory.CreateDirectory(catalogOnly);
+    string catalog = Workspace.CatalogOn(burner, 3, "Disc-003")!;
+    File.Copy(catalog, Path.Combine(catalogOnly, Path.GetFileName(catalog)));
+    var (exit, said) = await Workspace.RunPythonAsync(
+        [Path.Combine(burner.GetDiscPath(Workspace.RecorderId, 1), "lithic_restore.py"), catalogOnly,
+         "--map", $"{srcs[0][..1]}={Path.Combine(ws.Dir, "script-restore")}"], input: "\n\n\n\n");
+    int asks = said.Split(": put it in and give its folder").Length - 1;
+    ws.Assert(asks == 1 && said.Contains("is on Disc-001", StringComparison.Ordinal),
+        $"asked once, for Disc-001 (exit {exit}, asked {asks}): {said[..Math.Min(1500, said.Length)]}");
 });
 
 await runner.Run("a-newer-catalog-of-no-set-is-not-taken-for-this-sets", async ws =>
@@ -3762,13 +3870,12 @@ sealed class Workspace : IDisposable
     /// <summary>
     /// A restore's way of asking for a disc, answered off <paramref name="burner"/>'s
     /// shelf as the app's prompt answers (DiscPrompting.Find): the folder that
-    /// holds the disc asked for, by its identity, and the file the restore reads
-    /// off it (each session is a folder of its own there); or none.
+    /// holds what the restore reads off the disc asked for (DiscIdentity.Holds:
+    /// each session is a folder of its own there); or none.
     /// </summary>
     public static DiscInsertRequest Shelf(SimulatedDiscBurner burner) => (needed, _) => Task.FromResult(
         burner.GetAllDiscPaths().FirstOrDefault(root =>
-            DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.AFile, root, volumeLabel: null) is null
-            && (needed.AFile is null || File.Exists(Path.Combine(root, needed.AFile)))));
+            DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.AFile, root, volumeLabel: null) is null));
 
     public BackupOrchestrator BuildOrchestrator(IDiscBurner burner)
     {
@@ -4048,6 +4155,12 @@ sealed class Workspace : IDisposable
     }
 
     public void Dispose() => Catalog.Dispose();
+}
+
+/// <summary>Progress reported as it is, on the reporting thread (Progress posts it later).</summary>
+sealed class Recorded<T>(Action<T> report) : IProgress<T>
+{
+    public void Report(T value) => report(value);
 }
 
 /// <summary>The call the IMAPI burner opens each burned file's stream with.</summary>

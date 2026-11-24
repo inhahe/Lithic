@@ -51,7 +51,7 @@ public partial class InsertDiscDialog : Window
     /// </summary>
     internal void UseFolder(string folder)
     {
-        if (DiscPrompting.Holds(_needed, folder, volumeLabel: null) is { } why)
+        if (DiscPrompting.Holds(_needed, folder, DiscIdentity.VolumeLabelOf(folder)) is { } why)
         {
             ShowProblem(why);
             return;

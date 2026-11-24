@@ -1,6 +1,7 @@
 using System.Windows;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Infrastructure.Burning;
+using LithicBackup.Infrastructure.Diagnostics;
 
 namespace LithicBackup.Services;
 
@@ -21,9 +22,10 @@ internal static class ModelessPrompt
     /// window when that is shown (never by a task window, which closing would
     /// close it with), else stands alone with a taskbar button of its own.
     /// <paramref name="whileOpen"/>, given the dialog and a token cancelled once
-    /// it is answered, runs meanwhile, and is waited for before this returns.
-    /// The run's own cancel (<paramref name="ct"/>) closes the dialog, whose
-    /// answer is then what closing it gives.
+    /// it is answered, runs meanwhile; the answer is not held up by it (a look
+    /// in a drive spinning up can take seconds), and its token's source lives
+    /// until it ends. The run's own cancel (<paramref name="ct"/>) closes the
+    /// dialog, whose answer is then what closing it gives.
     /// </summary>
     public static async Task<TAnswer> AskAsync<TDialog, TAnswer>(
         Func<Action<TAnswer>, TDialog> make, Func<TDialog, CancellationToken, Task>? whileOpen, CancellationToken ct)
@@ -43,7 +45,7 @@ internal static class ModelessPrompt
             dialog.Activate();
         });
 
-        using var open = new CancellationTokenSource();
+        var open = new CancellationTokenSource();
         var watching = whileOpen?.Invoke(dialog!, open.Token) ?? Task.CompletedTask;
         try
         {
@@ -53,7 +55,12 @@ internal static class ModelessPrompt
         finally
         {
             open.Cancel();
-            await watching;
+            _ = watching.ContinueWith(ended =>
+            {
+                open.Dispose();
+                if (ended.Exception is { } failed)
+                    CrashLogger.Log(failed, "GUI: a prompt's look while it was open");
+            }, TaskScheduler.Default);
         }
     }
 }
