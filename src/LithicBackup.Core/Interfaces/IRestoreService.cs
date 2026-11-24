@@ -53,6 +53,12 @@ public interface IRestoreService
     /// <c>E:\restored\docs\a.txt</c>; mapping <c>"D"</c> to <c>D:\</c> restores
     /// it to its original location.
     /// <para>
+    /// Of each path among <paramref name="files"/> one version is restored, the
+    /// newest given (highest version, then record): given every record of a
+    /// path, as <see cref="GetRestorableFilesAsync"/> gives them, the others
+    /// would race to be the one left at its name.
+    /// </para>
+    /// <para>
     /// Each file is restored from its copy on the disc its record names, read
     /// off a disc mounted (or a directory set's folder), the discs mounted first;
     /// a disc not mounted is asked for through <paramref name="requestDisc"/>

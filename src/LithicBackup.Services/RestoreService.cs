@@ -218,8 +218,17 @@ public class RestoreService : IRestoreService
         /// <summary>The set's other copies of its content, found once a copy has failed.</summary>
         public IReadOnlyList<FileRecord>? Others { get; set; }
 
-        /// <summary>The discs (their labels) whose copies of it could not be read, or were not right.</summary>
-        public HashSet<string> BadCopiesOn { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+        /// The discs (each its label, and whether it is a directory set's
+        /// folder) whose copies of it could not be read, or were not right.
+        /// </summary>
+        public HashSet<(string Label, bool Folder)> BadCopiesOn { get; } = [];
+
+        /// <summary>The discs a split copy of it was read off, its whole not right (which of them read it wrong is not to be told).</summary>
+        public string? BadSplitOn { get; set; }
+
+        /// <summary>Restored, but not dated as its source was: the destination could not hold the date.</summary>
+        public bool Undated { get; set; }
 
         public bool Done { get; set; }
 
@@ -236,11 +245,11 @@ public class RestoreService : IRestoreService
                 Failure = (message, discNotHad);
         }
 
-        /// <summary>Its copy on <paramref name="disc"/> (the disc's label) could not be read, or was not right.</summary>
-        public void CopyFailed(string disc, string message)
+        /// <summary>Its copy on <paramref name="disc"/> (the disc's first session) could not be read, or was not right.</summary>
+        public void CopyFailed(DiscRecord disc, string message)
         {
             Fail(message, discNotHad: false);
-            BadCopiesOn.Add(disc);
+            BadCopiesOn.Add((disc.Label, disc.MediaType == MediaType.Directory || LooksLikeDirectoryPath(disc.Label)));
         }
 
         /// <summary>Its destination failed, which ends its tries.</summary>
@@ -268,13 +277,13 @@ public class RestoreService : IRestoreService
         /// <summary>
         /// The paths on the disc of some of what is read off it (whole files', a
         /// file reference's content being elsewhere, and chunks'), at most
-        /// <see cref="DiscIdentity.Samples"/>: how a disc without an identity, or
+        /// <see cref="DiscIdentity.Samples"/> spread over them: how a disc without an identity, or
         /// a simulated disc's session, is told (<see cref="DiscIdentity.Holds"/>).
         /// </summary>
-        public IReadOnlyList<string> Samples =>
+        public IReadOnlyList<string> Samples => DiscIdentity.SpreadSample(
             Whole.Select(t => t.Copy.Record).Where(r => !r.IsFileRef).Select(r => r.DiscPath)
                 .Concat(Chunks.Select(c => c.Chunk.DiscFilename))
-                .Distinct(StringComparer.OrdinalIgnoreCase).Take(DiscIdentity.Samples).ToList();
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList());
     }
 
     /// <summary>
@@ -315,7 +324,7 @@ public class RestoreService : IRestoreService
         /// </summary>
         public async Task<IReadOnlyList<FileRecord>> CopiesOfAsync(int setId, string hash, ICatalogRepository catalog)
         {
-            var key = (setId, hash.ToLowerInvariant());
+            var key = (setId, hash);
             if (!_copies.TryGetValue(key, out var copies))
                 _copies[key] = copies = await catalog.GetActiveCopiesByHashAsync(setId, hash, Ct);
             return copies;
@@ -365,20 +374,37 @@ public class RestoreService : IRestoreService
     }
 
     /// <summary>
-    /// The warnings of the files restored from another copy, their own having
-    /// been unreadable or not what was backed up: one for each disc whose copies
-    /// failed, a disc that may be going bad, to be tested.
+    /// The warnings of the files restored: those restored from another copy,
+    /// their own having been unreadable or not what was backed up, one line for
+    /// each disc whose copies failed (a disc that may be going bad, to be tested,
+    /// or a directory set's folder, to be verified) and for each set of discs a
+    /// split copy's chunks came off; and those not dated as their sources were.
     /// </summary>
-    private static IEnumerable<string> DescribeMadeUp(IEnumerable<Target> restored) =>
-        restored.SelectMany(t => t.BadCopiesOn.Select(disc => (Disc: disc, Target: t)))
-            .GroupBy(bad => bad.Disc, StringComparer.OrdinalIgnoreCase)
-            .Select(bad =>
-            {
-                int count = bad.Select(b => b.Target).Distinct().Count();
-                return $"{count:N0} file{(count == 1 ? "'s copy" : "s' copies")} on '{bad.Key}' could not be read, or "
-                    + $"{(count == 1 ? "was" : "were")} not what was backed up, and {(count == 1 ? "it was" : "they were")} "
-                    + "restored from other copies: test that disc (Test Disc).";
-            });
+    private static IEnumerable<string> DescribeMadeUp(IEnumerable<Target> restored)
+    {
+        var done = restored.ToList();
+        static string Were(int count) => count == 1 ? "was" : "were";
+        foreach (var bad in done.SelectMany(t => t.BadCopiesOn.Select(on => (On: on, Target: t))).GroupBy(b => b.On))
+        {
+            int count = bad.Select(b => b.Target).Distinct().Count();
+            yield return $"{count:N0} file{(count == 1 ? "'s copy" : "s' copies")} on '{bad.Key.Label}' could not be read, "
+                + $"or {Were(count)} not what was backed up, and {(count == 1 ? "it was" : "they were")} restored from "
+                + (bad.Key.Folder ? "other copies: check that backup folder (Verify integrity)."
+                    : "other copies: test that disc (Test Disc).");
+        }
+        foreach (var bad in done.Where(t => t.BadSplitOn is not null).GroupBy(t => t.BadSplitOn!))
+        {
+            int count = bad.Count();
+            yield return $"{count:N0} split file{(count == 1 ? ", its" : "s, their")} chunks on {bad.Key}, {Were(count)} "
+                + $"not what was backed up, and {(count == 1 ? "it was" : "they were")} restored from other copies: "
+                + "test those discs (Test Disc).";
+        }
+        int undated = done.Count(t => t.Undated);
+        if (undated > 0)
+            yield return $"{undated:N0} file{(undated == 1 ? "" : "s")} could not be dated as {(undated == 1 ? "its source was" : "their sources were")}: "
+                + "the destination cannot hold the date recorded, and the next backup will take "
+                + $"{(undated == 1 ? "it" : "them")} for changed.";
+    }
 
     /// <summary>Restore <paramref name="target"/>, an empty file, which needs no disc.</summary>
     private static async Task RestoreEmptyAsync(Target target, RestoreRun run)
@@ -387,7 +413,7 @@ public class RestoreService : IRestoreService
         run.Report(target.Record.SourcePath);
         try
         {
-            await RestoredFiles.RestoreVerifiedAsync(target.DestPath, target.Record.Hash ?? "",
+            target.Undated = !await RestoredFiles.RestoreVerifiedAsync(target.DestPath, target.Record.Hash ?? "",
                 target.Record.SourceLastWriteUtc, temp => RestoredFiles.WriteHashingAsync(temp, [], run.Ct), run.Ct);
             run.Restored(target);
         }
@@ -490,7 +516,7 @@ public class RestoreService : IRestoreService
                 try
                 {
                     // Written at offsets, in any order: hashed once whole.
-                    await RestoredFiles.MoveIntoPlaceIfRightAsync(temp, target.DestPath,
+                    target.Undated = !await RestoredFiles.MoveIntoPlaceIfRightAsync(temp, target.DestPath,
                         target.Record.Hash ?? "", null, target.Record.SourceLastWriteUtc, run.Ct);
                     run.Restored(target);
                 }
@@ -500,9 +526,9 @@ public class RestoreService : IRestoreService
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    // Which of its chunks' discs read it wrong is not to be told.
-                    target.CopyFailed(chunkDiscs.TryGetValue(target, out var read)
-                        ? string.Join(", ", read) : target.Copy.Disc.Label, ex.Message);
+                    target.Fail(ex.Message, discNotHad: false);
+                    target.BadSplitOn = string.Join(", ",
+                        (chunkDiscs.TryGetValue(target, out var read) ? read : [target.Copy.Disc.Label]).Select(l => $"'{l}'"));
                 }
             }
         }
@@ -547,7 +573,7 @@ public class RestoreService : IRestoreService
 
         async Task ReadDiscAsync(DiscWork disc, string root)
         {
-            await RestoreFromAsync(disc.Whole, disc.First.Label, root, run);
+            await RestoreFromAsync(disc.Whole, disc.First, root, run);
             foreach (var (target, chunk) in disc.Chunks)
             {
                 run.Ct.ThrowIfCancellationRequested();
@@ -597,7 +623,7 @@ public class RestoreService : IRestoreService
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    target.CopyFailed(disc.First.Label, $"chunk {chunk.Sequence} on '{disc.First.Label}' cannot be read: {ex.Message}");
+                    target.CopyFailed(disc.First, $"chunk {chunk.Sequence} on '{disc.First.Label}' cannot be read: {ex.Message}");
                     GiveUp(target);
                 }
             }
@@ -650,7 +676,9 @@ public class RestoreService : IRestoreService
             return (null, why);
         }
 
-        string? problem = refused;
+        // What was wrong with what was given; what the drives hold, the
+        // requester sees for itself (the app's prompt looks, and says).
+        string? problem = null;
         (string Root, string? Identity, string? VolumeLabel)? lastWrong = null;
         while (true)
         {
@@ -664,18 +692,19 @@ public class RestoreService : IRestoreService
             }
             bool readable = Directory.Exists(answer);
             string? volumeLabel = readable ? DiscIdentity.VolumeLabelOf(answer) : null;
+            string? identity = null;
             string? wrong = readable
-                ? DiscIdentity.Holds(disc.PhysicalDiscId, label, samples, answer, volumeLabel)
+                ? DiscIdentity.Holds(disc.PhysicalDiscId, label, samples, answer, volumeLabel, out identity)
                 : $"{answer} cannot be read.";
             if (wrong is null)
             {
                 run.Given[key] = answer;
                 return (answer, null);
             }
-            var answered = (answer, readable ? DiscIdentity.ReadAt(answer)?.Disc : null, volumeLabel);
-            if (lastWrong is { } last && string.Equals(last.Root, answered.answer, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(last.Identity, answered.Item2, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(last.VolumeLabel, answered.volumeLabel, StringComparison.OrdinalIgnoreCase))
+            (string Root, string? Identity, string? VolumeLabel) answered = (answer, identity, volumeLabel);
+            if (lastWrong is { } last && string.Equals(last.Root, answered.Root, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(last.Identity, answered.Identity, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(last.VolumeLabel, answered.VolumeLabel, StringComparison.OrdinalIgnoreCase))
             {
                 why = wrong;
                 break;
@@ -689,9 +718,9 @@ public class RestoreService : IRestoreService
 
     /// <summary>
     /// Restore each of <paramref name="targets"/>, whole-file copies, from its
-    /// copy, on the disc labelled <paramref name="disc"/> at <paramref name="root"/>.
+    /// copy, on the disc <paramref name="disc"/> (its first session) at <paramref name="root"/>.
     /// </summary>
-    private async Task RestoreFromAsync(IEnumerable<Target> targets, string disc, string root, RestoreRun run)
+    private async Task RestoreFromAsync(IEnumerable<Target> targets, DiscRecord disc, string root, RestoreRun run)
     {
         foreach (var target in targets)
         {
@@ -703,7 +732,7 @@ public class RestoreService : IRestoreService
             {
                 // A .fileref stores no bytes: its content is a plain copy
                 // elsewhere in the tree, found through the catalog by hash.
-                await RestoredFiles.RestoreVerifiedAsync(target.DestPath, target.Record.Hash ?? "",
+                target.Undated = !await RestoredFiles.RestoreVerifiedAsync(target.DestPath, target.Record.Hash ?? "",
                     target.Record.SourceLastWriteUtc, temp =>
                         copy.IsZipped ? UnzipFileAsync(Path.Combine(root, copy.DiscPath), temp, run.Ct)
                         : copy.IsFileRef ? RestoreFileRefAsync(setId, copy.Hash!, root, temp, run.Ct)
@@ -782,9 +811,11 @@ public class RestoreService : IRestoreService
                 $"The disc is not readable at '{discRoot}'. Insert the disc and try again.");
         // Tested against this disc's records, another disc would fail every file,
         // and be offered a re-burn it does not need.
-        if (DiscIdentity.RefusedByIdentity(disc.PhysicalDiscId, disc.Label, discRoot,
+        // Named as it is asked for: by the label written on it, its first session's.
+        string carried = disc.FirstSessionAmong(await _catalog.GetDiscsForBackupSetAsync(disc.BackupSetId, ct)).Label;
+        if (DiscIdentity.RefusedByIdentity(disc.PhysicalDiscId, carried, discRoot,
                 isDrive: DiscIdentity.VolumeLabelOf(discRoot) is not null) is { } why)
-            throw new WrongDiscException(disc.Label, why);
+            throw new WrongDiscException(carried, why);
 
         string blockStore = Path.Combine(discRoot, "_blocks");
 
@@ -1159,11 +1190,9 @@ public class RestoreService : IRestoreService
         string? refused = null;
         foreach (var (root, volumeLabel) in DiscIdentity.MountedDiscs())
         {
-            if (DiscIdentity.Holds(disc.PhysicalDiscId, label, samples, root, volumeLabel) is not { } why)
+            if (DiscIdentity.Holds(disc.PhysicalDiscId, label, samples, root, volumeLabel, out var identity) is not { } why)
                 return (root, null);
-            if (refused is null && (DiscVolumeName.Names(volumeLabel, label)
-                    || disc.PhysicalDiscId is { Length: > 0 } id
-                    && string.Equals(DiscIdentity.ReadAt(root)?.Disc, id, StringComparison.OrdinalIgnoreCase)))
+            if (refused is null && DiscIdentity.CouldBeTakenFor(disc.PhysicalDiscId, label, identity, volumeLabel))
                 refused = why;
         }
         return (null, refused);

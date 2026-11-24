@@ -43,16 +43,17 @@ internal static class RestoredFiles
     /// beside <paramref name="destPath"/> (it is given its path, and returns the
     /// hash of what it wrote), check it against <paramref name="hash"/>, and only
     /// then put it at <paramref name="destPath"/>, last written at
-    /// <paramref name="lastWriteUtc"/> (see <see cref="MoveIntoPlaceIfRightAsync"/>).
+    /// <paramref name="lastWriteUtc"/> (see <see cref="MoveIntoPlaceIfRightAsync"/>);
+    /// whether it could be dated so.
     /// </summary>
-    public static async Task RestoreVerifiedAsync(
+    public static async Task<bool> RestoreVerifiedAsync(
         string destPath, string hash, DateTime? lastWriteUtc, Func<string, Task<string>> write, CancellationToken ct)
     {
         string temp = PrepareDestination(destPath);
         try
         {
             string written = await write(temp);
-            await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, lastWriteUtc, ct);
+            return await MoveIntoPlaceIfRightAsync(temp, destPath, hash, written, lastWriteUtc, ct);
         }
         finally
         {
@@ -100,7 +101,10 @@ internal static class RestoredFiles
     /// <paramref name="writtenHash"/>, the hash taken as it was written, or, if
     /// null, read back. It is dated <paramref name="lastWriteUtc"/>, its source's
     /// last write (when known): a file restored where it was is then the file
-    /// backed up, not one changed since, to the next backup. A file already there
+    /// backed up, not one changed since, to the next backup. A date the
+    /// destination cannot hold (before 1601; before 1980 on FAT) is no reason to
+    /// lose content checked whole: the file goes in place undated, and this
+    /// returns false (true when dated, or there is no date). A file already there
     /// is replaced in place (<see cref="File.Replace(string, string, string?, bool)"/>),
     /// keeping its creation time, its security and its other streams; read-only
     /// (as files earlier builds restored off a disc are), it is made writable
@@ -109,7 +113,7 @@ internal static class RestoredFiles
     /// what was read is kept beside it as name.lithic-damaged, for what can be
     /// saved of it, a name the restore's own: restoring the file removes it.
     /// </summary>
-    public static async Task MoveIntoPlaceIfRightAsync(
+    public static async Task<bool> MoveIntoPlaceIfRightAsync(
         string temp, string destPath, string hash, string? writtenHash, DateTime? lastWriteUtc, CancellationToken ct)
     {
         if (hash.Length > 0 && writtenHash is null)
@@ -129,10 +133,21 @@ internal static class RestoredFiles
             throw new IOException("its copy is not the content backed up (its hash differs)"
                 + KeepDamaged(temp, destPath) + "; the file at the destination is left as it was.");
         }
+        bool dated = true;
+        if (lastWriteUtc is { } written && written != default)
+        {
+            try
+            {
+                File.SetLastWriteTimeUtc(temp, written);
+            }
+            catch (Exception ex) when (AtDestination(ex))
+            {
+                // A destination gone, not the date, fails in putting it in place.
+                dated = false;
+            }
+        }
         try
         {
-            if (lastWriteUtc is { } written && written != default)
-                File.SetLastWriteTimeUtc(temp, written);
             if (File.Exists(destPath))
             {
                 var attributes = File.GetAttributes(destPath);
@@ -151,6 +166,7 @@ internal static class RestoredFiles
         }
         // An earlier restore's damaged copy has no more use.
         ClearTemporary(destPath + DamagedSuffix);
+        return dated;
     }
 
     /// <summary>

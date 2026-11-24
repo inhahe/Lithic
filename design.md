@@ -2653,14 +2653,15 @@ are the set's to append to; but beside the set it came from, or beside a set
 that cannot be read (which may be it), the set takes a new identity, the discs
 staying the other's. That check runs once the import is committed, so nothing
 in it undoes the import. What reads a disc checks it is the one it wants
-(`DiscIdentity.MayBe`: its identity names the record's disc, or there is none to
-go by): every set's discs are numbered from Disc-001, so a label is not enough,
-and the same path on another disc holds other content. The in-app restore
-finds a mounted disc by its identity first, then by label (`FindDiscRoot`), and
-restores nothing from one that names another disc, saying so; Test Disc
-(`VerifyDiscAsync`) refuses one (`WrongDiscException`), so it reports no files
-missing and offers no re-burn for a disc that was never this one, and its drive
-is picked by the identity first. The restores put a file at its name one
+(`DiscIdentity.RefusedByIdentity`: an identity naming another disc refuses it,
+and so does a drive without one when the record's disc carries one; one that
+cannot be read refuses nothing): every set's discs are numbered from Disc-001,
+so a label is not enough, and the same path on another disc holds other
+content. The in-app restore holds a disc to that and more (`DiscIdentity.Holds`,
+below), and restores nothing from one that is not it, saying so; Test Disc
+(`VerifyDiscAsync`) refuses one (`WrongDiscException`, naming the disc by the
+label written on it), so it reports no files missing and offers no re-burn for
+a disc that was never this one, and its drive is picked by the identity first. The restores put a file at its name one
 way (`RestoredFiles`, the catalog's restore and the catalog-free one alike):
 written to `name.lithic-part` (a unique short name for a name too long for
 that; a stale one, read-only as a copy off a disc is, cleared first), hashed as
@@ -2706,10 +2707,12 @@ tells a drive's from a folder): its identity must not refuse it
 (`DiscIdentity.RefusedByIdentity`, Test Disc's rule too: an identity file
 naming another disc does; a drive without one does when the disc carries one;
 a folder need not, copied without it; one that cannot be read refuses
-nothing); some of a sample of the paths read off it (`DiscIdentity.Samples`)
-must be there, one gone failing alone, none there being another session's
-folder or a copy of something else; with neither identity nor paths, a
-drive's volume name (`DiscVolumeName.Names`). A disc given that is not it, or
+nothing); of a sample of the paths read off it, spread over them
+(`DiscIdentity.SpreadSample`), its identity naming the disc, some must be
+there (one gone fails alone; none there is another session's folder), and
+with no identity to say, at least half (one path another disc happens to
+share does not make it this one); with neither identity nor paths, a drive's
+volume name (`DiscVolumeName.Names`). A disc given that is not it, or
 cannot be read, is asked for again, saying why (the same disc given twice,
 and it is given up; another put in the same drive is another answer). A disc
 skipped, or not to be found, is not looked for again in that restore. A
@@ -2722,20 +2725,29 @@ hash its own version's at its path, the newest first, until it is restored or
 has none. A destination that fails ends its tries, no other copy faring
 better: everything done there (its folder made, a stale temporary file
 cleared, each write, flush and close through `DestinationStream`, the read
-back of a split file, the file dated and put in place) fails, refused, full,
-gone, or a name or date it cannot take (`RestoredFiles.AtDestination`), as a
-`RestoreDestinationException`. The errors are one line per disc not had, with
+back of a split file, the file put in place) fails, refused, full, gone, or a
+name it cannot take (`RestoredFiles.AtDestination`), as a
+`RestoreDestinationException`. A file is dated as its source was if the
+destination can hold the date (not before 1601, nor before 1980 on FAT): one
+it cannot is no reason to lose content checked whole, and the file goes in
+place undated, which is said. The errors are one line per disc not had, with
 the files it kept back, and one per file whose copies were found but not
 right; the warnings (`RestoreResult.Warnings`), one line per disc whose copies
-were unreadable or wrong for files restored from other copies, a disc to be
-tested. The app asks with `DiscInsertPrompt`: an `InsertDiscDialog`, shown as
+were unreadable or wrong for files restored from other copies (a disc to be
+tested, or a directory set's folder to be verified), one per set of discs a
+split copy's chunks came off whose whole was wrong, and one for the files not
+dated. The app asks with `DiscInsertPrompt`: an `InsertDiscDialog`, shown as
 the blank-disc one is (`ModelessPrompt`, which both use, the answer not held
 up by a look still going), that meanwhile looks for the disc every second or
 so in the optical drives (`DiscIdentity.MountedDiscs`), saying why a disc in
-one is not it, and, with the simulated burner, on its shelf, whose sessions
-are folders of their own; it continues as soon as the disc is found, or takes
-a folder given (refusing one that is not it), Skip goes on without the disc,
-the window closed too, and Stop stops the restore.
+one that could be taken for it (its label's, or naming it:
+`DiscIdentity.CouldBeTakenFor`) is not it, and, with the simulated burner, on
+its shelf, whose sessions are folders of their own. What the restore found
+wrong with what was given (`DiscNeeded.Problem`, about answers only: the
+drives are the prompt's to look in) is said until a look has news; a look
+that fails says nothing new. It continues as soon as the disc is found, or
+takes a folder given (refusing one that is not it), Skip goes on without the
+disc, the window closed too, and Stop stops the restore.
 `tools\disc_prompt_test` drives it. A run stages in a folder
 named by the set's identity and the disc number.
 

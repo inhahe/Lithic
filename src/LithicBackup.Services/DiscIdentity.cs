@@ -51,17 +51,30 @@ public static class DiscIdentity
         return null;
     }
 
-    /// <summary>Whether <paramref name="root"/> has an identity file, read or not; true when that cannot be told.</summary>
+    /// <summary>
+    /// Whether <paramref name="root"/> has an identity file, read or not: false
+    /// only when neither name is there; true when that cannot be told (a disc
+    /// whose directory cannot be read is not thereby without one).
+    /// </summary>
     private static bool HasIdentityFile(string root)
     {
-        try
+        foreach (string name in new[] { FileName, ShortFileName })
         {
-            return File.Exists(Path.Combine(root, FileName)) || File.Exists(Path.Combine(root, ShortFileName));
+            try
+            {
+                File.GetAttributes(Path.Combine(root, name));
+                return true;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                                           or NotSupportedException)
+            {
+                return true;
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return true;
-        }
+        return false;
     }
 
     /// <summary>
@@ -76,10 +89,14 @@ public static class DiscIdentity
     /// there that cannot be read says nothing (a disc going bad is still the
     /// disc, to be read or tested).
     /// </summary>
-    public static string? RefusedByIdentity(string? physicalDiscId, string label, string root, bool isDrive)
+    public static string? RefusedByIdentity(string? physicalDiscId, string label, string root, bool isDrive) =>
+        RefusedBy(ReadAt(root)?.Disc, physicalDiscId, label, root, isDrive);
+
+    /// <summary><see cref="RefusedByIdentity"/>, <paramref name="identity"/> being the disc the identity file at <paramref name="root"/> names, read (null for none read).</summary>
+    private static string? RefusedBy(string? identity, string? physicalDiscId, string label, string root, bool isDrive)
     {
-        if (ReadAt(root) is { } named)
-            return string.Equals(named.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase)
+        if (identity is not null)
+            return string.Equals(identity, physicalDiscId, StringComparison.OrdinalIgnoreCase)
                 ? null
                 : $"{root} holds another disc, not {label} (every set's discs are numbered from Disc-001).";
         return isDrive && physicalDiscId is { Length: > 0 } && !HasIdentityFile(root)
@@ -87,8 +104,19 @@ public static class DiscIdentity
             : null;
     }
 
-    /// <summary>The most of a disc's files <see cref="Holds"/> looks for.</summary>
+    /// <summary>The most of a disc's paths a restore looks for (<see cref="Holds"/>), spread over them.</summary>
     public const int Samples = 16;
+
+    /// <summary>
+    /// <see cref="Samples"/> of <paramref name="paths"/> (a disc's, in the
+    /// restore's order), spread over them evenly: all of them when there are no
+    /// more. A copy of part of the disc, a subtree of it, is then found in the
+    /// share of them it holds.
+    /// </summary>
+    public static IReadOnlyList<string> SpreadSample(IReadOnlyList<string> paths) =>
+        paths.Count <= Samples
+            ? paths
+            : Enumerable.Range(0, Samples).Select(i => paths[(int)((long)i * paths.Count / Samples)]).ToList();
 
     /// <summary>
     /// Null if the disc, or folder, at <paramref name="root"/> holds what a
@@ -96,27 +124,52 @@ public static class DiscIdentity
     /// labelled <paramref name="label"/> (the one the disc carries: a
     /// multisession disc's first session's), else why not: its identity does
     /// not refuse it (<see cref="RefusedByIdentity"/>; a drive is one with
-    /// <paramref name="volumeLabel"/> given), and some of
-    /// <paramref name="samples"/>, paths the restore reads off it (the first
-    /// <see cref="Samples"/>), are there; one missing alone fails alone, but a
-    /// folder with none of them is a copy of another session, as a simulated
-    /// disc's later sessions are folders of their own. With no identity there
-    /// and no paths to look for, a drive's volume label must name the label
-    /// (<see cref="DiscVolumeName.Names"/>); a folder is taken for it.
+    /// <paramref name="volumeLabel"/> given), and enough of
+    /// <paramref name="samples"/> (<see cref="SpreadSample"/> of the paths the
+    /// restore reads off it) are there. Its identity naming the disc, some of
+    /// them: one gone fails alone, and a folder with none of them is a copy of
+    /// another session, as a simulated disc's later sessions are folders of
+    /// their own. With no identity to say, at least half: one path another
+    /// disc happens to share does not make it this one. With neither identity
+    /// nor paths, a drive's volume label must name the label
+    /// (<see cref="DiscVolumeName.Names"/>); a folder is taken for it. Its
+    /// <paramref name="identity"/>, the disc the identity file there names
+    /// (null for none read), is read once, and given back.
     /// </summary>
-    public static string? Holds(
-        string? physicalDiscId, string label, IReadOnlyList<string> samples, string root, string? volumeLabel)
+    public static string? Holds(string? physicalDiscId, string label, IReadOnlyList<string> samples, string root,
+        string? volumeLabel, out string? identity)
     {
-        if (RefusedByIdentity(physicalDiscId, label, root, isDrive: volumeLabel is not null) is { } refused)
+        identity = ReadAt(root)?.Disc;
+        if (RefusedBy(identity, physicalDiscId, label, root, isDrive: volumeLabel is not null) is { } refused)
             return refused;
         if (samples.Count > 0)
-            return samples.Take(Samples).Any(path => File.Exists(Path.Combine(root, path)))
-                ? null
-                : $"{root} does not hold {label}'s files: there is no {samples[0]} in it.";
-        return volumeLabel is null || ReadAt(root) is not null || DiscVolumeName.Names(volumeLabel, label)
+        {
+            int there = samples.Count(path => File.Exists(Path.Combine(root, path)));
+            bool enough = identity is not null ? there > 0 : there * 2 >= samples.Count;
+            return enough ? null
+                : there == 0 ? $"{root} does not hold {label}'s files: there is no {samples[0]} in it."
+                : $"{root} does not hold {label}'s files: only {there} of the {samples.Count} looked for are in it.";
+        }
+        return volumeLabel is null || identity is not null || DiscVolumeName.Names(volumeLabel, label)
             ? null
             : $"{root} is not {label}.";
     }
+
+    /// <summary><see cref="Holds(string?, string, IReadOnlyList{string}, string, string?, out string?)"/>, its identity not wanted.</summary>
+    public static string? Holds(
+        string? physicalDiscId, string label, IReadOnlyList<string> samples, string root, string? volumeLabel) =>
+        Holds(physicalDiscId, label, samples, root, volumeLabel, out _);
+
+    /// <summary>
+    /// Whether a disc in a drive, refused (<see cref="Holds"/>), could be taken
+    /// for the one asked for, so why it is not is worth saying: its
+    /// <paramref name="volumeLabel"/> names <paramref name="label"/>, or its
+    /// <paramref name="identity"/> names the disc <paramref name="physicalDiscId"/>
+    /// names. Another disc of any other kind in a drive is not.
+    /// </summary>
+    public static bool CouldBeTakenFor(string? physicalDiscId, string label, string? identity, string? volumeLabel) =>
+        DiscVolumeName.Names(volumeLabel, label)
+        || physicalDiscId is { Length: > 0 } && string.Equals(identity, physicalDiscId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The volume label of the optical drive <paramref name="root"/> is the root

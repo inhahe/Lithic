@@ -2400,12 +2400,15 @@ await runner.Run("an-in-app-restore-takes-another-copy-of-a-file", async ws =>
               && stuck.Errors[0].Contains("lithic-part", StringComparison.Ordinal),
         $"its stale part file not to be cleared, no other copy is tried (asked {string.Join(", ", askedStuck)}; {string.Join("; ", stuck.Errors)})");
 
-    // Recorded as last written before any date a file can carry: every copy
-    // would fail at that, so no other is tried.
+    // Recorded as last written before any date a file can carry: a restores
+    // all the same, from the copy asked for first, undated, and says so.
     ExecuteOnSet(ws, "UPDATE Files SET SourceLastWriteUtc = '1500-01-01T00:00:00.0000000Z' WHERE SourcePath LIKE '%a.bin';");
-    var (undatable, askedUndatable) = await RestoreTo(Path.Combine(ws.Dir, "undatable"), skipNine: false);
-    ws.Assert(undatable.Errors.Count == 1 && string.Join(", ", askedUndatable) == "Disc-009",
-        $"not to be dated, no other copy is tried (asked {string.Join(", ", askedUndatable)}; {string.Join("; ", undatable.Errors)})");
+    string undatableAt = Path.Combine(ws.Dir, "undatable");
+    var (undatable, askedUndatable) = await RestoreTo(undatableAt, skipNine: false);
+    ws.Assert(undatable.Errors.Count == 0 && string.Join(", ", askedUndatable) == "Disc-009"
+              && SameBytes(Path.Combine(undatableAt, a[0][3..]), File.ReadAllBytes(a[0]))
+              && undatable.Warnings.Count == 1 && undatable.Warnings[0].Contains("could not be dated", StringComparison.Ordinal),
+        $"not to be dated, a restores, and it says so (asked {string.Join(", ", askedUndatable)}; {string.Join("; ", undatable.Errors)} | {string.Join("; ", undatable.Warnings)})");
 });
 
 await runner.Run("an-in-app-restore-reads-a-disc-a-file-is-gone-from", async ws =>
@@ -2432,6 +2435,39 @@ await runner.Run("an-in-app-restore-reads-a-disc-a-file-is-gone-from", async ws 
     ws.Assert(SameBytes(Path.Combine(output, srcs[1][3..]), File.ReadAllBytes(srcs[1])) && asked.Count == 1
               && result.Errors.Count == 1 && result.Errors[0].Contains("a.bin", StringComparison.Ordinal),
         $"b restores off the disc, a alone fails (asked {asked.Count}; {string.Join("; ", result.Errors)})");
+});
+
+await runner.Run("an-in-app-restore-takes-a-copy-of-part-of-a-disc", async ws =>
+{
+    // 40 files on Disc-001; given for it a folder its second half was copied
+    // to, without the disc's identity file: looked for over the whole disc,
+    // half of what is looked for is there, so it is taken; the files there
+    // restore, the others fail.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(Enumerable.Range(1, 40).Select(n => ($"pc/f{n:D2}.bin", 2_000)).ToArray());
+    await ws.Backup(srcs, burner: burner, capacityBytes: 4_700_000);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string half = Path.Combine(ws.Dir, "second half");
+    foreach (string src in srcs.Skip(20))
+    {
+        string onDisc = Directory.GetFiles(disc, Path.GetFileName(src), SearchOption.AllDirectories).Single();
+        string copy = Path.Combine(half, Path.GetRelativePath(disc, onDisc));
+        Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+        File.Copy(onDisc, copy);
+    }
+    var asked = new List<DiscNeeded>();
+    var restore = new RestoreService(ws.Catalog);
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [srcs[0][..1].ToUpperInvariant()] = output },
+        requestDisc: (needed, _) =>
+        {
+            asked.Add(needed);
+            return Task.FromResult<string?>(asked.Count == 1 ? half : null);
+        });
+    ws.Assert(asked.Count == 1 && srcs.Skip(20).All(s => SameBytes(Path.Combine(output, s[3..]), File.ReadAllBytes(s)))
+              && !srcs.Take(20).Any(s => File.Exists(Path.Combine(output, s[3..]))) && result.Errors.Count == 20,
+        $"the copy taken, its half restores (asked {asked.Count}; {result.FilesRestored} restored; {string.Join(" | ", asked.Select(n => n.Problem ?? "-"))})");
 });
 
 await runner.Run("an-in-app-restore-looks-up-the-copies-of-one-content-once", async ws =>
@@ -2597,9 +2633,9 @@ await runner.Run("an-in-app-restore-makes-empty-files-without-their-disc", async
         $"e and f alone ask for no disc (asked {asked.Count}; {string.Join("; ", result.Errors)})");
 
     // f recorded without a hash (as a seed without hashing records it) is
-    // made all the same. e, dated before any date a file can carry, is not,
-    // and says so, the restore going on. Each is reported as the file at hand.
-    // A restore cancelled before it starts makes none.
+    // made all the same. e, dated before any date a file can carry, is made
+    // undated, which is said. Each is reported as the file at hand. A restore
+    // cancelled before it starts makes none.
     ExecuteOnSet(ws, "UPDATE Files SET Hash = '' WHERE SourcePath LIKE '%f.txt'; "
         + "UPDATE Files SET SourceLastWriteUtc = '1500-01-01T00:00:00.0000000Z' WHERE SourcePath LIKE '%e.txt';");
     var emptyOnes = await restore.MaterializeSelectionAsync(ws.BackupSetId, [], srcs.Take(2).ToList());
@@ -2607,9 +2643,10 @@ await runner.Run("an-in-app-restore-makes-empty-files-without-their-disc", async
     asked.Clear();
     result = await restore.RestoreAsync(emptyOnes, dests("odd"), new Recorded<RestoreProgress>(p => reported.Add(p.CurrentFile)),
         requestDisc: skip);
-    ws.Assert(File.Exists(Made("odd", srcs[1])) && !File.Exists(Made("odd", srcs[0])) && asked.Count == 0
-              && result.Errors.Count == 1 && result.Errors[0].Contains("e.txt", StringComparison.Ordinal),
-        $"f, without a hash, is made; e, not to be dated, is not, and says so (asked {asked.Count}; {string.Join("; ", result.Errors)})");
+    ws.Assert(File.Exists(Made("odd", srcs[1])) && File.Exists(Made("odd", srcs[0])) && asked.Count == 0
+              && result.Errors.Count == 0 && result.Warnings.SequenceEqual(result.Warnings.Where(w => w.StartsWith("1 file could not be dated", StringComparison.Ordinal)))
+              && result.Warnings.Count == 1,
+        $"f, without a hash, is made; e, not to be dated, is made undated, which is said (asked {asked.Count}; {string.Join("; ", result.Errors)} | {string.Join("; ", result.Warnings)})");
     ws.Assert(srcs.Take(2).All(reported.Contains), $"each is reported as the file at hand ({string.Join(", ", reported)})");
     using var cancelled = new CancellationTokenSource();
     cancelled.Cancel();
@@ -2788,6 +2825,16 @@ await runner.Run("an-in-app-restore-asks-for-a-multisession-disc-once-by-its-fir
               && sessions.Select(d => d.PhysicalDiscId).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1
               && sessions[0].PhysicalDiscId is { Length: > 0 },
         $"set-up: three sessions of one disc ({string.Join(", ", sessions.Select(d => $"{d.Label} {d.PhysicalDiscId}"))})");
+    // Test Disc, given another disc for the third session, names the disc as
+    // it is written on it: Disc-001.
+    string another = Path.Combine(ws.Dir, "another disc");
+    Directory.CreateDirectory(another);
+    File.WriteAllText(Path.Combine(another, "LithicBackup-Disc.id"), "LithicBackup disc\nset x\ndisc bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n");
+    var refused = await ws.ExpectThrow(async () => (object)await new RestoreService(ws.Catalog).VerifyDiscAsync(sessions[2].Id, another));
+    ws.Assert(refused is WrongDiscException && refused.Message.Contains("'Disc-001'", StringComparison.Ordinal)
+              && !refused.Message.Contains("Disc-003", StringComparison.Ordinal),
+        $"Test Disc refuses another disc, naming the disc Disc-001 ({refused?.Message})");
+
     // The disc as a drive shows it, its sessions' files together.
     string mounted = Path.Combine(ws.Dir, "the disc");
     for (int n = 1; n <= 3; n++)

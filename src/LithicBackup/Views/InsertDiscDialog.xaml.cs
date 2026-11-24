@@ -28,7 +28,10 @@ public partial class InsertDiscDialog : Window
             + $"file{(needed.Files == 1 ? " is" : "s are")} on it.";
         StatusText.Text = looking;
         if (needed.Problem is { } problem)
+        {
             ShowProblem(problem);
+            _givenProblem = true;
+        }
         Closed += (_, _) => Answer(null, stop: false);
     }
 
@@ -46,24 +49,25 @@ public partial class InsertDiscDialog : Window
 
     /// <summary>
     /// Take <paramref name="folder"/>, given as the disc's: answered with, unless
-    /// it is plainly another disc's (its identity names another), or holds no
-    /// identity and not the file the restore reads off the disc, which is said.
+    /// it does not hold it (<see cref="DiscPrompting.Holds"/>: another disc's,
+    /// or not enough of the paths the restore reads off it), which is said.
     /// </summary>
     internal void UseFolder(string folder)
     {
         if (DiscPrompting.Holds(_needed, folder, DiscIdentity.VolumeLabelOf(folder)) is { } why)
         {
             ShowProblem(why);
-            _folderProblem = true;
+            _givenProblem = true;
             return;
         }
         Answer(folder, stop: false);
         Close();
     }
 
-    // Whether the problem said is a folder's, given: kept until a look has
-    // something to say of the drives.
-    private bool _folderProblem;
+    // Whether the problem said is with what was given (a folder, or an answer
+    // the restore found wrong): kept until a look has something to say of the
+    // drives.
+    private bool _givenProblem;
 
     /// <summary>
     /// What the latest look in the drives saw: why the disc in one is not the
@@ -77,9 +81,9 @@ public partial class InsertDiscDialog : Window
         if (refused is not null)
         {
             ShowProblem(refused);
-            _folderProblem = false;
+            _givenProblem = false;
         }
-        else if (!_folderProblem)
+        else if (!_givenProblem)
         {
             ProblemText.Text = "";
             ProblemText.Visibility = Visibility.Collapsed;

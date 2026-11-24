@@ -77,6 +77,8 @@ internal static class Program
 
     const string File1 = @"C\docs\f.txt";
     const string File2 = @"C\docs\g.txt";
+    const string File3 = @"C\docs\h.txt";
+    const string File4 = @"C\docs\i.txt";
 
     /// <summary>A simulated burner whose shelf is its own folder under <paramref name="root"/>.</summary>
     static SimulatedDiscBurner Burner(string root, string name) =>
@@ -155,6 +157,14 @@ internal static class Program
                       && DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", copied, isDrive: true) is not null
                       && DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", copied, isDrive: false) is null,
                     "an identity file that cannot be read refuses no disc (one going bad is still the disc); none on a drive does");
+            Check(DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", Path.Combine(root, "a|name"), isDrive: true) is null,
+                "a drive whose root cannot be looked in is not taken to have no identity file");
+            var four = needed with { PhysicalDiscId = null, Samples = [File1, File2, File3, File4] };
+            string oneOfFour = Disc(null, 0, null, Path.Combine(root, "one of four"), File1);
+            string twoOfFour = Disc(null, 0, null, Path.Combine(root, "two of four"), File1, File3);
+            Check(DiscPrompting.Holds(four, oneOfFour, volumeLabel: null)?.Contains("only 1 of the 4") == true
+                  && DiscPrompting.Holds(four, twoOfFour, volumeLabel: null) is null,
+                "with no identity to say, it holds it with half its files looked for there, not with one");
             var unnamed = needed with { PhysicalDiscId = null, Samples = [] };
             Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_002") is null
                   && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_003") is not null
@@ -235,6 +245,9 @@ internal static class Program
             string Problem() => string.Join(" ", LogicalChildren(dialog).OfType<System.Windows.Controls.TextBlock>()
                 .Where(t => t.Name == "ProblemText" && t.Visibility == Visibility.Visible).Select(t => t.Text));
             Check(Problem().Contains("another disc", StringComparison.Ordinal), $"asked again, it says what was wrong (\"{Problem()}\")");
+            await Task.Delay(3500);
+            Check(Problem().Contains("another disc", StringComparison.Ordinal),
+                $"and goes on saying so, its looks in the drives finding nothing to say (\"{Problem()}\")");
             dialog.UseFolder(other);
             Check(!asked.IsCompleted && Problem().Contains("holds another disc", StringComparison.Ordinal),
                 $"another disc's folder is refused, saying so (\"{Problem()}\")");
@@ -264,20 +277,26 @@ internal static class Program
         Console.WriteLine();
         Console.WriteLine("=== 7. while it looks, it says why a disc in a drive is not the one ===");
         {
-            // The drives stood for by folders: another disc put in one, taken
-            // out, then the disc asked for.
+            // The drives stood for by folders: a film in one; another set's
+            // Disc-002 put in another; the drives failing to be looked in; the
+            // disc taken out; then the disc asked for.
             var burner = Burner(root, "drives");
+            string film = Disc(null, 0, null, Path.Combine(root, "drive with a film"));
             string wrong = Disc(null, 0, "bbbb", Path.Combine(root, "drive with another"), File1);
             string right = Disc(null, 0, "aaaa", Path.Combine(root, "drive with it"), File1);
-            var drives = new System.Runtime.CompilerServices.StrongBox<(string Root, string Label)[]>([]);
-            var asked = DiscInsertPrompt.Create(burner, () => drives.Value!)(needed, default);
+            var drives = new System.Runtime.CompilerServices.StrongBox<(string Root, string Label)[]?>([]);
+            var asked = DiscInsertPrompt.Create(burner, () => drives.Value ?? throw new IOException("the drive faulted"))(needed, default);
             Check(await WaitFor(() => Dialogs().Length == 1, 5000), "in no drive, it is asked for");
             var dialog = Dialogs().FirstOrDefault();
             string Problem() => dialog is null ? "" : string.Join(" ", LogicalChildren(dialog).OfType<System.Windows.Controls.TextBlock>()
                 .Where(t => t.Name == "ProblemText" && t.Visibility == Visibility.Visible).Select(t => t.Text));
-            drives.Value = [(wrong, "DISC_002")];
+            drives.Value = [(film, "FILM"), (wrong, "DISC_002")];
             Check(await WaitFor(() => Problem().Contains("holds another disc", StringComparison.Ordinal), 5000),
-                $"another disc put in, it says so (\"{Problem()}\")");
+                $"another disc of its label put in, it says so, a film in another drive no news (\"{Problem()}\")");
+            drives.Value = null;
+            await Task.Delay(3500);
+            Check(Problem().Contains("holds another disc", StringComparison.Ordinal),
+                $"the drives failing to be looked in, what it said stands (\"{Problem()}\")");
             drives.Value = [];
             Check(await WaitFor(() => Problem().Length == 0, 5000), $"taken out, it says no more of it (\"{Problem()}\")");
             drives.Value = [(right, "DISC_002")];

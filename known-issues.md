@@ -1,5 +1,44 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: a disc whose identity could not be read was taken to have none, and a date the destination cannot hold lost the file (seen and fixed 2026-11-23)
+
+Found by the Opus review (xhigh) of 818f169..08e454c. Telling whether a disc
+has an identity file used `File.Exists`, which says no on any error: the
+right disc, its directory entry not to be read, was refused by Test Disc and
+the restore as a disc without one; a root that cannot be looked in now
+refuses nothing (disc_prompt_test, section 1). A recorded date the
+destination cannot hold (before 1601; before 1980 on FAT) failed the file,
+its content read and checked whole; the file goes in place undated now,
+which the warnings say (the takes-another-copy and empty-files cases).
+
+Also from that review:
+
+- A disc without an identity was taken for the disc on one path of 16 being
+  there, the 16 the first in order: one path another disc shares took it,
+  and a copy of the second half of a disc was refused. The paths looked for
+  are spread over the disc, and without an identity at least half must be
+  there (an-in-app-restore-takes-a-copy-of-part-of-a-disc; section 1).
+- The prompt said why the first disc in any drive was not it, a film in an
+  earlier drive hiding another set's disc of its label; a look that failed
+  cleared what was said; and what the restore found wrong with an answer was
+  cleared by the first look. It says only of a disc that could be taken for
+  the one asked for, a failed look says nothing new, and the restore's
+  problem stays until a look has news (sections 5 and 7).
+- Test Disc named an appended session by its own label, which no disc
+  carries; it names the disc by its first session's (the multisession case).
+- The warnings told a directory set's user to run Test Disc, and counted a
+  split file's chunk discs as one disc named "Disc-001, Disc-002"; a folder is
+  to be verified, and split files have a line of their own.
+- The copies looked up once a content were cached under the hash lower-cased
+  but queried as given; they are cached as queried.
+- design.md still described the removed `DiscIdentity.MayBe`, and
+  `RestoreAsync`'s contract did not say it restores the newest version of a
+  path alone; both say what is so. A root's identity file is read once a
+  check, not up to five times.
+
+Not tested: the warnings' wording for directory sets and split files, and
+the cache key's case (no record here carries an upper-case hash).
+
 ## FIXED: a disc with one file gone from it was refused whole, and damaged copies made up for went unsaid (seen and fixed 2026-11-23)
 
 Found by the Fable review (xhigh) of d0e517c..818f169. The rule that a disc
