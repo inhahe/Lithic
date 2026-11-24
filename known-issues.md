@@ -1076,6 +1076,17 @@ is to log the Win32 error and the attempt count of each retry, and to see
 whether lengthening the retry, or retrying on ERROR_ACCESS_DENIED only while
 the target is delete-pending, makes it go away.
 
+**Seen again (2026-11-23):** `history_transfer_test` §5 failed once in a full
+run, its file named: `src\sub\c.txt: Permission denied: Access to the path is
+denied.` The test then passed thirteen times running. The path a failure
+names is the source's whatever step failed, and §5's first backup goes over a
+destination just copied whole into `%TEMP%` (its old version of `c.txt` to be
+moved into `_prev`), so which step was denied is still not known. A failed
+file now says what the backup was doing to it ("(while moving the copy it
+replaces to …)", "(while copying it to the destination)", "(while recording
+it)", "(while reading it)"; history_transfer_test §12), so the next
+occurrence names the step, and with it which retry, if any, would fix it.
+
 ## FIXED: no backup set could be deleted in the session that created the catalog (2026-10-21)
 
 **Symptom.** `DeleteBackupSetAsync` threw "SQLite Error 1: no such table:
