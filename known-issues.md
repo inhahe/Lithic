@@ -1079,13 +1079,33 @@ the target is delete-pending, makes it go away.
 **Seen again (2026-11-23):** `history_transfer_test` §5 failed once in a full
 run, its file named: `src\sub\c.txt: Permission denied: Access to the path is
 denied.` The test then passed thirteen times running. The path a failure
-names is the source's whatever step failed, and §5's first backup goes over a
-destination just copied whole into `%TEMP%` (its old version of `c.txt` to be
-moved into `_prev`), so which step was denied is still not known. A failed
-file now says what the backup was doing to it ("(while moving the copy it
-replaces to …)", "(while copying it to the destination)", "(while recording
-it)", "(while reading it)"; history_transfer_test §12), so the next
-occurrence names the step, and with it which retry, if any, would fix it.
+names is the source's whatever step failed. But §5's set is new (no records),
+so its first backup moves nothing into `_prev`: the one destination step is
+putting the new copy in place over the `c.txt` the test had just copied into
+`%TEMP%` (`Promote`: `File.Move(temp, dest, overwrite: true)`), and a
+`File.Move` is what throws .NET's path-less "Access to the path is denied."
+(an open of the source or the temporary file would name its path). So the
+likeliest cause is the original one: a freshly written destination file a
+scanner still holds, or delete-pending, replaced in place.
+
+**Next step, and why not by hand.** A failure should say which operation it
+was and on which file. That was tried (fe32f8d) by setting a step label at a
+few points across `ExecuteAsync`'s 800-line per-file block, and reverted
+after its review (Opus, xhigh): such a label drifts from what throws (one
+label covered reading the source, writing the temporary file and the replace;
+destination steps before the move, and catalog work, were labelled as reading
+the source). The robust form attaches the step where it throws: the copy
+helpers (`CopyFileWithHashAsync`, `WritePlainFromBufferAsync`, `OpenTemp`,
+`Promote`), the move into `_prev`, `ForceDeleteFile` and the source open each
+wrap an I/O failure in one exception carrying the operation and the path,
+copying the inner HResult; the per-file catch unwraps it before
+`BackupErrorClassifier` (whose disk-full detection reads the type and HResult)
+and `DescribeFileError`, which then names the file the step was on, looks for
+its locker there, and adds the path when .NET's message lacks it. Every
+caller of those helpers that tests exception types must be checked, and it is
+backup code that writes the user's data: a task of its own, reviewed at max.
+With it in, a bounded retry on the replace (ERROR_ACCESS_DENIED while the
+target is delete-pending, or held) is the likely fix.
 
 ## FIXED: no backup set could be deleted in the session that created the catalog (2026-10-21)
 

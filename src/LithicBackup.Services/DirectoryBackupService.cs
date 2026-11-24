@@ -854,11 +854,6 @@ public class DirectoryBackupService
             {
                 fileRetrying = false;
 
-            // What the backup was doing to the file, said with its failure (a
-            // denial or a file in use names no step of its own), and the file it
-            // was doing it to, whose locker is looked for.
-            string stage = "reading it";
-            string stageFile = file.FullPath;
             try
             {
                 if (letGoInPrePass.Remove(file.FullPath))
@@ -1374,9 +1369,7 @@ public class DirectoryBackupService
                             // Never replaces a file: if one appeared since the check,
                             // this throws and the file fails (and is retried next run)
                             // rather than destroy a version.
-                            (stage, stageFile) = ($"moving the copy it replaces to {prevPath}", oldCurrentPath);
                             File.Move(oldCurrentPath, prevPath, overwrite: false);
-                            (stage, stageFile) = ("recording the copy it replaces", file.FullPath);
                             DestinationWrites.Note(prevPath);
                         }
 
@@ -1470,7 +1463,6 @@ public class DirectoryBackupService
                 }
 
                 // Write the new file.
-                stage = "copying it to the destination";
                 string currentPath = GetCurrentPath(
                     targetDirectory, file.FullPath, isDeduped, isFileRef);
                 string? currentDir = Path.GetDirectoryName(currentPath);
@@ -1598,7 +1590,6 @@ public class DirectoryBackupService
                     prefixSet.Add(prefix);
                 }
 
-                stage = "recording it";
                 // Replaced in place (no history): retire the old record in the
                 // same batch as the new one, and before it - both run whatever the
                 // token says, so a cancel cannot commit the new record with the
@@ -1685,7 +1676,7 @@ public class DirectoryBackupService
             }
             catch (Exception ex)
             {
-                string errorDetail = $"{DescribeFileError(ex, stageFile)} (while {stage})";
+                string errorDetail = DescribeFileError(ex, file.FullPath);
                 var category = BackupErrorClassifier.Classify(ex);
 
                 // Destination out of space: this isn't a per-file problem — every

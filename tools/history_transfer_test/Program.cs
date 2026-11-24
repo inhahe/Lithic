@@ -924,38 +924,6 @@ Console.WriteLine("=== 11. Deleting a set while a read of it is under way ===");
         $"asked for again, the deleted set is refused, and no database is made for it (refused: {refused})");
 }
 
-// ===================================================================
-// 12. A file's failure says what the backup was doing to it.
-// ===================================================================
-Console.WriteLine();
-Console.WriteLine("=== 12. A failed file says what was being done to it ===");
-{
-    // g backed up, then changed; its current copy at the destination held
-    // open, as a scanner can hold a file, so it cannot be moved into the
-    // history: the failure says that was the step.
-    string src12 = Path.Combine(root, "src12"), dst12 = Path.Combine(root, "dst12");
-    Directory.CreateDirectory(src12);
-    string g = Path.Combine(src12, "g.txt");
-    await File.WriteAllTextAsync(g, "g version one");
-    var set12 = await repoB.CreateBackupSetAsync(new BackupSet
-    {
-        Name = "stage", SourceRoots = [src12], SourceSelections = Selection(src12),
-        CreatedUtc = DateTime.UtcNow, DefaultMediaType = MediaType.Directory,
-        JobOptions = new JobOptions { TargetDirectory = dst12 },
-    });
-    await Backup(svcB, set12.Id, dst12, src12);
-    await File.WriteAllTextAsync(g, "g version two, longer");
-    Exception? failed = null;
-    using (new FileStream(CurrentOf(dst12, g), FileMode.Open, FileAccess.Read, FileShare.Read))
-    {
-        try { await Backup(svcB, set12.Id, dst12, src12); }
-        catch (Exception ex) { failed = ex; }
-    }
-    Check(failed?.Message.Contains("(while moving the copy it replaces to", StringComparison.Ordinal) == true
-          && failed.Message.Contains("locked by: history_transfer_test", StringComparison.Ordinal),
-        $"its superseded copy not to be moved, the failure says so, and who holds that copy ({failed?.Message})");
-}
-
 Console.WriteLine();
 // Closed before the folder goes, or SQLite's open files keep it from going.
 foreach (var repo in new[] { repoA, repoB, repoA7, repoB7, repoA7b, repoB7b, repoP, repoQ })
