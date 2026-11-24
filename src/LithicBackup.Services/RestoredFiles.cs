@@ -23,6 +23,15 @@ internal sealed class RestoreDestinationException(string message, Exception inne
 /// </summary>
 internal static class RestoredFiles
 {
+    /// <summary>
+    /// Whether <paramref name="ex"/>, thrown doing something at the destination,
+    /// is the destination's failure: refused, full, gone, a name or a date it
+    /// cannot take; the same for every copy, so no other copy would fare better.
+    /// </summary>
+    public static bool AtDestination(Exception ex) =>
+        ex is (IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            and not RestoreDestinationException;
+
     /// <summary>The suffix of a restore's temporary file, beside its file's name.</summary>
     private const string PartSuffix = ".lithic-part";
 
@@ -65,7 +74,7 @@ internal static class RestoredFiles
                 Directory.CreateDirectory(folder);
             DeleteTemporary(temp);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (AtDestination(ex))
         {
             throw new RestoreDestinationException(ex.Message, ex);
         }
@@ -103,8 +112,19 @@ internal static class RestoredFiles
     public static async Task MoveIntoPlaceIfRightAsync(
         string temp, string destPath, string hash, string? writtenHash, DateTime? lastWriteUtc, CancellationToken ct)
     {
-        if (hash.Length > 0
-            && !string.Equals(writtenHash ?? await HashFileAsync(temp, ct), hash, StringComparison.OrdinalIgnoreCase))
+        if (hash.Length > 0 && writtenHash is null)
+        {
+            // Read back off the destination, which may be what fails.
+            try
+            {
+                writtenHash = await HashFileAsync(temp, ct);
+            }
+            catch (Exception ex) when (AtDestination(ex))
+            {
+                throw new RestoreDestinationException(ex.Message, ex);
+            }
+        }
+        if (hash.Length > 0 && !string.Equals(writtenHash, hash, StringComparison.OrdinalIgnoreCase))
         {
             throw new IOException("its copy is not the content backed up (its hash differs)"
                 + KeepDamaged(temp, destPath) + "; the file at the destination is left as it was.");
@@ -125,7 +145,7 @@ internal static class RestoredFiles
                 File.Move(temp, destPath);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (AtDestination(ex))
         {
             throw new RestoreDestinationException(ex.Message, ex);
         }
@@ -282,7 +302,7 @@ internal sealed class DestinationStream : Stream
         {
             return act();
         }
-        catch (Exception ex) when (ex is (IOException or UnauthorizedAccessException) and not RestoreDestinationException)
+        catch (Exception ex) when (RestoredFiles.AtDestination(ex))
         {
             throw new RestoreDestinationException(ex.Message, ex);
         }
@@ -296,7 +316,7 @@ internal sealed class DestinationStream : Stream
         {
             await act();
         }
-        catch (Exception ex) when (ex is (IOException or UnauthorizedAccessException) and not RestoreDestinationException)
+        catch (Exception ex) when (RestoredFiles.AtDestination(ex))
         {
             throw new RestoreDestinationException(ex.Message, ex);
         }

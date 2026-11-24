@@ -14,11 +14,16 @@ public static class DiscInsertPrompt
     /// simulated burner's shelf when <paramref name="burner"/> (the app's) is the
     /// simulated one, there being no disc to put in. Not found, it asks in an
     /// <see cref="InsertDiscDialog"/> (<see cref="ModelessPrompt.AskAsync"/>), and
-    /// goes on looking, every second or so, until the disc is found or given as a
-    /// folder (answered with), skipped (null), or the restore stopped, or
-    /// cancelled, which closes it.
+    /// goes on looking, every second or so, saying why a disc in a drive is not
+    /// the one (<see cref="InsertDiscDialog.Looked"/>), until the disc is found
+    /// or given as a folder (answered with), skipped (null), or the restore
+    /// stopped, or cancelled, which closes it.
     /// </summary>
-    public static DiscInsertRequest Create(IDiscBurner burner) => async (needed, ct) =>
+    public static DiscInsertRequest Create(IDiscBurner burner) => Create(burner, DiscIdentity.MountedDiscs);
+
+    /// <summary><see cref="Create(IDiscBurner)"/>, the drives with a disc in being <paramref name="mounted"/>'s.</summary>
+    internal static DiscInsertRequest Create(
+        IDiscBurner burner, Func<IEnumerable<(string Root, string Label)>> mounted) => async (needed, ct) =>
     {
         var simulated = ModelessPrompt.SimulatedOf(burner);
         // A look that fails fails again every second or so: logged once.
@@ -28,7 +33,7 @@ public static class DiscInsertPrompt
             if (Interlocked.Exchange(ref logged, 1) == 0)
                 CrashLogger.Log(ex, $"GUI: looking for {needed.Label} in the drives");
         }
-        if (await DiscPrompting.TryFindAsync(needed, simulated, LogOnce) is { } found)
+        if ((await DiscPrompting.TryFindAsync(needed, simulated, mounted, LogOnce)).Root is { } found)
             return found;
 
         var (root, stop) = await ModelessPrompt.AskAsync<InsertDiscDialog, (string? Root, bool Stop)>(answer =>
@@ -56,11 +61,13 @@ public static class DiscInsertPrompt
                 {
                     return;
                 }
-                if (await DiscPrompting.TryFindAsync(needed, simulated, LogOnce) is { } there)
+                var (there, refused) = await DiscPrompting.TryFindAsync(needed, simulated, mounted, LogOnce);
+                if (there is not null)
                 {
                     await dialog.Dispatcher.InvokeAsync(() => dialog.Found(there));
                     return;
                 }
+                await dialog.Dispatcher.InvokeAsync(() => dialog.Looked(refused));
             }
         }
     };
@@ -74,33 +81,39 @@ internal static class DiscPrompting
     /// cannot be read mid-way, say) is given to <paramref name="failed"/> and
     /// finds nothing, the disc then looked for again or asked for.
     /// </summary>
-    public static Task<string?> TryFindAsync(DiscNeeded needed, SimulatedDiscBurner? simulated, Action<Exception> failed) =>
+    public static Task<(string? Root, string? Refused)> TryFindAsync(DiscNeeded needed, SimulatedDiscBurner? simulated,
+        Func<IEnumerable<(string Root, string Label)>> mounted, Action<Exception> failed) =>
         Task.Run(() =>
         {
             try
             {
-                return Find(needed, simulated);
+                return Find(needed, simulated, mounted);
             }
             catch (Exception ex)
             {
                 failed(ex);
-                return null;
+                return (null, null);
             }
         });
 
     /// <summary>
-    /// The root of the disc <paramref name="needed"/> asks for: an optical
-    /// drive's that holds it, or, with <paramref name="simulated"/>, a simulated
-    /// disc's on its shelf; null when none does.
+    /// The root of the disc <paramref name="needed"/> asks for: a drive's of
+    /// <paramref name="mounted"/> (the optical drives with a disc in) that holds
+    /// it, or, with <paramref name="simulated"/>, a simulated disc's on its
+    /// shelf; else null, with why the first disc in a drive is not it (null for
+    /// none in any).
     /// </summary>
-    public static string? Find(DiscNeeded needed, SimulatedDiscBurner? simulated)
+    public static (string? Root, string? Refused) Find(
+        DiscNeeded needed, SimulatedDiscBurner? simulated, Func<IEnumerable<(string Root, string Label)>> mounted)
     {
-        foreach (var (root, volumeLabel) in DiscIdentity.MountedDiscs())
+        string? refused = null;
+        foreach (var (root, volumeLabel) in mounted())
         {
-            if (Holds(needed, root, volumeLabel) is null)
-                return root;
+            if (Holds(needed, root, volumeLabel) is not { } why)
+                return (root, null);
+            refused ??= why;
         }
-        return simulated?.GetAllDiscPaths().FirstOrDefault(root => Holds(needed, root, volumeLabel: null) is null);
+        return (simulated?.GetAllDiscPaths().FirstOrDefault(root => Holds(needed, root, volumeLabel: null) is null), refused);
     }
 
     /// <summary>
@@ -110,5 +123,5 @@ internal static class DiscPrompting
     /// drive's (null for a folder).
     /// </summary>
     public static string? Holds(DiscNeeded needed, string root, string? volumeLabel) =>
-        DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.AFile, root, volumeLabel);
+        DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.Samples, root, volumeLabel);
 }

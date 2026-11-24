@@ -76,6 +76,7 @@ internal static class Program
     }
 
     const string File1 = @"C\docs\f.txt";
+    const string File2 = @"C\docs\g.txt";
 
     /// <summary>A simulated burner whose shelf is its own folder under <paramref name="root"/>.</summary>
     static SimulatedDiscBurner Burner(string root, string name) =>
@@ -125,7 +126,7 @@ internal static class Program
 
     static async Task RunAsync(string root)
     {
-        var needed = new DiscNeeded("Disc-002", "aaaa", 3, File1, null);
+        var needed = new DiscNeeded("Disc-002", "aaaa", 3, [File1, File2], null);
 
         Console.WriteLine("=== 1. which drive or folder holds the disc asked for ===");
         {
@@ -142,10 +143,19 @@ internal static class Program
                 "one that does not hold it does not, and says which file it lacks");
             string partial = Disc(null, 0, "aaaa", Path.Combine(root, "partial"));
             Check(DiscPrompting.Holds(needed, partial, volumeLabel: null)?.Contains(File1) == true,
-                "one whose identity names it, without the file the restore reads, does not, and says which");
+                "one whose identity names it, with none of the files the restore reads, does not, and says so");
+            string oneGone = Disc(null, 0, "aaaa", Path.Combine(root, "one gone"), File2);
+            Check(DiscPrompting.Holds(needed, oneGone, volumeLabel: "DISC_002") is null,
+                "the disc, a file the restore reads gone from it, still holds it (that file fails alone)");
             Check(DiscPrompting.Holds(needed, copied, volumeLabel: "DISC_002")?.Contains("identity") == true,
                 "a drive whose disc carries no identity is not a disc that carries one, whatever files it holds");
-            var unnamed = needed with { PhysicalDiscId = null, AFile = null };
+            string unreadable = Disc(null, 0, "aaaa", Path.Combine(root, "unreadable"), File1);
+            using (new FileStream(Path.Combine(unreadable, "LithicBackup-Disc.id"), FileMode.Open, FileAccess.Read, FileShare.None))
+                Check(DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", unreadable, isDrive: true) is null
+                      && DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", copied, isDrive: true) is not null
+                      && DiscIdentity.RefusedByIdentity("aaaa", "Disc-002", copied, isDrive: false) is null,
+                    "an identity file that cannot be read refuses no disc (one going bad is still the disc); none on a drive does");
+            var unnamed = needed with { PhysicalDiscId = null, Samples = [] };
             Check(DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_002") is null
                   && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISC_003") is not null
                   && DiscPrompting.Holds(unnamed, empty, volumeLabel: "DISCBURN") is not null,
@@ -249,6 +259,30 @@ internal static class Program
             bool ended = await Task.WhenAny(asked, Task.Delay(2000)) == asked;
             look.SetResult();
             Check(ended, "Skip answers at once, the look still going");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("=== 7. while it looks, it says why a disc in a drive is not the one ===");
+        {
+            // The drives stood for by folders: another disc put in one, taken
+            // out, then the disc asked for.
+            var burner = Burner(root, "drives");
+            string wrong = Disc(null, 0, "bbbb", Path.Combine(root, "drive with another"), File1);
+            string right = Disc(null, 0, "aaaa", Path.Combine(root, "drive with it"), File1);
+            var drives = new System.Runtime.CompilerServices.StrongBox<(string Root, string Label)[]>([]);
+            var asked = DiscInsertPrompt.Create(burner, () => drives.Value!)(needed, default);
+            Check(await WaitFor(() => Dialogs().Length == 1, 5000), "in no drive, it is asked for");
+            var dialog = Dialogs().FirstOrDefault();
+            string Problem() => dialog is null ? "" : string.Join(" ", LogicalChildren(dialog).OfType<System.Windows.Controls.TextBlock>()
+                .Where(t => t.Name == "ProblemText" && t.Visibility == Visibility.Visible).Select(t => t.Text));
+            drives.Value = [(wrong, "DISC_002")];
+            Check(await WaitFor(() => Problem().Contains("holds another disc", StringComparison.Ordinal), 5000),
+                $"another disc put in, it says so (\"{Problem()}\")");
+            drives.Value = [];
+            Check(await WaitFor(() => Problem().Length == 0, 5000), $"taken out, it says no more of it (\"{Problem()}\")");
+            drives.Value = [(right, "DISC_002")];
+            var (ended, got, thrown) = await Outcome(asked, 5000);
+            Check(ended && got == right && thrown is null, $"the disc put in, it is answered with (got {got ?? thrown?.Message})");
         }
     }
 

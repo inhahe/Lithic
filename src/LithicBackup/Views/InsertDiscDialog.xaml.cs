@@ -54,10 +54,36 @@ public partial class InsertDiscDialog : Window
         if (DiscPrompting.Holds(_needed, folder, DiscIdentity.VolumeLabelOf(folder)) is { } why)
         {
             ShowProblem(why);
+            _folderProblem = true;
             return;
         }
         Answer(folder, stop: false);
         Close();
+    }
+
+    // Whether the problem said is a folder's, given: kept until a look has
+    // something to say of the drives.
+    private bool _folderProblem;
+
+    /// <summary>
+    /// What the latest look in the drives saw: why the disc in one is not the
+    /// one asked for (said in place of what was), or nothing to say (a problem
+    /// said of the drives, then past, is no longer said).
+    /// </summary>
+    public void Looked(string? refused)
+    {
+        if (_answered)
+            return;
+        if (refused is not null)
+        {
+            ShowProblem(refused);
+            _folderProblem = false;
+        }
+        else if (!_folderProblem)
+        {
+            ProblemText.Text = "";
+            ProblemText.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void ShowProblem(string problem)

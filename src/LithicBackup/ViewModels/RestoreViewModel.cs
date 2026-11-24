@@ -421,9 +421,9 @@ public class RestoreViewModel : ViewModelBase
             var result = await Task.Run(() => _restoreService.RestoreAsync(
                 filesToRestore, mapping, progress, token, RequestDisc), token);
 
-            StatusText = result.Success
-                ? "Restore completed successfully."
-                : "Restore completed with errors.";
+            StatusText = !result.Success ? "Restore completed with errors."
+                : result.Warnings.Count > 0 ? "Restore completed, with warnings."
+                : "Restore completed successfully.";
 
             ResultDetail = $"Files restored: {result.FilesRestored:N0}\n" +
                            $"Data restored: {FormatBytes(result.BytesRestored)}";
@@ -445,6 +445,15 @@ public class RestoreViewModel : ViewModelBase
                     ResultDetail += $"\n  - {error}";
                 if (result.Errors.Count > 10)
                     ResultDetail += $"\n  ... and {result.Errors.Count - 10} more";
+            }
+
+            if (result.Warnings.Count > 0)
+            {
+                ResultDetail += $"\n\nWarnings ({result.Warnings.Count}):";
+                foreach (var warning in result.Warnings.Take(10))
+                    ResultDetail += $"\n  - {warning}";
+                if (result.Warnings.Count > 10)
+                    ResultDetail += $"\n  ... and {result.Warnings.Count - 10} more";
             }
         }
         catch (OperationCanceledException)

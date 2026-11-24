@@ -2272,7 +2272,7 @@ await runner.Run("an-in-app-restore-asks-for-each-disc-it-needs", async ws =>
               && srcs.All(s => SameBytes(Path.Combine(output, s[3..]), File.ReadAllBytes(s))),
         $"every file restores ({result.FilesRestored}; {string.Join("; ", result.Errors)})");
     string Asked() => string.Join(", ", asked.Select(a => $"{a.Label} ({a.Files})"));
-    ws.Assert(Asked() == "Disc-001 (2), Disc-002 (1)" && asked.All(a => a.AFile is not null && a.PhysicalDiscId is not null),
+    ws.Assert(Asked() == "Disc-001 (2), Disc-002 (1)" && asked.All(a => a.Samples.Count > 0 && a.PhysicalDiscId is not null),
         $"each disc asked for once, with its files (asked {Asked()})");
 
     asked.Clear();
@@ -2366,6 +2366,9 @@ await runner.Run("an-in-app-restore-takes-another-copy-of-a-file", async ws =>
     ws.Assert(damaged.Errors.Count == 0 && SameBytes(restoredTwo, File.ReadAllBytes(a[0]))
               && !File.Exists(restoredTwo + ".lithic-damaged"),
         $"Disc-009's copy damaged, a restores from Disc-001, and no damaged copy is left ({string.Join("; ", damaged.Errors)})");
+    ws.Assert(damaged.Warnings.Count == 1 && damaged.Warnings[0].Contains("'Disc-009'", StringComparison.Ordinal)
+              && skipped.Warnings.Count == 0,
+        $"and it warns of Disc-009, a disc skipped being no such warning ({string.Join("; ", damaged.Warnings)} | {string.Join("; ", skipped.Warnings)})");
 
     File.WriteAllBytes(onNine, good);
     string three = Path.Combine(ws.Dir, "blocked");
@@ -2396,6 +2399,116 @@ await runner.Run("an-in-app-restore-takes-another-copy-of-a-file", async ws =>
     ws.Assert(stuck.Errors.Count == 1 && string.Join(", ", askedStuck) == "Disc-009"
               && stuck.Errors[0].Contains("lithic-part", StringComparison.Ordinal),
         $"its stale part file not to be cleared, no other copy is tried (asked {string.Join(", ", askedStuck)}; {string.Join("; ", stuck.Errors)})");
+
+    // Recorded as last written before any date a file can carry: every copy
+    // would fail at that, so no other is tried.
+    ExecuteOnSet(ws, "UPDATE Files SET SourceLastWriteUtc = '1500-01-01T00:00:00.0000000Z' WHERE SourcePath LIKE '%a.bin';");
+    var (undatable, askedUndatable) = await RestoreTo(Path.Combine(ws.Dir, "undatable"), skipNine: false);
+    ws.Assert(undatable.Errors.Count == 1 && string.Join(", ", askedUndatable) == "Disc-009",
+        $"not to be dated, no other copy is tried (asked {string.Join(", ", askedUndatable)}; {string.Join("; ", undatable.Errors)})");
+});
+
+await runner.Run("an-in-app-restore-reads-a-disc-a-file-is-gone-from", async ws =>
+{
+    // a and b on Disc-001, a's file gone from the disc (as Test Disc finds a
+    // file missing): the disc is still the disc, b restores, and a alone fails.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("fg/a.bin", 30_000), ("fg/b.bin", 30_000));
+    await ws.Backup(srcs, burner: burner, capacityBytes: 4_700_000);
+    string disc = burner.GetDiscPath(Workspace.RecorderId, 1);
+    string onDisc = Directory.GetFiles(disc, "a.bin", SearchOption.AllDirectories).Single();
+    File.SetAttributes(onDisc, FileAttributes.Normal);
+    File.Delete(onDisc);
+    var asked = new List<DiscNeeded>();
+    var restore = new RestoreService(ws.Catalog);
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [srcs[0][..1].ToUpperInvariant()] = output },
+        requestDisc: (needed, ct) =>
+        {
+            asked.Add(needed);
+            return Workspace.Shelf(burner)(needed, ct);
+        });
+    ws.Assert(SameBytes(Path.Combine(output, srcs[1][3..]), File.ReadAllBytes(srcs[1])) && asked.Count == 1
+              && result.Errors.Count == 1 && result.Errors[0].Contains("a.bin", StringComparison.Ordinal),
+        $"b restores off the disc, a alone fails (asked {asked.Count}; {string.Join("; ", result.Errors)})");
+});
+
+await runner.Run("an-in-app-restore-looks-up-the-copies-of-one-content-once", async ws =>
+{
+    // 30 files of one content on Disc-001, skipped: the set's copies of that
+    // content are looked up once, not once a file.
+    var burner = ws.NewBurner();
+    byte[] same = TestRunner.Gen(4242, 5_000);
+    var srcs = ws.MakeTreeBytes(Enumerable.Range(1, 30).Select(n => ($"oc1/{n}.bin", same)).ToArray());
+    await ws.Backup(srcs, burner: burner, capacityBytes: 4_700_000);
+    var (catalog, calls) = CountingCatalog.Over(ws.Catalog);
+    var restore = new RestoreService(catalog);
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [srcs[0][..1].ToUpperInvariant()] = Path.Combine(ws.Dir, "app-restore") },
+        requestDisc: (_, _) => Task.FromResult<string?>(null));
+    int lookups = calls.Count(nameof(ICatalogRepository.GetActiveCopiesByHashAsync));
+    ws.Assert(lookups == 1 && result.Errors.SequenceEqual(["Disc 'Disc-001' was not inserted. Skipping 30 files."]),
+        $"looked up once ({lookups}; {string.Join("; ", result.Errors)})");
+});
+
+await runner.Run("an-in-app-restore-asks-again-for-another-wrong-disc-in-the-same-drive", async ws =>
+{
+    // One drive. Asked for the second set's Disc-001, the user puts in the
+    // first set's, then a third disc, then the right one: each wrong one is
+    // said, the drive asked about again, and a restores.
+    var burner = ws.NewBurner();
+    var a = ws.MakeTree(("wd/a.bin", 30_000));
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000);
+    var mine = TestRunner.Gen(6767, 30_000);
+    ws.MakeTreeBytes(("wd/a.bin", mine));
+    burner.InsertBlankDisc(Workspace.RecorderId);
+    await ws.Backup(a, burner: burner, capacityBytes: 4_700_000);
+    string first = burner.GetDiscPath(Workspace.RecorderId, 1), second = burner.GetDiscPath(Workspace.RecorderId, 2);
+    string third = Path.Combine(ws.Dir, "a third disc");
+    CopyTreeAs(first, third);
+    File.WriteAllText(Path.Combine(third, "LithicBackup-Disc.id"), "LithicBackup disc\nset x\ndisc cccccccccccccccccccccccccccccccc\n");
+    var putIn = new Queue<string>([first, third, second]);
+    string drive = Path.Combine(ws.Dir, "the drive");
+    var asked = new List<DiscNeeded>();
+    var restore = new RestoreService(ws.Catalog);
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var result = await restore.RestoreAsync(await restore.GetRestorableFilesAsync(ws.BackupSetId),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [a[0][..1].ToUpperInvariant()] = output },
+        requestDisc: (needed, _) =>
+        {
+            asked.Add(needed);
+            if (putIn.Count == 0)
+                return Task.FromResult<string?>(null);
+            if (Directory.Exists(drive))
+                Directory.Delete(drive, recursive: true);
+            CopyTreeAs(putIn.Dequeue(), drive);
+            return Task.FromResult<string?>(drive);
+        });
+    ws.Assert(asked.Count == 3 && asked.Skip(1).All(n => n.Problem?.Contains("another disc", StringComparison.Ordinal) == true)
+              && result.Errors.Count == 0 && SameBytes(Path.Combine(output, a[0][3..]), mine),
+        $"each wrong disc said, the drive asked about again, a restores ({string.Join(" | ", asked.Select(n => n.Problem ?? "-"))}; {string.Join("; ", result.Errors)})");
+});
+
+await runner.Run("an-in-app-restore-given-every-version-restores-the-newest", async ws =>
+{
+    // f backed up with content, then empty: given both versions (as the set's
+    // whole list gives them), the restore leaves the newest, the empty one.
+    var burner = ws.NewBurner();
+    var f = ws.MakeTree(("nv/f.bin", 30_000));
+    await ws.Backup(f, burner: burner, capacityBytes: 4_700_000);
+    ws.MakeTreeBytes(("nv/f.bin", []));
+    await ws.Backup(f, burner: burner, capacityBytes: 4_700_000, existingSetId: ws.BackupSetId);
+    var restore = new RestoreService(ws.Catalog);
+    var files = await restore.GetRestorableFilesAsync(ws.BackupSetId);
+    string output = Path.Combine(ws.Dir, "app-restore");
+    var result = await restore.RestoreAsync(files,
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [f[0][..1].ToUpperInvariant()] = output },
+        requestDisc: Workspace.Shelf(burner));
+    string restored = Path.Combine(output, f[0][3..]);
+    ws.Assert(files.Count(r => r.Record.SourcePath == f[0]) == 2, $"set-up: both versions given ({files.Count})");
+    ws.Assert(result.Errors.Count == 0 && result.FilesRestored == 1 && File.Exists(restored) && new FileInfo(restored).Length == 0,
+        $"the newest, empty, is left ({result.FilesRestored} restored; {(File.Exists(restored) ? new FileInfo(restored).Length : -1)} bytes)");
 });
 
 await runner.Run("an-in-app-restore-takes-another-copy-zipped", async ws =>
@@ -3875,7 +3988,7 @@ sealed class Workspace : IDisposable
     /// </summary>
     public static DiscInsertRequest Shelf(SimulatedDiscBurner burner) => (needed, _) => Task.FromResult(
         burner.GetAllDiscPaths().FirstOrDefault(root =>
-            DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.AFile, root, volumeLabel: null) is null));
+            DiscIdentity.Holds(needed.PhysicalDiscId, needed.Label, needed.Samples, root, volumeLabel: null) is null));
 
     public BackupOrchestrator BuildOrchestrator(IDiscBurner burner)
     {
@@ -4155,6 +4268,39 @@ sealed class Workspace : IDisposable
     }
 
     public void Dispose() => Catalog.Dispose();
+}
+
+/// <summary>A catalog that counts the calls made of it, each by its method's name, and passes them on.</summary>
+class CountingCatalog : System.Reflection.DispatchProxy
+{
+    private ICatalogRepository _inner = null!;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _calls = new();
+
+    /// <summary>A catalog passing every call on to <paramref name="inner"/>, and its count of them.</summary>
+    public static (ICatalogRepository Catalog, CountingCatalog Calls) Over(ICatalogRepository inner)
+    {
+        var catalog = Create<ICatalogRepository, CountingCatalog>();
+        var calls = (CountingCatalog)(object)catalog;
+        calls._inner = inner;
+        return (catalog, calls);
+    }
+
+    /// <summary>How many calls of the method <paramref name="name"/> were made.</summary>
+    public int Count(string name) => _calls.GetValueOrDefault(name);
+
+    protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+    {
+        _calls.AddOrUpdate(method!.Name, 1, (_, n) => n + 1);
+        try
+        {
+            return method.Invoke(_inner, args);
+        }
+        catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is { } inner)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(inner);
+            throw;
+        }
+    }
 }
 
 /// <summary>Progress reported as it is, on the reporting thread (Progress posts it later).</summary>

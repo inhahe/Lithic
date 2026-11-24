@@ -101,15 +101,19 @@ public class SimulatedDiscBurner : IDiscBurner
     // Per-recorder state: tracks session count and which disc is "loaded".
     private readonly Dictionary<string, RecorderState> _recorders = new();
 
-    private readonly Dictionary<(string Recorder, int Disc), string?> _volumeNames = new();
-
     /// <summary>
     /// The volume name the session burned as shelf disc
-    /// <paramref name="discNumber"/> of <paramref name="recorderId"/> was given
-    /// (null for none given, the burner's own); null too for a disc not burned.
+    /// <paramref name="discNumber"/> of <paramref name="recorderId"/> was given,
+    /// as its manifest records it (null for none given, the burner's own); null
+    /// too for a disc not burned.
     /// </summary>
-    public string? VolumeNameOf(string recorderId, int discNumber) =>
-        _volumeNames.GetValueOrDefault((recorderId, discNumber));
+    public string? VolumeNameOf(string recorderId, int discNumber)
+    {
+        string path = Path.Combine(GetDiscPath(recorderId, discNumber), "_manifest.json");
+        return File.Exists(path)
+            ? JsonSerializer.Deserialize<DiscManifest>(File.ReadAllText(path), _jsonOptions)?.VolumeName
+            : null;
+    }
 
     /// <summary>
     /// Take the disc out of <paramref name="recorderId"/>'s drive and put a blank
@@ -363,6 +367,7 @@ public class SimulatedDiscBurner : IDiscBurner
             TotalBytes = totalBytes,
             FileCount = manifest.Count,
             Files = manifest,
+            VolumeName = options.VolumeName,
         };
         string manifestJson = JsonSerializer.Serialize(manifestObj, _jsonOptions);
         await File.WriteAllTextAsync(
@@ -386,7 +391,6 @@ public class SimulatedDiscBurner : IDiscBurner
         foreach (var item in items)
             state.PathsOnDisc.Add(item.DiscRelativePath.Replace(Path.DirectorySeparatorChar, '/'));
         state.SessionShelfDiscs.Add(discNumber);
-        _volumeNames[(recorderId, discNumber)] = options.VolumeName;
         OnSessionWritten?.Invoke();
 
         // Post-burn read-back verification, as the real burner does it: of a
@@ -514,6 +518,9 @@ public class SimulatedDiscBurner : IDiscBurner
         public long TotalBytes { get; set; }
         public int FileCount { get; set; }
         public List<DiscFileEntry> Files { get; set; } = [];
+
+        /// <summary>The volume name the disc was burned with (null for the burner's own).</summary>
+        public string? VolumeName { get; set; }
     }
 
     /// <summary>One file entry in the disc manifest.</summary>

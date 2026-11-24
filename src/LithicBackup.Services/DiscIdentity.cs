@@ -51,45 +51,69 @@ public static class DiscIdentity
         return null;
     }
 
+    /// <summary>Whether <paramref name="root"/> has an identity file, read or not; true when that cannot be told.</summary>
+    private static bool HasIdentityFile(string root)
+    {
+        try
+        {
+            return File.Exists(Path.Combine(root, FileName)) || File.Exists(Path.Combine(root, ShortFileName));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return true;
+        }
+    }
+
     /// <summary>
-    /// Whether the disc at <paramref name="root"/> may be the one
-    /// <paramref name="physicalDiscId"/> names: its identity file names that
-    /// disc, or there is no identity to go by (a record from before discs
-    /// carried one, a disc or folder without the file). One naming another disc
-    /// is not it, whatever its label: every set's first disc is Disc-001, and the
-    /// same path on another disc holds other content.
+    /// Why the disc, or folder, at <paramref name="root"/> is not the disc
+    /// <paramref name="physicalDiscId"/> names (null: a disc burned before discs
+    /// carried an identity), labelled <paramref name="label"/>, by its identity;
+    /// null when its identity does not say it is not. An identity file there
+    /// naming another disc says so, whatever its label: every set's first disc
+    /// is Disc-001, and the same path on another disc holds other content. A
+    /// drive (<paramref name="isDrive"/>) with none says so when the disc
+    /// carries one; a folder need not, its files copied without it, and one
+    /// there that cannot be read says nothing (a disc going bad is still the
+    /// disc, to be read or tested).
     /// </summary>
-    public static bool MayBe(string? physicalDiscId, string root) =>
-        physicalDiscId is not { Length: > 0 }
-        || ReadAt(root) is not { } named
-        || string.Equals(named.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase);
+    public static string? RefusedByIdentity(string? physicalDiscId, string label, string root, bool isDrive)
+    {
+        if (ReadAt(root) is { } named)
+            return string.Equals(named.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : $"{root} holds another disc, not {label} (every set's discs are numbered from Disc-001).";
+        return isDrive && physicalDiscId is { Length: > 0 } && !HasIdentityFile(root)
+            ? $"{root} is not {label}: {label} carries an identity file, and the disc there has none."
+            : null;
+    }
+
+    /// <summary>The most of a disc's files <see cref="Holds"/> looks for.</summary>
+    public const int Samples = 16;
 
     /// <summary>
     /// Null if the disc, or folder, at <paramref name="root"/> holds what a
-    /// restore reads off the disc <paramref name="physicalDiscId"/> names (null:
-    /// a disc burned before discs carried an identity), labelled
-    /// <paramref name="label"/> (the one the disc carries: a multisession disc's
-    /// first session's), else why not. An identity file there must name that
-    /// disc. A drive (<paramref name="volumeLabel"/> given) must carry one when
-    /// the disc does; a folder need not, its files copied without it. It must
-    /// hold <paramref name="aFile"/>, a file the restore reads off the disc,
-    /// when one is named: a copy may be partial, and a simulated disc's sessions
-    /// are folders of their own. With no identity there and no file named, a
-    /// drive's volume label must name the label (<see cref="DiscVolumeName.Names"/>);
-    /// a folder is taken for it.
+    /// restore reads off the disc <paramref name="physicalDiscId"/> names,
+    /// labelled <paramref name="label"/> (the one the disc carries: a
+    /// multisession disc's first session's), else why not: its identity does
+    /// not refuse it (<see cref="RefusedByIdentity"/>; a drive is one with
+    /// <paramref name="volumeLabel"/> given), and some of
+    /// <paramref name="samples"/>, paths the restore reads off it (the first
+    /// <see cref="Samples"/>), are there; one missing alone fails alone, but a
+    /// folder with none of them is a copy of another session, as a simulated
+    /// disc's later sessions are folders of their own. With no identity there
+    /// and no paths to look for, a drive's volume label must name the label
+    /// (<see cref="DiscVolumeName.Names"/>); a folder is taken for it.
     /// </summary>
-    public static string? Holds(string? physicalDiscId, string label, string? aFile, string root, string? volumeLabel)
+    public static string? Holds(
+        string? physicalDiscId, string label, IReadOnlyList<string> samples, string root, string? volumeLabel)
     {
-        var named = ReadAt(root);
-        if (named is { } identity && !string.Equals(identity.Disc, physicalDiscId, StringComparison.OrdinalIgnoreCase))
-            return $"{root} holds another disc, not {label} (every set's discs are numbered from Disc-001).";
-        if (named is null && volumeLabel is not null && physicalDiscId is { Length: > 0 })
-            return $"{root} is not {label}: {label} carries an identity file, and the disc there has none to read.";
-        if (aFile is not null)
-            return File.Exists(Path.Combine(root, aFile))
+        if (RefusedByIdentity(physicalDiscId, label, root, isDrive: volumeLabel is not null) is { } refused)
+            return refused;
+        if (samples.Count > 0)
+            return samples.Take(Samples).Any(path => File.Exists(Path.Combine(root, path)))
                 ? null
-                : $"{root} does not hold {label}'s files: there is no {aFile} in it.";
-        return named is not null || volumeLabel is null || DiscVolumeName.Names(volumeLabel, label)
+                : $"{root} does not hold {label}'s files: there is no {samples[0]} in it.";
+        return volumeLabel is null || ReadAt(root) is not null || DiscVolumeName.Names(volumeLabel, label)
             ? null
             : $"{root} is not {label}.";
     }

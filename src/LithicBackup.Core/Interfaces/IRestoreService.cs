@@ -173,12 +173,13 @@ public class RestorableFile
 /// and the disc whose identity file names <see cref="PhysicalDiscId"/> (null
 /// for one burned before discs carried an identity: known by its label alone).
 /// <see cref="Files"/> of the restore's files are to come off it;
-/// <see cref="AFile"/>, the path on the disc of one of them (null for none to
-/// name), by which a folder its files were copied to, or a simulated disc's
+/// <see cref="Samples"/>, the paths on the disc of some of them (none for none
+/// to name), by which a folder its files were copied to, or a simulated disc's
 /// session, can be told. <see cref="Problem"/>, when it is asked for again, says
 /// what was wrong with what was given (another disc, a folder that cannot be read).
 /// </summary>
-public sealed record DiscNeeded(string Label, string? PhysicalDiscId, int Files, string? AFile, string? Problem);
+public sealed record DiscNeeded(
+    string Label, string? PhysicalDiscId, int Files, IReadOnlyList<string> Samples, string? Problem);
 
 /// <summary>
 /// Ask the user for the disc <paramref name="needed"/> describes: the root its
@@ -197,6 +198,13 @@ public class RestoreResult
     public int FilesRestored { get; init; }
     public long BytesRestored { get; init; }
     public IReadOnlyList<string> Errors { get; init; } = [];
+
+    /// <summary>
+    /// What went wrong that the restore made up for: files restored from
+    /// another copy, their own unreadable or not what was backed up, a line for
+    /// each disc that held such copies (a disc that may be going bad).
+    /// </summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
 }
 
 /// <summary>
@@ -210,14 +218,4 @@ public class RestoreProgress
     public long BytesCompleted { get; init; }
     public long TotalBytes { get; init; }
     public double Percentage { get; init; }
-
-    /// <summary>
-    /// Disc ID that needs to be inserted. Null if no disc change is needed.
-    /// </summary>
-    public int? RequiredDiscId { get; init; }
-
-    /// <summary>
-    /// Label of the disc that needs to be inserted.
-    /// </summary>
-    public string? RequiredDiscLabel { get; init; }
 }

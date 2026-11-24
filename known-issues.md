@@ -1,5 +1,41 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: a disc with one file gone from it was refused whole, and damaged copies made up for went unsaid (seen and fixed 2026-11-23)
+
+Found by the Fable review (xhigh) of d0e517c..818f169. The rule that a disc
+must hold the file the restore reads off it (818f169) looked at one file:
+the right disc, that file gone from it, was refused whole and called another
+disc, every other file on it skipped. Some of a sample of its files must be
+there now, one gone failing alone
+(an-in-app-restore-reads-a-disc-a-file-is-gone-from). A file restored from
+another copy, its own unreadable or wrong, was reported as nothing at all, so
+a disc going bad went unnoticed; the restore's warnings name the disc
+(the takes-another-copy case).
+
+Also from that review:
+
+- Each file of a disc not had looked up every copy of its content and kept
+  them: K files of one content, K queries of K rows. Each content's copies are
+  looked up once a restore (an-in-app-restore-looks-up-the-copies-of-one-content-once).
+- While asking, the prompt said nothing of a wrong disc put in, and what it
+  said at first went stale; it says why the disc in a drive is not it as it
+  looks (disc_prompt_test, section 7).
+- A split file's read back, and a date or name the destination cannot take,
+  counted as the copy's fault, every other copy then read to fail the same
+  way (the takes-another-copy case, undatable).
+- Test Disc took a drive without an identity for a disc that carries one, and
+  tested it against the wrong records; it is held to the restore's identity
+  rule, an identity file that cannot be read refusing nothing.
+- Given the same root twice, the restore gave the disc up, though one drive
+  may hold another wrong disc the second time; it compares what is in it
+  (an-in-app-restore-asks-again-for-another-wrong-disc-in-the-same-drive).
+- Given every version of a path, the empty newest was written first and an
+  older over it; it restores the newest version alone
+  (an-in-app-restore-given-every-version-restores-the-newest).
+- The progress report's disc, which nothing read, went; the simulated
+  burner's volume names, kept in a dictionary of their own, are in each
+  disc's manifest.
+
 ## FIXED: a restore took a disc without an identity for one that has one, and the script asked for a multisession disc by labels it never carried (seen and fixed 2026-11-23)
 
 Found by the Opus review (max) of ebb359a..65a901e. A drive whose disc carries
