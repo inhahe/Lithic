@@ -645,6 +645,23 @@ public sealed class BackupWorker : BackgroundService
     }
 
     /// <summary>
+    /// <see cref="ReloadBackupSetsAsync"/> in the middle of a pass, where work is
+    /// waiting that must not be lost over it: when the sets cannot be read, that is
+    /// logged, and the pass goes on with them as last read.
+    /// </summary>
+    private async Task TryReloadBackupSetsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await ReloadBackupSetsAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not read the backup sets again; going on with them as last read.");
+        }
+    }
+
+    /// <summary>
     /// Adopt the exclusion rules of a set just reloaded, if they are not the ones
     /// in force. When they may let in files the old ones kept out, a continuous set
     /// is flagged for a full scan: the journal reported those files' changes when
@@ -1563,7 +1580,7 @@ public sealed class BackupWorker : BackgroundService
         // A full scan holds one pass for hours; volumes come and go meanwhile, and
         // sets are edited.
         _volumePresence.Clear();
-        await ReloadBackupSetsAsync(ct);
+        await TryReloadBackupSetsAsync(ct);
 
         var continuousSets = _sets.Values
             .Where(s => s.IsActive
@@ -2586,15 +2603,7 @@ public sealed class BackupWorker : BackgroundService
     private async Task<SetRun?> StartSetRunAsync(SetState state, bool stopForApp, CancellationToken ct)
     {
         int setId = state.BackupSet.Id;
-        try
-        {
-            await ReloadBackupSetsAsync(ct);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // The set as last read, then: the next pass logs what is wrong if it lasts.
-            _logger.LogWarning(ex, "Could not read the sets again before backing up set {Id}.", setId);
-        }
+        await TryReloadBackupSetsAsync(ct);
         if (!state.IsActive)
             return null;
         // Asked first without announcing anything: while the app holds the set,

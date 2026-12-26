@@ -1437,11 +1437,52 @@ await runner.Run("an-exclusion-saved-during-a-run-keeps-files-off-its-discs", as
         $"the catalog is on one of the {result.DiscsWritten} disc(s)");
 });
 
+await runner.Run("a-file-put-off-to-another-disc-and-then-excluded-asks-for-no-disc", async ws =>
+{
+    // The middle file of three grows as the first is staged, no longer fits, and
+    // is put off to a second disc. Excluded before the first is burned, it needs
+    // none: the catalog goes on the first, and no blank disc is asked for.
+    var burner = ws.NewBurner(b => b.ActualCapacityBytes = 400_000);
+    var srcs = ws.MakeTree(("y/a.bin", 70_000), ("y/b.log", 60_000), ("y/c.bin", 50_000));
+    var set = await ws.Catalog.CreateBackupSetAsync(new BackupSet
+    {
+        Name = "put-off", CreatedUtc = DateTime.UtcNow, JobOptions = new JobOptions(),
+    });
+    ws.BackupSetId = set.Id;
+    var orch = ws.BuildOrchestrator(burner);
+    var job = ws.JobFor(srcs, capacityBytes: 400_000, includeCatalog: true);
+    job.OptionsReadAtStamp = await ws.Catalog.GetBackupSetsChangeStampAsync();
+    var plan = await orch.PlanAsync(job);
+
+    var staged = new List<string>();
+    var result = await orch.ExecuteAsync(plan, new SyncProgress<BackupProgress>(p =>
+    {
+        if (p.CurrentFileActivity != "Staging files" || p.CurrentFile.Length == 0)
+            return;
+        staged.Add(Path.GetFileName(p.CurrentFile));
+        if (staged.Count == 1)
+            File.WriteAllBytes(srcs[1], new byte[390_000]);
+        if (staged.Count == 3)
+        {
+            set.JobOptions.ExcludedExtensions.Add("*.log");
+            ws.Catalog.UpdateBackupSetMetadataAsync(set).GetAwaiter().GetResult();
+        }
+        Thread.Sleep(staged.Count == 3 ? 2500 : 600);   // past the report's cadence, or the save's look
+    }), requestBlankDisc: ws.BlankDiscs(burner));
+
+    ws.Assert(staged.SequenceEqual(["a.bin", "b.log", "c.bin"]), $"staged in order ({string.Join(", ", staged)})");
+    ws.Assert(result.Success && result.DiscsWritten == 1 && result.FilesExcludedSincePlanned == 1
+              && ws.BlankDiscRequests.Count == 0,
+        $"one disc, nothing asked, one left out ({result.DiscsWritten}, {ws.BlankDiscRequests.Count}, "
+        + $"{result.FilesExcludedSincePlanned}; {string.Join("; ", result.FailedFiles.Select(f => f.Error))})");
+    ws.Assert(Workspace.CatalogOn(burner, 1, "Disc-001") is not null, "the catalog is on it");
+});
+
 foreach (var staging in new[] { DiscStagingMode.TemporaryCopy, DiscStagingMode.InPlace })
 await runner.Run($"a-cancel-while-staging-is-no-failed-file-{staging}", async ws =>
 {
-    // Cancelled as a file is being staged: the run ends, cancelled. It used to
-    // take the file for one that failed, and ask what to do about it.
+    // Cancelled as a file is being staged: the run ends, cancelled. The file did
+    // not fail, and there is nothing to ask about it.
     var burner = ws.NewBurner();
     var srcs = ws.MakeTree(("q/a.bin", 90_000), ("q/b.bin", 90_000));
     var set = await ws.Catalog.CreateBackupSetAsync(new BackupSet { Name = "cancel-staging", CreatedUtc = DateTime.UtcNow });

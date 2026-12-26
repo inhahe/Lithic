@@ -311,6 +311,13 @@ public class BackupOrchestrator : IBackupOrchestrator
         await using var exclusions = await LiveExclusions.StartAsync(_catalog, plan.Job, ct);
         bool ExcludedNow(ScannedFile f) => consolidating is null && exclusions.ExcludesPlanned(f.FullPath);
         var excludedSincePlanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void DropExcluded(List<ScannedFile> putOff) => putOff.RemoveAll(f =>
+        {
+            if (!ExcludedNow(f))
+                return false;
+            excludedSincePlanned.Add(f.FullPath);
+            return true;
+        });
 
         // Whether a planned file will still be burned when its disc comes: there,
         // not excluded since, and for a consolidation (which takes no changed
@@ -439,6 +446,8 @@ public class BackupOrchestrator : IBackupOrchestrator
                 // part-written). A fresh disc is waited for, big enough. The disc in
                 // the drive is never erased: nothing says which disc it is, and its
                 // files' records would point at nothing.
+                DropExcluded(overflowFiles);
+                DropExcluded(reQueuedFiles);
                 long plannedBytes = carry is not null
                     ? discCapacity
                     : Math.Min(discCapacity, (allocation?.TotalBytes ?? 0)
@@ -1079,8 +1088,11 @@ public class BackupOrchestrator : IBackupOrchestrator
                     }
                 }
 
-                // Excluded while the disc was being staged: off it again. (Not a
-                // split file, whose first part may be on a disc already.)
+                // Excluded while the disc was being staged: off it again, and not on a
+                // later one. (Not a split file, whose first part may be on a disc
+                // already.)
+                DropExcluded(overflowFiles);
+                DropExcluded(reQueuedFiles);
                 for (int j = stagedFiles.Count - 1; j >= 0; j--)
                 {
                     if (stagedFiles[j] is { Split: null } staged && ExcludedNow(staged.Source))

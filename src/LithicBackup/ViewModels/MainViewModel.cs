@@ -502,18 +502,21 @@ public class MainViewModel : ViewModelBase
     /// known-issues.md). A failed read is reported, not thrown, and the caller
     /// carries on with the copy it has.
     /// </summary>
-    private async Task RefreshFromCatalogAsync(BackupSet set, string beforeWhat)
+    /// <returns>Whether the copy is now what the catalog has.</returns>
+    private async Task<bool> RefreshFromCatalogAsync(BackupSet set, string beforeWhat)
     {
         try
         {
             var fresh = await _catalog.GetBackupSetAsync(set.Id);
             if (fresh is not null)
                 CopyPersistedFields(fresh, set);
+            return fresh is not null;
         }
         catch (Exception ex)
         {
             StatusText = $"Could not refresh \"{set.Name}\" from the catalog "
                          + $"before {beforeWhat}: {ex.Message}";
+            return false;
         }
     }
 
@@ -4054,7 +4057,8 @@ public class MainViewModel : ViewModelBase
         // works from it: the plan, the source-drive remap, and that remap's full
         // write, which would otherwise put the stale selection back.
         long readAtStamp = await _catalog.GetBackupSetsChangeStampAsync();
-        await RefreshFromCatalogAsync(backupSet, "backing up");
+        if (!await RefreshFromCatalogAsync(backupSet, "backing up"))
+            readAtStamp = -1;   // older than that: the run reads the saved rules at its first look
 
         backupSet.JobOptions ??= new JobOptions();
         var opts = backupSet.JobOptions;
@@ -7090,8 +7094,11 @@ public class MainViewModel : ViewModelBase
     {
         try
         {
-            // Off the UI thread: it parses the set's selection tree.
-            if (await Task.Run(() => _catalog.GetBackupSetAsync(row.Id)) is { } set)
+            // Off the UI thread: it parses the set's selection tree. What another
+            // reload put on the row meanwhile is newer, and stays.
+            var before = row.Model;
+            if (await Task.Run(() => _catalog.GetBackupSetAsync(row.Id)) is { } set
+                && ReferenceEquals(row.Model, before))
                 row.UpdateModel(set);
         }
         catch
