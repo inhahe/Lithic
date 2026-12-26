@@ -324,6 +324,10 @@ public class BackupOrchestrator : IBackupOrchestrator
                 || (info.Length == f.SizeBytes && info.LastWriteTimeUtc == f.LastWriteUtc));
         }
 
+        // Whether staging a file ended because the run was cancelled, which is no
+        // failure of the file and nothing to ask about.
+        bool Cancelled(Exception ex) => ex is OperationCanceledException && ct.IsCancellationRequested;
+
         // Whether a disc of this run has the catalog, or the run said why not.
         bool catalogAccountedFor = false;
 
@@ -646,7 +650,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 newCarry, stagedFiles, stagingDir, discCapacity, ct);
                             continue;
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (!Cancelled(ex))
                         {
                             failedFiles.Add(new FailedFile
                             {
@@ -840,7 +844,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                 });
                             }
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (!Cancelled(ex))
                         {
                             // Determine what action to take.
                             BurnFailureAction action;
@@ -925,7 +929,7 @@ public class BackupOrchestrator : IBackupOrchestrator
                                             ContentSize = zipped.ContentSize,
                                         });
                                     }
-                                    catch (Exception zipEx)
+                                    catch (Exception zipEx) when (!Cancelled(zipEx))
                                     {
                                         // Zip also failed — ask user what to do.
                                         // Only offer Skip / Skip All / Abort (zip

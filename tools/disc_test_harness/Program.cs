@@ -1437,6 +1437,32 @@ await runner.Run("an-exclusion-saved-during-a-run-keeps-files-off-its-discs", as
         $"the catalog is on one of the {result.DiscsWritten} disc(s)");
 });
 
+foreach (var staging in new[] { DiscStagingMode.TemporaryCopy, DiscStagingMode.InPlace })
+await runner.Run($"a-cancel-while-staging-is-no-failed-file-{staging}", async ws =>
+{
+    // Cancelled as a file is being staged: the run ends, cancelled. It used to
+    // take the file for one that failed, and ask what to do about it.
+    var burner = ws.NewBurner();
+    var srcs = ws.MakeTree(("q/a.bin", 90_000), ("q/b.bin", 90_000));
+    var set = await ws.Catalog.CreateBackupSetAsync(new BackupSet { Name = "cancel-staging", CreatedUtc = DateTime.UtcNow });
+    ws.BackupSetId = set.Id;
+    var orch = ws.BuildOrchestrator(burner);
+    var plan = await orch.PlanAsync(ws.JobFor(srcs, stagingMode: staging));
+    using var cts = new CancellationTokenSource();
+    int asked = 0;
+    bool cancelled = false;
+    try
+    {
+        await orch.ExecuteAsync(plan,
+            new SyncProgress<BackupProgress>(p => { if (p.CurrentFile.EndsWith(".bin")) cts.Cancel(); }),
+            onFailure: (_, _, _) => { asked++; return Task.FromResult(new FailureDecision { Action = BurnFailureAction.Skip }); },
+            requestBlankDisc: ws.BlankDiscs(burner), ct: cts.Token);
+    }
+    catch (OperationCanceledException) { cancelled = true; }
+    ws.Assert(cancelled && asked == 0, $"cancelled, with nothing asked (cancelled {cancelled}, asked {asked} time(s))");
+    ws.Assert((await ws.Catalog.GetAllFilesForBackupSetAsync(ws.BackupSetId)).Count == 0, "and nothing recorded");
+});
+
 await runner.Run("a-plan-with-no-disc-in-the-drive-takes-the-sets-own", async ws =>
 {
     // The set's discs hold 200 KB. Planned with nothing readable in the drive,

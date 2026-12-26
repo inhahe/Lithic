@@ -1,5 +1,13 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: cancelling a disc backup while it staged a file asked what to do about the "failed" file (seen and fixed 2026-12-26)
+
+Read in the code while making staging name its file. The staging loop's
+catch-alls took the cancel for a failure of the file being copied, zipped,
+hashed in place or split, and asked Skip, Retry, Zip or Abort before the run
+could end. They leave a cancel of the run alone now
+(`disc_test_harness`, a-cancel-while-staging-is-no-failed-file).
+
 ## FIXED: an exclusion did not reach a backup that was already running, or one waiting behind another set's (seen and fixed 2026-12-26)
 
 The user asked for the exclusion list to be respected as soon as it changes,
