@@ -1333,13 +1333,17 @@ Largest Files write nothing before their Save.)
 * **`LiveExclusions` follows the set's saved rules through a scan and a copy**, for
   a job made from saved options: `BackupJob.OptionsReadAtStamp`, the catalog's
   change stamp before those options were read. It looks every second, which is one
-  `PRAGMA` until a set has been written, by either process. A job without the
-  stamp keeps its own rules: the editor's size check runs on edits not saved yet.
+  `PRAGMA` while the stamp holds. In the app it seldom does while the Worker is
+  busy (the Worker's journal cursors are in the same database), so a look reads the
+  set's options: measured, 0.01 ms beside a 0.6 MB selection and 2.3 ms beside
+  5 MB. A job without the stamp keeps its own rules: the editor's size check runs
+  on edits not saved yet.
 * **The file being read or copied is stopped too.** Its reads and writes take
   `LiveExclusions.Reading.Token`, not the run's. A copy cut short takes its temp
   file with it, and leaves the versions already backed up as a failed copy would:
   recorded where they are. Pass that token to any new read of a source file in
-  the copy loop.
+  the copy loop, and expect it to fire at any await: `StoreBlockAsync` heeds it
+  only between blocks, since part of a block under its name would pass for it.
 * **What a rule newly excludes is left out, not failed**, and counted in
   `BackupResult.FilesExcludedSincePlanned`, which the Worker and the app log. Copies
   already on the destination stay, as when any rule is added: Cleanup lists them.

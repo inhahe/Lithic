@@ -5,6 +5,7 @@ using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 using LithicBackup.Infrastructure.Data;
+using LithicBackup.Infrastructure.Deduplication;
 using LithicBackup.Infrastructure.FileSystem;
 
 namespace LithicBackup.Services;
@@ -3529,28 +3530,39 @@ public class DirectoryBackupService
     // -------------------------------------------------------------------
 
     /// <summary>
-    /// Whether a block goes into the store: it is not there, or it is there from
-    /// a batch that was never made durable, its data perhaps lost
-    /// (<see cref="SuspectWrites"/>).
+    /// Whether a block of <paramref name="length"/> bytes goes into the store: it is
+    /// not there, or not whole, or it is there from a batch that was never made
+    /// durable, its data perhaps lost (<see cref="SuspectWrites"/>).
     /// </summary>
     /// <param name="known">Whether the dedup analysis found the block in the store (or earlier in the file).</param>
-    private static bool BlockNeedsWriting(bool known, string blockPath, SuspectWrites suspect) =>
-        suspect.Contains(blockPath) || (!known && !File.Exists(blockPath));
+    private static bool BlockNeedsWriting(bool known, string blockPath, int length, SuspectWrites suspect) =>
+        suspect.Contains(blockPath) || (!known && !BlockDeduplicationEngine.IsStored(blockPath, length));
 
     /// <summary>
-    /// Put a block into the store. One already there (a suspect one) is replaced
-    /// only once its replacement is on the disk: manifests recorded since may
-    /// resolve to it, and a drive lost during a rewrite in place would leave them
-    /// nothing.
+    /// Put a block into the store, whole or not at all: a part of one under its
+    /// name would pass for the block. One already there (a suspect one, or not
+    /// whole) is replaced only once its replacement is on the disk: manifests
+    /// recorded since may resolve to it, and a drive lost during a rewrite in place
+    /// would leave them nothing.
     /// </summary>
+    /// <param name="ct">Heeded before the block is written, not in the middle.</param>
     private static async Task StoreBlockAsync(string blockPath, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         bool replacing = File.Exists(blockPath);
         string target = replacing ? blockPath + ".lbtmp" : blockPath;
-        await using (var dst = new FileStream(
-                         target, FileMode.Create, FileAccess.Write,
-                         FileShare.None, bufferSize: 81920, useAsync: true))
-            await dst.WriteAsync(data, ct);
+        try
+        {
+            await using var dst = new FileStream(
+                target, FileMode.Create, FileAccess.Write,
+                FileShare.None, bufferSize: 81920, useAsync: true);
+            await dst.WriteAsync(data, CancellationToken.None);
+        }
+        catch
+        {
+            TryDeleteFile(target);   // the destination full, say
+            throw;
+        }
         if (replacing)
         {
             if (!DurableFlush.TryFlushPath(target, out string? why))
@@ -3612,7 +3624,7 @@ public class DirectoryBackupService
             if (len <= 0) break;
 
             string blockPath = Path.Combine(blockStoreDir, block.Hash + ".blk");
-            if (BlockNeedsWriting(block.IsExisting, blockPath, suspect))
+            if (BlockNeedsWriting(block.IsExisting, blockPath, len, suspect))
                 await StoreBlockAsync(blockPath, content.AsMemory(offset, len), ct);
 
             offset += len;

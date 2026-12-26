@@ -74,7 +74,7 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
             // The block store is the index: a block exists if its file is
             // already on disk, or it was already emitted as new in this recipe.
             string blockPath = Path.Combine(blockStoreDir, blockHashHex + ".blk");
-            bool existing = seenThisRecipe.Contains(blockHashHex) || File.Exists(blockPath);
+            bool existing = seenThisRecipe.Contains(blockHashHex) || IsStored(blockPath, bytesRead);
             if (onBlock is not null)
                 await onBlock(blockHashHex, buffer.AsMemory(0, bytesRead), existing);
 
@@ -133,7 +133,7 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
                 SHA256.HashData(content.AsSpan(offset, len))).ToLowerInvariant();
 
             string blockPath = Path.Combine(blockStoreDir, blockHashHex + ".blk");
-            bool existing = seenThisRecipe.Contains(blockHashHex) || File.Exists(blockPath);
+            bool existing = seenThisRecipe.Contains(blockHashHex) || IsStored(blockPath, len);
 
             if (existing)
             {
@@ -161,6 +161,15 @@ public class BlockDeduplicationEngine : IDeduplicationEngine
             BytesSaved = bytesSaved,
         };
     }
+
+    /// <summary>
+    /// Whether the store holds a block of <paramref name="length"/> bytes at
+    /// <paramref name="blockPath"/>, which its hash names. A file of another length
+    /// is one whose writing was cut short, and holds nobody's content: taken for
+    /// the block, it would be what every file with that block restores.
+    /// </summary>
+    public static bool IsStored(string blockPath, int length)
+        => new FileInfo(blockPath) is { Exists: true } file && file.Length == length;
 
     /// <summary>
     /// Read exactly <paramref name="buffer"/>.Length bytes (or fewer at EOF).

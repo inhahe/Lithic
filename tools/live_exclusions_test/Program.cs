@@ -1,8 +1,7 @@
 // A backup follows its set's exclusion rules while it runs (LiveExclusions).
 //
-// A run used to compile the rules once, as it was planned, and hold them to its
-// end: hours, on a large set, of copying a folder the user had excluded because
-// the run was seen to be copying it.
+// A run can go on for hours, and what the user excludes meanwhile is often what
+// it is seen to be copying.
 //
 //   1. ExclusionRules.MayLetInWhatWasKeptOutBy, which decides whether an edit
 //      calls for a full scan: named cases, then random edits checked against what
@@ -19,6 +18,8 @@
 //   9. A job whose rules are its own (a size check of unsaved edits) ignores the
 //      saved ones.
 //  10. A cancel is still a cancel.
+//  11. A deduplication block is stored whole or not at all, and one left
+//      part-written is not taken for the block.
 
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
@@ -54,6 +55,7 @@ try
     await TargetedCaseAsync();
     await OwnRulesCaseAsync();
     await CancelCaseAsync();
+    await BlockStoreCaseAsync();
 }
 finally
 {
@@ -375,6 +377,45 @@ async Task CancelCaseAsync()
     }
     catch (BackupCanceledException ex) { cancelled = ex; }
     Check(cancelled is { CopyFinished: false } && rig.Stored("big.bin").Count == 0, "ends the run as cancelled");
+}
+
+async Task BlockStoreCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 11. the block store ===");
+    using var rig = await RigAsync("blocks");
+    var store = typeof(DirectoryBackupService).GetMethod("StoreBlockAsync",
+        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+    string stopped = Path.Combine(rig.Destination, "stopped.blk");
+    bool threw = false;
+    try { await (Task)store.Invoke(null, [stopped, new ReadOnlyMemory<byte>(new byte[65536]), new CancellationToken(true)])!; }
+    catch (OperationCanceledException) { threw = true; }
+    Check(threw && !File.Exists(stopped), "a block stopped before it was written leaves no file of its name");
+
+    // Two files of the same blocks, each with one of its own.
+    var shared = new byte[4 * 65536];
+    new Random(1).NextBytes(shared);
+    byte[] Content(byte own) => [.. shared, .. Enumerable.Repeat(own, 65536)];
+    string first = rig.File(@"a\first.bin"), second = rig.File(@"b\second.bin");
+    File.WriteAllBytes(first, Content(1));
+    File.WriteAllBytes(second, Content(2));
+    static void Blocks(BackupJob j) => j.EnableDeduplication = true;
+    await rig.RunAsync(job: Blocks);
+    var stored = rig.Stored(".blk");
+    foreach (var block in stored)
+        using (var cut = new FileStream(block, FileMode.Open))
+            cut.SetLength(block == stored[0] ? 0 : 1000);
+    // Two more, so that what they share is a duplicate whatever the store holds.
+    File.WriteAllBytes(rig.File(@"c\third.bin"), Content(3));
+    File.WriteAllBytes(rig.File(@"d\fourth.bin"), Content(4));
+    var result = await rig.RunAsync(job: Blocks);
+    var whole = rig.Stored(".blk").Where(b => new FileInfo(b).Length == 65536
+        && Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(b)))
+            .Equals(Path.GetFileNameWithoutExtension(b), StringComparison.OrdinalIgnoreCase)).ToList();
+    Check(result.Success && stored.Count >= 4 && rig.Stored("third.bin.dedup").Count == 1 && rig.Stored("fourth.bin.dedup").Count == 1
+          && whole.Count >= 4
+          && rig.Stored(".lbtmp").Count == 0,
+        $"blocks left part-written are written again when a file has them ({whole.Count} whole of {rig.Stored(".blk").Count})");
 }
 
 async Task<Rig> RigAsync(string name)

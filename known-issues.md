@@ -1,5 +1,22 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: a backup stopped while it wrote a deduplication block left part of the block, which later files then took for it (seen and fixed 2026-12-26)
+
+Found by the Opus review (max) of 59e77b4..b940ccb. A block went into the
+store under its final name as it was written, and a block counted as stored if a
+file of that name existed. So a cancel, or a destination filling up, in the
+middle of one left an empty or cut-off `_blocks/{hash}.blk`, and every file with
+that block backed up from then on pointed at it instead of storing its own:
+restored, it would have been damaged. Sets with block-level deduplication only.
+Following the exclusion list would have made it common, since a rule can stop a
+file at any moment.
+
+A block is written whole or removed, and a file of another length than the block
+is not taken for it, so one left behind by an earlier version is written again
+the next time a file that has it is stored in blocks
+(`live_exclusions_test` 11). Until then, Verify Integrity reports such a block
+when it checks file contents, under the first file it meets that has it.
+
 ## FIXED: backup times were shown in UTC, and a row's "Last:" missed the background service's backups (seen and fixed 2026-12-26)
 
 Seen while adding to the row's status line. The day a set was last backed up,
