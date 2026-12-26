@@ -243,8 +243,7 @@ public class DirectoryBackupService
         {
             // No pre-computed diff — scan and compute from scratch.
             progress?.Report(new BackupProgress { StatusMessage = "Scanning source files..." });
-            var scanned = await _scanner.ScanAsync(
-                job.Sources, progress: null, ct, exclusions.Excludes, exclusions.PrunesDirectory);
+            var scanned = await exclusions.ScanAsync(_scanner, job.Sources, progress: null, ct);
 
             progress?.Report(new BackupProgress { StatusMessage = "Computing changes..." });
             if (job.BackupSetId.HasValue)
@@ -2422,12 +2421,7 @@ public class DirectoryBackupService
     {
         IReadOnlyList<ScannedFile> scanned;
         await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
-        {
-            scanned = await _scanner.ScanAsync(
-                job.Sources, progress: scanProgress, ct, exclusions.Excludes, exclusions.PrunesDirectory);
-            // Found before a rule saved during the scan excluded it.
-            scanned = scanned.Where(f => !exclusions.ExcludesPlanned(f.FullPath)).ToList();
-        }
+            scanned = await exclusions.ScanAsync(_scanner, job.Sources, scanProgress, ct);
 
         BackupDiff diff;
         if (job.BackupSetId.HasValue)
@@ -2849,22 +2843,18 @@ public class DirectoryBackupService
         // copy path, where the same filter drops exactly the excluded ones and
         // keeps the rest. Relocating the remainder and releasing only some would
         // have to split one atomic catalog transaction into two.
-        var isExcluded = BuildExclusionFilter(job);
-        if (isExcluded is not null)
-        {
-            string? excludedLanding = records
-                .Select(r => isDirectory
-                    ? RemapPathPrefix(r.SourcePath, oldPath, newPath)
-                    : newPath)
-                .FirstOrDefault(isExcluded);
+        string? excludedLanding = records
+            .Select(r => isDirectory
+                ? RemapPathPrefix(r.SourcePath, oldPath, newPath)
+                : newPath)
+            .FirstOrDefault(ExclusionRules.Of(job.ExcludedExtensions, job.TierSets).Excludes);
 
-            if (excludedLanding is not null)
-            {
-                trace?.Invoke(
-                    $"new path '{excludedLanding}' matches the set's exclusion rules -> " +
-                    "ExcludedAtDestination (releasing the backup instead of relocating it).");
-                return TargetedMoveOutcome.ExcludedAtDestination;
-            }
+        if (excludedLanding is not null)
+        {
+            trace?.Invoke(
+                $"new path '{excludedLanding}' matches the set's exclusion rules -> " +
+                "ExcludedAtDestination (releasing the backup instead of relocating it).");
+            return TargetedMoveOutcome.ExcludedAtDestination;
         }
 
         // Directory backups only ever produce plain / .dedup / .fileref records

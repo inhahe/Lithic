@@ -675,15 +675,15 @@ public sealed class BackupWorker : BackgroundService
             return;
 
         var rules = ExclusionRules.Of(set.JobOptions);
-        if (state.Rules is { } old && state.IsActive
+        if (state.Rules is { } old
             && set.JobOptions?.Schedule is { Mode: ScheduleMode.Continuous }
             && rules.MayLetInWhatWasKeptOutBy(old))
         {
             state.NeedsReconcile = true;
             state.RulesLoosenedSincePlan = true;
             _logger.LogInformation(
-                "The exclusions of \"{Name}\" were changed to leave out less; running a full backup to pick up "
-                + "the files they no longer exclude.", set.Name);
+                "The exclusions of \"{Name}\" were changed to leave out less; its next backup is a full one, to pick "
+                + "up the files they no longer exclude.", set.Name);
         }
         state.Rules = rules;
     }
@@ -3068,7 +3068,7 @@ public sealed class BackupWorker : BackgroundService
             ExcludedExtensions = opts.ExcludedExtensions,
             RetentionTiers = opts.RetentionTiers,
             TierSets = opts.TierSets,
-            OptionsReadAtStamp = _loadedSetsStamp,
+            FollowSavedExclusions = true,
             // Machine-global memory budget + disc staging mode so scheduled
             // backups honor the same limits and burn-in-place preference.
             MemoryBudget = machineSettings.MemoryBudget,

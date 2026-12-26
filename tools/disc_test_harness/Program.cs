@@ -1409,7 +1409,7 @@ await runner.Run("an-exclusion-saved-during-a-run-keeps-files-off-its-discs", as
     ws.BackupSetId = set.Id;
     var orch = ws.BuildOrchestrator(burner);
     var job = ws.JobFor(srcs, capacityBytes: 200_000, includeCatalog: true);
-    job.OptionsReadAtStamp = await ws.Catalog.GetBackupSetsChangeStampAsync();
+    job.FollowSavedExclusions = true;
     var plan = await orch.PlanAsync(job);
 
     string? staging = null;
@@ -1418,7 +1418,7 @@ await runner.Run("an-exclusion-saved-during-a-run-keeps-files-off-its-discs", as
         if (staging is not null || p.CurrentFileActivity != "Staging files" || p.CurrentFile.Length == 0)
             return;
         staging = p.CurrentFile;
-        set.JobOptions.ExcludedExtensions.Add("*.tmp");
+        set.JobOptions!.ExcludedExtensions.Add("*.tmp");
         ws.Catalog.UpdateBackupSetMetadataAsync(set).GetAwaiter().GetResult();
         Thread.Sleep(2500);
     }), requestBlankDisc: ws.BlankDiscs(burner));
@@ -1451,7 +1451,7 @@ await runner.Run("a-file-put-off-to-another-disc-and-then-excluded-asks-for-no-d
     ws.BackupSetId = set.Id;
     var orch = ws.BuildOrchestrator(burner);
     var job = ws.JobFor(srcs, capacityBytes: 400_000, includeCatalog: true);
-    job.OptionsReadAtStamp = await ws.Catalog.GetBackupSetsChangeStampAsync();
+    job.FollowSavedExclusions = true;
     var plan = await orch.PlanAsync(job);
 
     var staged = new List<string>();
@@ -1464,7 +1464,7 @@ await runner.Run("a-file-put-off-to-another-disc-and-then-excluded-asks-for-no-d
             File.WriteAllBytes(srcs[1], new byte[390_000]);
         if (staged.Count == 3)
         {
-            set.JobOptions.ExcludedExtensions.Add("*.log");
+            set.JobOptions!.ExcludedExtensions.Add("*.log");
             ws.Catalog.UpdateBackupSetMetadataAsync(set).GetAwaiter().GetResult();
         }
         Thread.Sleep(staged.Count == 3 ? 2500 : 600);   // past the report's cadence, or the save's look

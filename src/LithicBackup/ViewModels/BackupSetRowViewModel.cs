@@ -51,6 +51,15 @@ public class BackupSetRowViewModel : ViewModelBase
         OnPropertyChanged(nameof(IsAutomationHeld));
     }
 
+    /// <summary>The set was backed up at <paramref name="utc"/>, if that is later than the row knows of.</summary>
+    public void NoteBackup(DateTime utc)
+    {
+        if (Model.LastBackupUtc >= utc)
+            return;
+        Model.LastBackupUtc = utc;
+        OnPropertyChanged(nameof(LastBackupLocal));
+    }
+
     private bool _isRunning;
     /// <summary>
     /// True from the moment a backup starts (scan phase) until the completed

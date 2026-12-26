@@ -51,12 +51,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         // 1. Scan source directories (global + tier-set exclusions).
         IReadOnlyList<ScannedFile> scanned;
         await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
-        {
-            scanned = await _scanner.ScanAsync(
-                job.Sources, progress: scanProgress, ct, exclusions.Excludes, exclusions.PrunesDirectory);
-            // Found before a rule saved during the scan excluded it.
-            scanned = scanned.Where(f => !exclusions.ExcludesPlanned(f.FullPath)).ToList();
-        }
+            scanned = await exclusions.ScanAsync(_scanner, job.Sources, scanProgress, ct);
 
         // 2. Compute diff against existing catalog (if this is an existing set).
         BackupDiff diff;

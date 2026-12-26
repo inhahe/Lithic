@@ -1177,6 +1177,25 @@ async Task PartC()
         int scans = rig.Log.Count("Starting backup for") - scansBefore;
         Check(scans == 1, $"C19 one full backup, not one after another ({scans})");
 
+        // Removed while the set is switched off: once it is on again.
+        async Task SwitchAsync(bool on)
+        {
+            var saved = (await rig.Repo.GetBackupSetAsync(rig.SetId))!;
+            saved.JobOptions!.Schedule!.Enabled = on;
+            await rig.Repo.UpdateBackupSetMetadataAsync(saved);
+            await Task.Delay(TimeSpan.FromSeconds(7));
+        }
+        await SaveExclusionsAsync(e => e.Add("*.skip"));
+        await Task.Delay(TimeSpan.FromSeconds(7));
+        File.WriteAllText(Path.Combine(src, "kept-out.skip"), "kept out");
+        await SwitchAsync(on: false);
+        await SaveExclusionsAsync(e => e.Clear());
+        await Task.Delay(TimeSpan.FromSeconds(7));
+        bool notYet = FindFile(dst, "kept-out.skip") is null;
+        await SwitchAsync(on: true);
+        bool pickedLater = await WaitUntil(() => FindFile(dst, "kept-out.skip") is not null, TimeSpan.FromSeconds(60));
+        Check(notYet && pickedLater, $"C19 removed while the set is switched off, once it is on again (not before {notYet}, then {pickedLater})");
+
         stopPipe.Cancel();
         await Task.WhenAll(serving, following);
         await rig.DisposeAsync();
@@ -1249,6 +1268,9 @@ async Task PartE()
     Check(Text(board, 7) == @"Backing up: C:\src\a.txt", $"E2 the copy its file ({Text(board, 7)})");
     run.Report(new BackupProgress { CurrentFile = @"C:\src\b.txt", BytesTotalAll = 1000, OverallPercentage = 37.4, CurrentFileActivity = "Checking for duplicates" });
     Check(Text(board, 7) == @"Checking for duplicates (37%): C:\src\b.txt", $"E2 and how far the run has got ({Text(board, 7)})");
+    run.Report(new BackupProgress { CurrentFile = @"C:\src\b.txt", BytesTotalAll = 1000, OverallPercentage = 99.7 });
+    Check(Text(board, 7) == @"Backing up (99%): C:\src\b.txt", $"E2 without saying 100% before the end ({Text(board, 7)})");
+    run.Report(new BackupProgress { CurrentFile = @"C:\src\b.txt", BytesTotalAll = 1000, OverallPercentage = 37.4, CurrentFileActivity = "Checking for duplicates" });
     run.Report(new BackupProgress { Advisory = "slow" });
     Check(Text(board, 7) == @"Checking for duplicates (37%): C:\src\b.txt", "E2 an advisory changes nothing");
 

@@ -1331,13 +1331,12 @@ the run was seen to be copying it. (Saved is when it counts: the editor and
 Largest Files write nothing before their Save.)
 
 * **`LiveExclusions` follows the set's saved rules through a scan and a copy**, for
-  a job made from saved options: `BackupJob.OptionsReadAtStamp`, the catalog's
-  change stamp before those options were read. It looks every second, which is one
-  `PRAGMA` while the stamp holds. In the app it seldom does while the Worker is
-  busy (the Worker's journal cursors are in the same database), so a look reads the
-  set's options: measured, 0.01 ms beside a 0.6 MB selection and 2.3 ms beside
-  5 MB. A job without the stamp keeps its own rules: the editor's size check runs
-  on edits not saved yet.
+  a backup of the set (`BackupJob.FollowSavedExclusions`). It reads them as the run
+  starts, and looks every second, which is one `PRAGMA` while the catalog's change
+  stamp holds. In the app it seldom does while the Worker is busy (the Worker's
+  journal cursors are in the same database), so a look reads the set's options:
+  measured, 0.01 ms beside a 0.6 MB selection and 2.3 ms beside 5 MB. Any other
+  job keeps its own rules: the editor's size check runs on edits not saved yet.
 * **The file being read or copied is stopped too.** Its reads and writes take
   `LiveExclusions.Reading.Token`, not the run's. A copy cut short takes its temp
   file with it, and leaves the versions already backed up as a failed copy would:
@@ -1353,7 +1352,9 @@ Largest Files write nothing before their Save.)
   decides, on the safe side: it says no only when the new rules cannot let in
   anything the old ones kept out. Other sets find the files at their next
   scheduled backup. An edit made while the scan runs has a second one follow it
-  (`RulesLoosenedSincePlan`), since the first had passed some folders already.
+  (`RulesLoosenedSincePlan`), since the first had passed some folders already. One
+  made while the service is not running is not seen as an edit, there being
+  nothing to compare with, and waits for the safety-net scan.
 * **A disc set's run leaves the file off** if it is excluded by the time its disc
   has been staged. A disc already burned keeps it, as does a file split over
   discs once its first part is placed.

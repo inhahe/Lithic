@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using LithicBackup.Core.Models;
 
@@ -6,8 +7,9 @@ namespace LithicBackup.Services;
 /// <summary>
 /// What a set leaves out of its backups - its excluded patterns, and the tier sets
 /// that exclude the files they match - with the tests built from them. Building
-/// compiles a regular expression per pattern, so an instance is kept for as long
-/// as the rules it was built from stand (<see cref="AreFrom"/>).
+/// compiles a regular expression or two per pattern, and a continuous set starts a
+/// run every few seconds, so the same rules are built once: <see cref="Of(JobOptions?)"/>
+/// returns the instance in use, if there is one. Immutable, and safe to share.
 /// </summary>
 public sealed class ExclusionRules
 {
@@ -18,11 +20,26 @@ public sealed class ExclusionRules
     /// <summary>The part of a tier set that decides which files it claims, and whether it excludes them.</summary>
     private sealed record TierSetRule(bool IsDefault, bool Excludes, List<string> Claims, List<string> Exempts);
 
+    /// <summary>The instances in use, by <see cref="_key"/>.</summary>
+    private static readonly ConcurrentDictionary<string, WeakReference<ExclusionRules>> InUse = new();
+
+    /// <summary>The rules made of these patterns and tier sets.</summary>
     /// <param name="excludedPatterns">The set's excluded patterns (<see cref="JobOptions.ExcludedExtensions"/>).</param>
     /// <param name="tierSets">Its tier sets, in the order they are tried.</param>
-    public ExclusionRules(IReadOnlyList<string> excludedPatterns, IReadOnlyList<VersionTierSet> tierSets)
+    public static ExclusionRules Of(IReadOnlyList<string> excludedPatterns, IReadOnlyList<VersionTierSet> tierSets)
     {
-        _key = KeyOf(excludedPatterns, tierSets);
+        string key = KeyOf(excludedPatterns, tierSets);
+        if (InUse.TryGetValue(key, out var known) && known.TryGetTarget(out var rules))
+            return rules;
+        rules = new ExclusionRules(key, excludedPatterns, tierSets);
+        InUse[key] = new WeakReference<ExclusionRules>(rules);
+        return rules;
+    }
+
+    private ExclusionRules(
+        string key, IReadOnlyList<string> excludedPatterns, IReadOnlyList<VersionTierSet> tierSets)
+    {
+        _key = key;
         // Copied: the caller's lists belong to options that are edited in place.
         _patterns = [.. excludedPatterns];
         _tierSets = [.. tierSets.Select(t =>
@@ -46,7 +63,7 @@ public sealed class ExclusionRules
 
     /// <summary>The rules of a set's saved options; those of a set with none leave out nothing but the hard exclusions.</summary>
     public static ExclusionRules Of(JobOptions? options)
-        => new(options?.ExcludedExtensions ?? [], options?.TierSets ?? []);
+        => Of(options?.ExcludedExtensions ?? [], options?.TierSets ?? []);
 
     private static string KeyOf(IReadOnlyList<string> excludedPatterns, IReadOnlyList<VersionTierSet> tierSets)
         => JsonSerializer.Serialize(new { excludedPatterns, tierSets });

@@ -502,21 +502,18 @@ public class MainViewModel : ViewModelBase
     /// known-issues.md). A failed read is reported, not thrown, and the caller
     /// carries on with the copy it has.
     /// </summary>
-    /// <returns>Whether the copy is now what the catalog has.</returns>
-    private async Task<bool> RefreshFromCatalogAsync(BackupSet set, string beforeWhat)
+    private async Task RefreshFromCatalogAsync(BackupSet set, string beforeWhat)
     {
         try
         {
             var fresh = await _catalog.GetBackupSetAsync(set.Id);
             if (fresh is not null)
                 CopyPersistedFields(fresh, set);
-            return fresh is not null;
         }
         catch (Exception ex)
         {
             StatusText = $"Could not refresh \"{set.Name}\" from the catalog "
                          + $"before {beforeWhat}: {ex.Message}";
-            return false;
         }
     }
 
@@ -3510,13 +3507,13 @@ public class MainViewModel : ViewModelBase
     /// job, by this app or another account's; while the file cannot be read, the
     /// settings last read stay, and the status line says so once.
     /// </remarks>
-    /// <param name="optionsReadAtStamp">
-    /// For a backup of the set as saved, see <see cref="BackupJob.OptionsReadAtStamp"/>:
-    /// it then follows the exclusion rules as they are saved. Null for a size
-    /// check, whose options may be the editor's, not saved yet.
+    /// <param name="followSavedExclusions">
+    /// True for a backup, which goes by the exclusion rules as saved
+    /// (<see cref="BackupJob.FollowSavedExclusions"/>). False for a size check,
+    /// whose rules may be the editor's, not saved yet.
     /// </param>
     private BackupJob BuildJob(
-        BackupSet backupSet, JobOptions opts, List<SourceSelection> sources, long? optionsReadAtStamp = null)
+        BackupSet backupSet, JobOptions opts, List<SourceSelection> sources, bool followSavedExclusions = false)
     {
         string? targetDir = opts.BackupRoot();
 
@@ -3544,7 +3541,7 @@ public class MainViewModel : ViewModelBase
             DeduplicationBlockSize = opts.DeduplicationBlockSize > 0
                 ? opts.DeduplicationBlockSize : 64 * 1024,
             ExcludedExtensions = opts.ExcludedExtensions,
-            OptionsReadAtStamp = optionsReadAtStamp,
+            FollowSavedExclusions = followSavedExclusions,
             RetentionTiers = opts.RetentionTiers,
             TierSets = opts.TierSets,
             MemoryBudget = machineSettings.MemoryBudget,
@@ -4056,9 +4053,7 @@ public class MainViewModel : ViewModelBase
         // pinning a folder, a selection corrected by hand), and everything below
         // works from it: the plan, the source-drive remap, and that remap's full
         // write, which would otherwise put the stale selection back.
-        long readAtStamp = await _catalog.GetBackupSetsChangeStampAsync();
-        if (!await RefreshFromCatalogAsync(backupSet, "backing up"))
-            readAtStamp = -1;   // older than that: the run reads the saved rules at its first look
+        await RefreshFromCatalogAsync(backupSet, "backing up");
 
         backupSet.JobOptions ??= new JobOptions();
         var opts = backupSet.JobOptions;
@@ -4153,7 +4148,7 @@ public class MainViewModel : ViewModelBase
         }
 
         // Build the BackupJob directly from saved JobOptions.
-        var job = BuildJob(backupSet, opts, sources, readAtStamp);
+        var job = BuildJob(backupSet, opts, sources, followSavedExclusions: true);
 
         bool isDir = job.TargetDirectory is not null;
 
@@ -7085,21 +7080,21 @@ public class MainViewModel : ViewModelBase
             // sets were last read, which nothing here does for the service's
             // backups. Once it says today, another one changes nothing.
             if (wasRunning && !row.HasServiceRun && row.LastBackupLocal?.Date != DateTime.Today)
-                _ = RefreshRowAsync(row);
+                _ = RefreshLastBackupAsync(row);
         }
     }
 
-    /// <summary>Read a row's set from the catalog again.</summary>
-    private async Task RefreshRowAsync(BackupSetRowViewModel row)
+    /// <summary>
+    /// Read from the catalog when a row's set was last backed up. That alone: the
+    /// row's model may be in use by an editor, or have been reloaded meanwhile.
+    /// </summary>
+    private async Task RefreshLastBackupAsync(BackupSetRowViewModel row)
     {
         try
         {
-            // Off the UI thread: it parses the set's selection tree. What another
-            // reload put on the row meanwhile is newer, and stays.
-            var before = row.Model;
-            if (await Task.Run(() => _catalog.GetBackupSetAsync(row.Id)) is { } set
-                && ReferenceEquals(row.Model, before))
-                row.UpdateModel(set);
+            // Off the UI thread: it parses the set's selection tree.
+            if ((await Task.Run(() => _catalog.GetBackupSetAsync(row.Id)))?.LastBackupUtc is { } lastBackup)
+                row.NoteBackup(lastBackup);
         }
         catch
         {

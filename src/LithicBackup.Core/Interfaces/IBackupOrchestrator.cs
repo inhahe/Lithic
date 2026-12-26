@@ -251,7 +251,7 @@ public class BackupResult
 
     /// <summary>
     /// Planned files that were not backed up because an exclusion rule saved
-    /// after the plan matches them (<see cref="Models.BackupJob.OptionsReadAtStamp"/>).
+    /// after the plan matches them (<see cref="Models.BackupJob.FollowSavedExclusions"/>).
     /// They are no failures.
     /// </summary>
     public int FilesExcludedSincePlanned { get; init; }

@@ -10,11 +10,10 @@ namespace LithicBackup.Services;
 /// the one being read or copied included.
 /// </summary>
 /// <remarks>
-/// Only for a job made from a set's saved options
-/// (<see cref="BackupJob.OptionsReadAtStamp"/>); any other job's own rules stand
-/// for its whole run. The look costs one PRAGMA until a set has been written, by
-/// this process or another. Rules that cannot be read leave the last ones in force
-/// and are looked for again a second later.
+/// Only for a job that says so (<see cref="BackupJob.FollowSavedExclusions"/>); any
+/// other job's own rules stand for its whole run. A look costs one PRAGMA while no
+/// set has been written, by this process or another. Rules that cannot be read
+/// leave the last ones in force and are looked for again a second later.
 /// </remarks>
 internal sealed class LiveExclusions : IAsyncDisposable
 {
@@ -24,7 +23,7 @@ internal sealed class LiveExclusions : IAsyncDisposable
     private readonly int? _setId;
     private readonly CancellationTokenSource _stop = new();
     private Task _following = Task.CompletedTask;
-    private long _seenStamp;
+    private long? _seenStamp;   // null before the first look, which always reads
 
     /// <summary>Guards the rules and the reading together, so that a reading begun as the rules change is stopped by one or the other.</summary>
     private readonly object _gate = new();
@@ -35,17 +34,14 @@ internal sealed class LiveExclusions : IAsyncDisposable
     private LiveExclusions(ICatalogRepository catalog, BackupJob job)
     {
         _catalog = catalog;
-        _rules = new ExclusionRules(job.ExcludedExtensions, job.TierSets);
-        if (job is { BackupSetId: { } setId, OptionsReadAtStamp: { } stamp })
-        {
-            _setId = setId;
-            _seenStamp = stamp;
-        }
+        _rules = ExclusionRules.Of(job.ExcludedExtensions, job.TierSets);
+        if (job.FollowSavedExclusions)
+            _setId = job.BackupSetId;
     }
 
     /// <summary>
-    /// The job's rules, or the set's saved ones if they have been saved since the
-    /// job was made, and from then on followed until disposed.
+    /// The set's rules as saved, followed until disposed; or the job's own, for one
+    /// that does not follow them.
     /// </summary>
     public static async Task<LiveExclusions> StartAsync(ICatalogRepository catalog, BackupJob job, CancellationToken ct)
     {
@@ -60,8 +56,19 @@ internal sealed class LiveExclusions : IAsyncDisposable
     /// <summary>Whether the file at <paramref name="path"/> is left out, by the rules as they are now.</summary>
     public bool Excludes(string path) => _rules.Excludes(path);
 
-    /// <summary>Whether every file beneath <paramref name="directory"/> is, so that a scan need not enter it.</summary>
-    public bool PrunesDirectory(string directory) => _rules.PrunesDirectory(directory);
+    /// <summary>
+    /// The files of <paramref name="sources"/> that the rules leave in, as they are
+    /// when the scan ends.
+    /// </summary>
+    public async Task<IReadOnlyList<ScannedFile>> ScanAsync(
+        IFileScanner scanner, IReadOnlyList<SourceSelection> sources,
+        IProgress<ScanProgress>? progress, CancellationToken ct)
+    {
+        var scanned = await scanner.ScanAsync(
+            sources, progress, ct, Excludes, directory => _rules.PrunesDirectory(directory));
+        // Found before a rule saved during the scan excluded it.
+        return _changed ? [.. scanned.Where(f => !Excludes(f.FullPath))] : scanned;
+    }
 
     /// <summary>
     /// Whether a rule saved since the job was made leaves out a file its plan
@@ -81,6 +88,9 @@ internal sealed class LiveExclusions : IAsyncDisposable
         var reading = new Reading(this, path, ct);
         lock (_gate)
         {
+            if (_reading is not null)
+                throw new InvalidOperationException(
+                    $"\"{path}\" is read while \"{_reading.Path}\" still is; only one is watched for a new rule.");
             _reading = reading;
             if (ExcludesPlanned(path))
                 reading.Stop();

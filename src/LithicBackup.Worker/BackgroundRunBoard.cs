@@ -153,9 +153,10 @@ public sealed class BackgroundRunBoard
             else
                 doing = progress.CurrentFileActivity is { Length: > 0 } activity ? activity : "Backing up";
 
-            // Of the whole run, once there is anything to say.
+            // Of the whole run, once there is anything to say; rounded down, so that
+            // it does not say 100% with gigabytes to go.
             if (progress.BytesTotalAll > 0 && progress.OverallPercentage is >= 1 and < 100)
-                doing += $" ({progress.OverallPercentage:F0}%)";
+                doing += $" ({Math.Floor(progress.OverallPercentage):F0}%)";
 
             if (string.IsNullOrEmpty(progress.CurrentFile))
                 OnStep(doing);

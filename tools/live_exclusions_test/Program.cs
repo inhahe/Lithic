@@ -81,7 +81,7 @@ void RulesCases()
     void Case(string what, bool expected, ExclusionRules older, ExclusionRules newer)
         => Check(newer.MayLetInWhatWasKeptOutBy(older) == expected, $"{what}: {(expected ? "yes" : "no")}");
 
-    static ExclusionRules R(string[] patterns, params VersionTierSet[] tierSets) => new(patterns, tierSets);
+    static ExclusionRules R(string[] patterns, params VersionTierSet[] tierSets) => ExclusionRules.Of(patterns, tierSets);
     var exempted = None("*.tmp");
     exempted.FileExemptPatterns.Add("keep*.tmp");
 
@@ -110,6 +110,14 @@ void RulesCases()
 
 void RulesAgainstTheFilters()
 {
+    var options = new JobOptions { ExcludedExtensions = ["*.once"] };
+    var inUse = ExclusionRules.Of(options);
+    options.ExcludedExtensions = [.. options.ExcludedExtensions];
+    bool same = ReferenceEquals(inUse, ExclusionRules.Of(options)) && inUse.AreFrom(options);
+    options.ExcludedExtensions.Add("*.twice");
+    Check(same && !inUse.AreFrom(options) && !inUse.Excludes("a.twice") && ExclusionRules.Of(options).Excludes("a.twice"),
+        "the same rules are built once, and an edit in place makes others");
+
     var rng = new Random(20261226);
     string[] patterns = ["*.tmp", "*.log", "a*", @"*\build\*", @"*\build\keep\*", "*.t*", @"C:\src\x\*"];
     var probes =
@@ -132,7 +140,7 @@ void RulesAgainstTheFilters()
     {
         excluded = Some(2);
         tierSets = [.. Enumerable.Range(0, rng.Next(4)).Select(RandomTierSet)];
-        return new ExclusionRules(excluded, tierSets);
+        return ExclusionRules.Of(excluded, tierSets);
     }
 
     int wrongNo = 0, letIn = 0, saidNo = 0;
@@ -164,7 +172,7 @@ void RulesAgainstTheFilters()
             }
             else if (excluded.Count > 0 && rng.Next(2) == 0) excluded.RemoveAt(0);
             else excluded.Add(patterns[rng.Next(patterns.Length)]);
-            newer = new ExclusionRules(excluded, tierSets);
+            newer = ExclusionRules.Of(excluded, tierSets);
         }
         bool really = probes.Any(p => older.Excludes(p) && !newer.Excludes(p));
         bool said = newer.MayLetInWhatWasKeptOutBy(older);
@@ -353,7 +361,7 @@ async Task OwnRulesCaseAsync()
     rig.File(@"a\two.txt");
     await rig.SaveRules("*.txt");
     var job = await rig.JobAsync();
-    job.OptionsReadAtStamp = null;
+    job.FollowSavedExclusions = false;
     job.ExcludedExtensions = ["*.tmp"];
     var (diff, _, _) = await rig.Service.PlanAsync(job, CancellationToken.None);
     Check(diff.NewFiles.Select(f => Path.GetFileName(f.FullPath)).SequenceEqual(["two.txt"]),
@@ -479,7 +487,6 @@ sealed class Rig : IDisposable
     /// <summary>A job as the app and the Worker make one, from the set as saved now.</summary>
     public async Task<BackupJob> JobAsync()
     {
-        long stamp = await Repo.GetBackupSetsChangeStampAsync();
         var set = (await Repo.GetBackupSetAsync(SetId))!;
         return new BackupJob
         {
@@ -491,7 +498,7 @@ sealed class Rig : IDisposable
             // Nothing is read into memory whole, so that a big file is copied from
             // its source, in chunks, as one too big for the budget is.
             MemoryBudget = new MemoryBudgetOptions { Mode = MemoryBudgetMode.Fixed, FixedGb = 0 },
-            OptionsReadAtStamp = stamp,
+            FollowSavedExclusions = true,
         };
     }
 

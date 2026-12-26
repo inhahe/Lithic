@@ -28,7 +28,10 @@ public sealed record BackgroundRun(int SetId, string Text);
 /// <para>
 /// Open to every authenticated local user, as the flush pipe is
 /// (<see cref="LocalPipeServer"/>). It tells them the paths of files being backed
-/// up, which the catalog, readable by the same users, lists anyway.
+/// up, which the catalog, readable by the same users, lists anyway. A process that
+/// took the name while the service was not running could put text of its own on the
+/// rows, or feed the app without end: a nuisance any local process can be, and
+/// nothing here acts on what is said.
 /// </para>
 /// </remarks>
 public static class BackgroundRunPipe
