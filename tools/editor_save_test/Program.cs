@@ -1229,7 +1229,19 @@ internal static class Program
             Check(TextOf(StatusLine(row)) == idle && StatusLine(row).ActualHeight == idleHeight, "and it goes, with the height, when the service is done");
             await ShowAsync(new BackgroundRun(row.Id, @"Backing up: C:\b.txt"));
             Check(StatusLine(row).ActualHeight == idleHeight, "a path that fits moves nothing on the screen");
+
+            // The service records its backup through the catalog. A time whose day in
+            // UTC is another than here, unless here is UTC.
+            var here = new DateTime(2026, 3, 10, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 3, 10)) < TimeSpan.Zero ? 23 : 0, 30, 0, DateTimeKind.Local);
+            var stored = (await _observer.GetBackupSetAsync(row.Id))!;
+            stored.LastBackupUtc = here.ToUniversalTime();
+            await _observer.UpdateBackupSetMetadataAsync(stored);
+            bool stale = !TextOf(StatusLine(row)).Contains("Last:");
             await ShowAsync();
+            for (int i = 0; i < 50 && !TextOf(StatusLine(row)).Contains("Last:"); i++)
+                await Task.Delay(100);
+            Check(stale && TextOf(StatusLine(row)).Contains($"Last: {here:MMM d, yyyy}"),
+                $"a backup by the service moves the day the row says it was last backed up, here and not in UTC (\"{TextOf(StatusLine(row))}\")");
             Check(errors.Messages.Count == 0,
                 $"and no binding error ({errors.Messages.Count}: {string.Join(" | ", errors.Messages.Take(3))})");
         }

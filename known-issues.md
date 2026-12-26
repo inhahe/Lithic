@@ -1,5 +1,16 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: backup times were shown in UTC, and a row's "Last:" missed the background service's backups (seen and fixed 2026-12-26)
+
+Seen while adding to the row's status line. The day a set was last backed up,
+the Restore window's Backed-up column and Find File's last-backed-up time were
+the catalog's UTC values, formatted as they are: hours off, and in the evening
+the row named the next day. They are in local time now. The row's day was also
+as of when the app last read the sets, so an app left open for a week went on
+showing the day it was opened, however often the service had backed the set
+up; the row reads its set again when a backup by the service ends, until it
+says today (`editor_save_test` 30).
+
 ## FIXED: cancelling a disc backup while it staged a file asked what to do about the "failed" file (seen and fixed 2026-12-26)
 
 Read in the code while making staging name its file. The staging loop's

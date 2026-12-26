@@ -26,7 +26,8 @@ public class BackupSetRowViewModel : ViewModelBase
     public int Id => Model.Id;
     public string Name => Model.Name;
     public List<string> SourceRoots => Model.SourceRoots;
-    public DateTime? LastBackupUtc => Model.LastBackupUtc;
+    /// <summary>When the set was last backed up, in the user's own time; null for never.</summary>
+    public DateTime? LastBackupLocal => Model.LastBackupUtc?.ToLocalTime();
 
     /// <summary>
     /// The set has automated backups switched on but held until a backup is run
@@ -46,7 +47,7 @@ public class BackupSetRowViewModel : ViewModelBase
         Model = model;
         OnPropertyChanged(nameof(Name));
         OnPropertyChanged(nameof(SourceRoots));
-        OnPropertyChanged(nameof(LastBackupUtc));
+        OnPropertyChanged(nameof(LastBackupLocal));
         OnPropertyChanged(nameof(IsAutomationHeld));
     }
 

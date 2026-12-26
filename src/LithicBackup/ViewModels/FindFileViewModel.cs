@@ -144,7 +144,7 @@ public class FileSearchResultViewModel : ViewModelBase
     public int MatchingFileCount => Result.MatchingFileCount;
     public string TotalSizeText => FormatBytes(Result.TotalSizeBytes);
     public int LatestVersion => Result.LatestVersion;
-    public string LastBackedUpText => Result.LastBackedUpUtc?.ToString("yyyy-MM-dd HH:mm") ?? "N/A";
+    public string LastBackedUpText => Result.LastBackedUpUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "N/A";
 
     private static string FormatBytes(long bytes) => $"{bytes:N0}";
 }

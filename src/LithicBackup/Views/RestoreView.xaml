@@ -302,7 +302,7 @@
 
                                             <!-- Col 3: Backed-up date (files only) -->
                                             <Border Grid.Column="3">
-                                                <TextBlock Text="{Binding BackedUpUtc, StringFormat={}{0:yyyy-MM-dd HH:mm}}"
+                                                <TextBlock Text="{Binding BackedUpLocal, StringFormat={}{0:yyyy-MM-dd HH:mm}}"
                                                            VerticalAlignment="Center"
                                                            FontSize="11"
                                                            Foreground="{StaticResource TextSecondaryBrush}"

@@ -103,6 +103,9 @@ public class RestoreNodeViewModel : ViewModelBase
     /// <summary>Backup timestamp for leaf files; null for directories.</summary>
     public DateTime? BackedUpUtc { get; }
 
+    /// <summary><see cref="BackedUpUtc"/> in the user's own time, for the Backed-up column.</summary>
+    public DateTime? BackedUpLocal => BackedUpUtc?.ToLocalTime();
+
     public BulkObservableCollection<RestoreNodeViewModel> Children { get; }
     public RestoreNodeViewModel? Parent { get; set; }
 

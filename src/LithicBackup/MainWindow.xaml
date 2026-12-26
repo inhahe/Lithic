@@ -215,7 +215,7 @@
                                                                    Foreground="{StaticResource TextDimBrush}">
                                                             <Run Text="{Binding SourceRoots.Count, Mode=OneWay, StringFormat='{}{0} source(s)'}" />
                                                             <Run Text="  ·  " />
-                                                            <Run Text="{Binding LastBackupUtc, Mode=OneWay,
+                                                            <Run Text="{Binding LastBackupLocal, Mode=OneWay,
                                                                         StringFormat='Last: {0:MMM d, yyyy}',
                                                                         TargetNullValue='Never backed up'}" /><Run Text="{Binding ServiceRunSuffix, Mode=OneWay}" />
                                                         </TextBlock>

@@ -7074,7 +7074,30 @@ public class MainViewModel : ViewModelBase
     {
         _backgroundRuns = runs;
         foreach (var row in BackupSets)
+        {
+            bool wasRunning = row.HasServiceRun;
             row.ServiceRunText = runs.FirstOrDefault(r => r.SetId == row.Id)?.Text ?? "";
+            // The row says on which day its set was last backed up, as of when the
+            // sets were last read, which nothing here does for the service's
+            // backups. Once it says today, another one changes nothing.
+            if (wasRunning && !row.HasServiceRun && row.LastBackupLocal?.Date != DateTime.Today)
+                _ = RefreshRowAsync(row);
+        }
+    }
+
+    /// <summary>Read a row's set from the catalog again.</summary>
+    private async Task RefreshRowAsync(BackupSetRowViewModel row)
+    {
+        try
+        {
+            // Off the UI thread: it parses the set's selection tree.
+            if (await Task.Run(() => _catalog.GetBackupSetAsync(row.Id)) is { } set)
+                row.UpdateModel(set);
+        }
+        catch
+        {
+            // It stays as it was until the sets are next read.
+        }
     }
 
     /// <summary>
