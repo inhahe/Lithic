@@ -113,6 +113,17 @@ public class BackupJob
     /// </summary>
     public List<string> ExcludedExtensions { get; set; } = [];
 
+    /// <summary>
+    /// For a backup made from its set's saved options: what
+    /// <see cref="Interfaces.ICatalogRepository.GetBackupSetsChangeStampAsync"/>
+    /// returned before those options were read. The run then follows the set's
+    /// exclusion rules (<see cref="ExcludedExtensions"/> and the tier sets that
+    /// exclude) as they are saved, from the first save after that. Null for a job
+    /// whose rules are its own, such as a size check of edits not saved yet: they
+    /// stand for the whole run.
+    /// </summary>
+    public long? OptionsReadAtStamp { get; set; }
+
     /// <summary>Filesystem type to use when burning discs.</summary>
     public FilesystemType FilesystemType { get; set; } = FilesystemType.UDF;
 

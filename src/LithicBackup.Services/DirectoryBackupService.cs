@@ -161,12 +161,34 @@ public class DirectoryBackupService
         CommitBoundaryHandler? onCommitBoundary = null,
         Action? onIndexing = null)
     {
+        await using var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct);
+        return await ExecuteAsync(
+            job, targetDirectory, retentionTiers, progress, ct, pauseEvent, onFailure,
+            precomputedDiff, scopeRetentionToBackedUpFiles, onCommitBoundary, onIndexing, exclusions);
+    }
+
+    /// <inheritdoc cref="ExecuteAsync(BackupJob, string, IReadOnlyList{VersionRetentionTier}?, IProgress{BackupProgress}?, CancellationToken, ManualResetEventSlim?, FailureCallback?, BackupDiff?, bool, CommitBoundaryHandler?, Action?)"/>
+    /// <param name="exclusions">The exclusion rules the run goes by, which its caller is following.</param>
+    private async Task<BackupResult> ExecuteAsync(
+        BackupJob job,
+        string targetDirectory,
+        IReadOnlyList<VersionRetentionTier>? retentionTiers,
+        IProgress<BackupProgress>? progress,
+        CancellationToken ct,
+        ManualResetEventSlim? pauseEvent,
+        FailureCallback? onFailure,
+        BackupDiff? precomputedDiff,
+        bool scopeRetentionToBackedUpFiles,
+        CommitBoundaryHandler? onCommitBoundary,
+        Action? onIndexing,
+        LiveExclusions exclusions)
+    {
         var run = new RunState();
         try
         {
             return await ExecuteCoreAsync(
                 job, targetDirectory, retentionTiers, progress, ct, pauseEvent, onFailure,
-                precomputedDiff, scopeRetentionToBackedUpFiles, onCommitBoundary, onIndexing, run);
+                precomputedDiff, scopeRetentionToBackedUpFiles, onCommitBoundary, onIndexing, exclusions, run);
         }
         catch (OperationCanceledException ex) when (ex is not BackupCanceledException)
         {
@@ -201,6 +223,7 @@ public class DirectoryBackupService
         bool scopeRetentionToBackedUpFiles,
         CommitBoundaryHandler? onCommitBoundary,
         Action? onIndexing,
+        LiveExclusions exclusions,
         RunState run)
     {
         BackupDiff diff;
@@ -212,9 +235,8 @@ public class DirectoryBackupService
         {
             // No pre-computed diff — scan and compute from scratch.
             progress?.Report(new BackupProgress { StatusMessage = "Scanning source files..." });
-            var isExcluded = BuildExclusionFilter(job);
             var scanned = await _scanner.ScanAsync(
-                job.Sources, progress: null, ct, isExcluded, BuildDirectoryPruneFilter(job));
+                job.Sources, progress: null, ct, exclusions.Excludes, exclusions.PrunesDirectory);
 
             progress?.Report(new BackupProgress { StatusMessage = "Computing changes..." });
             if (job.BackupSetId.HasValue)
@@ -440,6 +462,10 @@ public class DirectoryBackupService
                 var file = filesToBackup[i];
                 ct.ThrowIfCancellationRequested();
                 pauseEvent?.Wait(ct);
+                // Excluded since it was planned: the main loop leaves it out.
+                if (exclusions.ExcludesPlanned(file.FullPath))
+                    continue;
+                using var reading = exclusions.Read(file.FullPath, ct);
                 // Named before it is read: the whole file is read, so a big one
                 // takes a while, and the panel should say which file it is.
                 analyzing.Advance(i, file.FullPath);
@@ -453,7 +479,7 @@ public class DirectoryBackupService
                     // streaming analysis (the main loop re-reads).
                     if (MemoryBudget.CanBuffer(CurrentPolicy(), file.SizeBytes))
                     {
-                        byte[] content = await ReadAllBytesSharedAsync(file.FullPath, ct, readProgress);
+                        byte[] content = await ReadAllBytesSharedAsync(file.FullPath, reading.Token, readProgress);
                         r = _dedup!.DeduplicateBytes(
                             blockStoreDir, file.FullPath, content, job.DeduplicationBlockSize);
                         bufferedContent[file.FullPath] = content;
@@ -461,7 +487,7 @@ public class DirectoryBackupService
                     else
                     {
                         r = await _dedup!.DeduplicateAsync(
-                            blockStoreDir, file.FullPath, job.DeduplicationBlockSize, ct, readProgress);
+                            blockStoreDir, file.FullPath, job.DeduplicationBlockSize, reading.Token, readProgress);
 
                         // Refusing to buffer because the process is over budget (e.g.
                         // the user just lowered the limit) means the buffers already
@@ -488,7 +514,8 @@ public class DirectoryBackupService
                 {
                     // Unreadable right now — leave it out of the analysis; the
                     // main loop falls back to a plain copy (and its own
-                    // retry/failure handling) for this file.
+                    // retry/failure handling) for this file. (Or excluded while
+                    // it was read, and left out there.)
                 }
             }
             // Count block occurrences, skipping files that file-level dedup will
@@ -606,6 +633,8 @@ public class DirectoryBackupService
         // recording a "disk full" failure for every remaining file (which spams
         // the failed/skipped list), stop the run cleanly after the first one.
         bool diskFullAbort = false;
+        // Planned files left out because a rule saved since excludes them.
+        int excludedSincePlanned = 0;
 
         // Track hashes + formats of successfully backed-up files for verification.
         var backedUp = job.VerifyAfterBackup
@@ -727,6 +756,17 @@ public class DirectoryBackupService
         // as a file another program holds (BackupErrorCategory.Locked).
         var startedOverWhenWanted = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
+        // A file excluded since it was planned is no part of the set any more. What
+        // earlier runs stored of it stays, as when any rule is added: Cleanup lists
+        // it, and the user decides.
+        void LeaveOut(ScannedFile excluded)
+        {
+            excludedSincePlanned++;
+            bytesProcessed += excluded.SizeBytes;
+            bufferedContent.Remove(excluded.FullPath);
+            preRecipes.Remove(excluded.FullPath);
+        }
+
         for (int i = 0; i < filesToBackup.Count; i++)
         {
             await WaitOutPauseAsync();
@@ -734,6 +774,12 @@ public class DirectoryBackupService
             await GiveWayIfWaitedForAsync();
 
             var file = filesToBackup[i];
+
+            if (exclusions.ExcludesPlanned(file.FullPath))
+            {
+                LeaveOut(file);
+                continue;
+            }
 
             // Periodic free-space check.
             if (!lowSpaceWarned && targetRoot is not null
@@ -845,9 +891,13 @@ public class DirectoryBackupService
                     throw new VersionTakenException();
             }
             Func<Task>? waitMidFile = pauseEvent is null ? null : WaitMidFileAsync;
+            // Its reads and copies stop when a rule saved meanwhile excludes it; a
+            // copy cut short takes its temp file with it.
+            using var reading = exclusions.Read(file.FullPath, ct);
             bool restartFile = false;
             bool letGo = false;   // gone since it was let go to its program: nothing to back up
             bool letGoInPrePassLongAgo = false;
+            bool excludedMidFile = false;
 
             bool fileRetrying = true;
             while (fileRetrying)
@@ -970,7 +1020,7 @@ public class DirectoryBackupService
                             // buffer is dropped when this iteration ends.
                             try
                             {
-                                contentBuffer = await ReadAllBytesSharedAsync(file.FullPath, ct, HashProgress());
+                                contentBuffer = await ReadAllBytesSharedAsync(file.FullPath, reading.Token, HashProgress());
                                 contentSize = contentBuffer.Length;
                                 hash = ComputeHashOfBuffer(contentBuffer);
                             }
@@ -980,7 +1030,7 @@ public class DirectoryBackupService
                                 // from a fresh look at it, below; read now, its new
                                 // content would be recorded against the old scan.)
                                 contentBuffer = null;
-                                (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, HashProgress());
+                                (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, reading.Token, HashProgress());
                             }
                         }
                         else if (!blockDedupEnabled
@@ -989,7 +1039,7 @@ public class DirectoryBackupService
                             && !StubPlainContentForTesting
                             && IsIntraRunOnlyCollision(file.SizeBytes)
                             && await RuledOutByPrefixAsync(file.FullPath, file.SizeBytes,
-                                    intraRunPlainPrefixes, ct))
+                                    intraRunPlainPrefixes, reading.Token))
                         {
                             // Large file whose size collides only with OTHER files in
                             // this run (not already-stored content): a cheap prefix
@@ -1004,7 +1054,7 @@ public class DirectoryBackupService
                         }
                         else
                         {
-                            (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, ct, HashProgress());
+                            (hash, contentSize) = await ComputeFileHashAndSizeAsync(file.FullPath, reading.Token, HashProgress());
                         }
                     }
                 }
@@ -1497,13 +1547,13 @@ public class DirectoryBackupService
                     // by streaming the file from disk.
                     if (contentBuffer is not null)
                         await WriteNewBlocksFromBufferAsync(contentBuffer, recipe,
-                            job.DeduplicationBlockSize, blockStoreDir, suspect, ct);
+                            job.DeduplicationBlockSize, blockStoreDir, suspect, reading.Token);
                     else
                     {
                         // Read again, the file perhaps written since the pre-pass:
                         // record what this read stored.
                         recipe = await WriteNewBlocksAsync(file.FullPath,
-                            job.DeduplicationBlockSize, blockStoreDir, suspect, ct);
+                            job.DeduplicationBlockSize, blockStoreDir, suspect, reading.Token);
                         hash = recipe.OriginalHash;
                         contentSize = recipe.OriginalSize;
                     }
@@ -1537,7 +1587,7 @@ public class DirectoryBackupService
                     // already read (by the block-dedup pre-pass or the file-dedup
                     // hash read above), so it is not read from disk a second time.
                     await WritePlainFromBufferAsync(
-                        contentBuffer, currentPath, ct, fileProgress, waitMidFile, creations);
+                        contentBuffer, currentPath, reading.Token, fileProgress, waitMidFile, creations);
                 }
                 else if (deferHashToCopy)
                 {
@@ -1548,7 +1598,7 @@ public class DirectoryBackupService
                     // is plain without reading it), so capture them here for the
                     // content-path seeding and catalog record below.
                     (hash, contentSize) = await CopyFileWithHashAsync(
-                        file.FullPath, currentPath, ct, fileProgress, waitMidFile, creations);
+                        file.FullPath, currentPath, reading.Token, fileProgress, waitMidFile, creations);
                 }
                 else
                 {
@@ -1558,7 +1608,7 @@ public class DirectoryBackupService
                     // was copied: it names this copy's content for every later
                     // duplicate (SetContentPath below) and for verification.
                     (hash, contentSize) = await CopyFileWithHashAsync(
-                        file.FullPath, currentPath, ct, fileProgress, waitMidFile, creations);
+                        file.FullPath, currentPath, reading.Token, fileProgress, waitMidFile, creations);
                 }
 
                 // If this file was stored as a plain named copy, its content now
@@ -1642,6 +1692,10 @@ public class DirectoryBackupService
                 bytesWritten += file.SizeBytes;
                 bytesProcessed += file.SizeBytes;
                 batchCount++;
+            }
+            catch (OperationCanceledException) when (reading.Excluded && !ct.IsCancellationRequested)
+            {
+                excludedMidFile = true;
             }
             catch (OperationCanceledException) { throw; }
             catch (VersionTakenException)
@@ -1782,6 +1836,12 @@ public class DirectoryBackupService
 
             }
             } // while (fileRetrying)
+
+            if (excludedMidFile)
+            {
+                LeaveOut(file);
+                continue;
+            }
 
             if (restartFile || letGo)
             {
@@ -2341,6 +2401,7 @@ public class DirectoryBackupService
             DiscsWritten = 1,
             BytesWritten = bytesWritten,
             FailedFiles = failedFiles,
+            FilesExcludedSincePlanned = excludedSincePlanned,
         };
     }
 
@@ -2351,9 +2412,14 @@ public class DirectoryBackupService
         BackupJob job, CancellationToken ct,
         IProgress<ScanProgress>? scanProgress = null)
     {
-        var isExcluded = BuildExclusionFilter(job);
-        var scanned = await _scanner.ScanAsync(
-            job.Sources, progress: scanProgress, ct, isExcluded, BuildDirectoryPruneFilter(job));
+        IReadOnlyList<ScannedFile> scanned;
+        await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
+        {
+            scanned = await _scanner.ScanAsync(
+                job.Sources, progress: scanProgress, ct, exclusions.Excludes, exclusions.PrunesDirectory);
+            // Found before a rule saved during the scan excluded it.
+            scanned = scanned.Where(f => !exclusions.ExcludesPlanned(f.FullPath)).ToList();
+        }
 
         BackupDiff diff;
         if (job.BackupSetId.HasValue)
@@ -2408,7 +2474,7 @@ public class DirectoryBackupService
             throw new ArgumentException("Targeted backup requires an existing backup set.", nameof(job));
         int backupSetId = job.BackupSetId.Value;
 
-        var isExcluded = BuildExclusionFilter(job);
+        await using var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct);
 
         // Stat each candidate, then ask the catalog about it under the SAME
         // canonical path the comparison below uses (FileInfo.FullName, not the raw
@@ -2438,7 +2504,7 @@ public class DirectoryBackupService
             ct.ThrowIfCancellationRequested();
 
             string path = candidatePaths[i];
-            if ((isExcluded is null || !isExcluded(path))
+            if (!exclusions.Excludes(path)
                 && StatCandidate(path) is { } scanned   // null: deleted — handled by the periodic full scan
                 && seen.Add(scanned.FullPath))
             {
@@ -2470,8 +2536,8 @@ public class DirectoryBackupService
 
         return await ExecuteAsync(
             job, targetDirectory, retentionTiers,
-            progress, ct, pauseEvent, precomputedDiff: diff,
-            scopeRetentionToBackedUpFiles: true);
+            progress, ct, pauseEvent, onFailure: null, precomputedDiff: diff,
+            scopeRetentionToBackedUpFiles: true, onCommitBoundary: null, onIndexing: null, exclusions);
 
         // Sort the stat'ed candidates in `chunk` into new and changed by what the
         // catalog holds for them.

@@ -3507,7 +3507,13 @@ public class MainViewModel : ViewModelBase
     /// job, by this app or another account's; while the file cannot be read, the
     /// settings last read stay, and the status line says so once.
     /// </remarks>
-    private BackupJob BuildJob(BackupSet backupSet, JobOptions opts, List<SourceSelection> sources)
+    /// <param name="optionsReadAtStamp">
+    /// For a backup of the set as saved, see <see cref="BackupJob.OptionsReadAtStamp"/>:
+    /// it then follows the exclusion rules as they are saved. Null for a size
+    /// check, whose options may be the editor's, not saved yet.
+    /// </param>
+    private BackupJob BuildJob(
+        BackupSet backupSet, JobOptions opts, List<SourceSelection> sources, long? optionsReadAtStamp = null)
     {
         string? targetDir = opts.BackupRoot();
 
@@ -3535,6 +3541,7 @@ public class MainViewModel : ViewModelBase
             DeduplicationBlockSize = opts.DeduplicationBlockSize > 0
                 ? opts.DeduplicationBlockSize : 64 * 1024,
             ExcludedExtensions = opts.ExcludedExtensions,
+            OptionsReadAtStamp = optionsReadAtStamp,
             RetentionTiers = opts.RetentionTiers,
             TierSets = opts.TierSets,
             MemoryBudget = machineSettings.MemoryBudget,
@@ -3982,7 +3989,7 @@ public class MainViewModel : ViewModelBase
                 ? $"Backed up {FormatBytes(result.BytesWritten)} of added files, {failed:N0} failed."
                 : $"Backed up {paths.Count:N0} added file(s) ({FormatBytes(result.BytesWritten)}).";
             progressVm.CompleteBurn(result.Success, "",
-                $"Data written: {FormatBytes(result.BytesWritten)}", result.FailedFiles);
+                $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result), result.FailedFiles);
             StatusText = resultText;
 
             // A clean run goes straight to the row's result line; with failures
@@ -4046,6 +4053,7 @@ public class MainViewModel : ViewModelBase
         // pinning a folder, a selection corrected by hand), and everything below
         // works from it: the plan, the source-drive remap, and that remap's full
         // write, which would otherwise put the stale selection back.
+        long readAtStamp = await _catalog.GetBackupSetsChangeStampAsync();
         await RefreshFromCatalogAsync(backupSet, "backing up");
 
         backupSet.JobOptions ??= new JobOptions();
@@ -4141,7 +4149,7 @@ public class MainViewModel : ViewModelBase
         }
 
         // Build the BackupJob directly from saved JobOptions.
-        var job = BuildJob(backupSet, opts, sources);
+        var job = BuildJob(backupSet, opts, sources, readAtStamp);
 
         bool isDir = job.TargetDirectory is not null;
 
@@ -4992,6 +5000,19 @@ public class MainViewModel : ViewModelBase
         };
     }
 
+    /// <summary>
+    /// A line for a finished run's detail when it left files out because they were
+    /// excluded after it was planned, which is logged as well; empty otherwise.
+    /// </summary>
+    private static string LeftOutNote(BackupSetRowViewModel row, BackupResult result)
+    {
+        if (result.FilesExcludedSincePlanned == 0)
+            return "";
+        string note = $"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded after the backup started";
+        CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {note}.");
+        return "\n" + note;
+    }
+
     private async Task ExecuteBurnAsync(BackupSetRowViewModel row, BackupPlan plan, BurnProgressViewModel progressVm)
     {
         var cts = progressVm.StartBurn();
@@ -5015,7 +5036,7 @@ public class MainViewModel : ViewModelBase
                     BlankDiscPrompt.Create(_burner), cts.Token));
 
             string detail = $"Discs written: {result.DiscsWritten}\n" +
-                            $"Data written: {FormatBytes(result.BytesWritten)}";
+                            $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result);
 
             // Past its disc limit, a set is offered a consolidation after a clean
             // backup, run in this panel, which then reports both. The panel runs
@@ -5100,7 +5121,7 @@ public class MainViewModel : ViewModelBase
             // on automated backups before the row reloads.
             await AfterManualFullBackupAsync(row, nothingToBackUp: false);
 
-            string detail = $"Data written: {FormatBytes(result.BytesWritten)}";
+            string detail = $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result);
 
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Directory backup completed." : "Directory backup completed with errors.";

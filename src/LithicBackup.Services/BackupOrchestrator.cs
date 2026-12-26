@@ -49,10 +49,14 @@ public class BackupOrchestrator : IBackupOrchestrator
         IProgress<ScanProgress>? scanProgress = null)
     {
         // 1. Scan source directories (global + tier-set exclusions).
-        var isExcluded = DirectoryBackupService.BuildExclusionFilter(job);
-        var pruneDirs = DirectoryBackupService.BuildDirectoryPruneFilter(job);
-        var scanned = await _scanner.ScanAsync(
-            job.Sources, progress: scanProgress, ct, isExcluded, pruneDirs);
+        IReadOnlyList<ScannedFile> scanned;
+        await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
+        {
+            scanned = await _scanner.ScanAsync(
+                job.Sources, progress: scanProgress, ct, exclusions.Excludes, exclusions.PrunesDirectory);
+            // Found before a rule saved during the scan excluded it.
+            scanned = scanned.Where(f => !exclusions.ExcludesPlanned(f.FullPath)).ToList();
+        }
 
         // 2. Compute diff against existing catalog (if this is an existing set).
         BackupDiff diff;
@@ -301,10 +305,20 @@ public class BackupOrchestrator : IBackupOrchestrator
         var extraWanted = RoomWanted(plan.Job, backupSetId, plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles));
         long ExtraReserve() => ExtraDisc(freshCapacity, capacityCap, extraWanted).Reserve;
 
+        // The set's exclusion rules, followed while the run goes on: a file they
+        // exclude by the time its disc is staged is left off it. Not in a
+        // consolidation, which re-burns what is recorded already.
+        await using var exclusions = await LiveExclusions.StartAsync(_catalog, plan.Job, ct);
+        bool ExcludedNow(ScannedFile f) => consolidating is null && exclusions.ExcludesPlanned(f.FullPath);
+        var excludedSincePlanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // Whether a planned file will still be burned when its disc comes: there,
-        // and for a consolidation (which takes no changed file) unchanged.
+        // not excluded since, and for a consolidation (which takes no changed
+        // file) unchanged.
         bool StillToBurn(ScannedFile f)
         {
+            if (ExcludedNow(f))
+                return false;
             var info = new FileInfo(f.FullPath);
             return info.Exists && (consolidating is null
                 || (info.Length == f.SizeBytes && info.LastWriteTimeUtc == f.LastWriteUtc));
@@ -374,17 +388,20 @@ public class BackupOrchestrator : IBackupOrchestrator
             // Per-disc "skip all" decision resets at each new disc.
             BurnFailureAction? discSkip = null;
 
-            progress?.Report(new BackupProgress
+            void ReportStaging(string currentFile) => progress?.Report(new BackupProgress
             {
                 CurrentDisc = discSequence,
                 TotalDiscs = Math.Max(Math.Max(plan.TotalDiscsRequired, sequenceBase + allocations.Count), discSequence),
-                CurrentFile = "Staging files...",
+                CurrentFile = currentFile,
+                CurrentFileActivity = "Staging files",
                 BytesWrittenTotal = totalBytesWritten,
                 BytesTotalAll = plan.TotalBytes,
                 OverallPercentage = plan.TotalBytes > 0
                     ? (double)totalBytesWritten / plan.TotalBytes * 100
                     : 0,
             });
+            var stagingCadence = new ProgressCadence();
+            ReportStaging("");
 
             // Stage files to a temp directory.
             // Staged apart from another set's run (it may stage a disc of the same
@@ -500,6 +517,20 @@ public class BackupOrchestrator : IBackupOrchestrator
                 {
                     var file = filesToProcess[fileIndex];
                     ct.ThrowIfCancellationRequested();
+
+                    if (ExcludedNow(file))
+                    {
+                        excludedSincePlanned.Add(file.FullPath);
+                        TryFillGapFromPending(filesToProcess, pendingQueue,
+                            discCapacity - stagedFiles.Sum(sf => sf.StagedSizeBytes));
+                        continue;
+                    }
+
+                    // Copied to the staging folder (or locked and hashed in place)
+                    // one by one, which for a disc's worth takes as long as many a
+                    // burn: say which it is on.
+                    if (stagingCadence.IsDue())
+                        ReportStaging(file.FullPath);
 
                     // --- Live change detection ---
                     // Validate the file hasn't changed since scanning.
@@ -1044,6 +1075,18 @@ public class BackupOrchestrator : IBackupOrchestrator
                     }
                 }
 
+                // Excluded while the disc was being staged: off it again. (Not a
+                // split file, whose first part may be on a disc already.)
+                for (int j = stagedFiles.Count - 1; j >= 0; j--)
+                {
+                    if (stagedFiles[j] is { Split: null } staged && ExcludedNow(staged.Source))
+                    {
+                        excludedSincePlanned.Add(staged.Source.FullPath);
+                        stagedFiles.RemoveAt(j);
+                        Unstage(staged, heldLocks, stagingDir);
+                    }
+                }
+
                 if (stagedFiles.Count == 0)
                 {
                     discIndex++;   // all its files dropped out: on to the next
@@ -1523,6 +1566,7 @@ public class BackupOrchestrator : IBackupOrchestrator
             DiscsWritten = discsWritten,
             BytesWritten = totalBytesWritten,
             FailedFiles = failedFiles,
+            FilesExcludedSincePlanned = excludedSincePlanned.Count,
         };
     }
 

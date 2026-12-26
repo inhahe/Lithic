@@ -31,6 +31,11 @@
 //      C15 two sets that back up to one folder are refused and held.
 //      C16 a file another program keeps to itself is tried again later; C17 so
 //          is one held during a full scan.
+//      C18 an exclusion saved during a full backup keeps out the files it has not
+//          reached.
+//      C19 one removed starts a full backup, which picks up what it kept out.
+//      C20 a set switched off while another set's backup holds the pass is not
+//          backed up when its turn comes.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
 //      a change starting the tries over, a run ending them, a full
 //      destination ending none, a run that throws putting them off.
@@ -494,7 +499,9 @@ async Task PartC()
         Check(probes <= 6, $"C1 it is looked at about once per 5 s poll ({probes} times in 18 s)");
         Check(reads <= 4, $"C1 the sets are not re-read at every pass ({reads} reads)");
 #if !OLD_CODE
-        int passes = rig.Catalog.Count(nameof(ICatalogRepository.GetBackupSetsChangeStampAsync));
+        // Each pass asks whether the sets have changed, and so does each run, which
+        // then looks at the destination.
+        int passes = rig.Catalog.Count(nameof(ICatalogRepository.GetBackupSetsChangeStampAsync)) - probes;
         Check(passes <= 7, $"C1 file changes every 100 ms do not wake a loop that can back nothing up ({passes} passes in 18 s)");
 #endif
 
@@ -1096,6 +1103,102 @@ async Task PartC()
         Check(retried, "C17 let go unchanged, it is backed up by the retry");
         await rig.DisposeAsync();
     }
+
+#if !OLD_CODE
+    // C18, C19 --------------------------------------------------------------
+    // The exclusion list is followed as it is saved: a rule added stops a full
+    // backup that is going from copying what it excludes, and a rule removed has
+    // the files it kept out backed up, though nothing about them has changed.
+    {
+        string dir = Path.Combine(root, "c18");
+        string src = Path.Combine(dir, "src");
+        string dst = Path.Combine(dir, "dst");
+        string junk = Path.Combine(src, "m_junk");
+        string last = Path.Combine(src, "z_last", "last.txt");
+        Directory.CreateDirectory(junk);
+        Directory.CreateDirectory(Path.GetDirectoryName(last)!);
+        Directory.CreateDirectory(dst);
+        const int junkCount = 6000;
+        for (int i = 0; i < junkCount; i++)
+            File.WriteAllText(Path.Combine(junk, $"j{i:D5}.obj"), new string('x', 256) + i);
+        File.WriteAllText(last, "last");
+        int Junk() => Directory.EnumerateFiles(dst, "*.obj", SearchOption.AllDirectories).Count();
+
+        var rig = await Rig.CreateAsync(Path.Combine(dir, "catalog.db"), stampedSetIds, set =>
+        {
+            set.SourceSelections = [ new SourceSelection { Path = src, IsDirectory = true, IsSelected = true } ];
+            set.SourceRoots = [src];
+            set.JobOptions!.TargetDirectory = dst;
+        });
+        rig.Destination.Connected = true;
+
+        await rig.Worker.StartAsync(CancellationToken.None);
+        bool copying = await WaitUntil(() => Junk() >= 200, TimeSpan.FromSeconds(90));
+        async Task SaveExclusionsAsync(Action<List<string>> edit)
+        {
+            var saved = (await rig.Repo.GetBackupSetAsync(rig.SetId))!;
+            edit(saved.JobOptions!.ExcludedExtensions);
+            await rig.Repo.UpdateBackupSetMetadataAsync(saved);
+        }
+        await SaveExclusionsAsync(e => e.Add(@"*\m_junk\*"));
+        bool finished = await WaitUntil(() => rig.Log.Count("Backup completed for") > 0, TimeSpan.FromSeconds(120));
+        int junkCopied = Junk();
+        Check(copying && finished && junkCopied < junkCount && FindFile(dst, "last.txt") is not null,
+            $"C18 an exclusion saved during a full backup keeps the rest out ({junkCopied} of {junkCount} copied), and the backup goes on");
+        Check(rig.Log.Count("were left out of this backup") == 1 && rig.Log.Count("changed to leave out less") == 0,
+            $"C18 which is logged ({rig.Log.Last("were left out of this backup")})");
+
+        // Nothing under the folder changes from here on: only the rule does.
+        await Task.Delay(TimeSpan.FromSeconds(6));
+        int scansBefore = rig.Log.Count("Starting backup for");
+        await SaveExclusionsAsync(e => e.Clear());
+        bool picked = await WaitUntil(() => Junk() == junkCount, TimeSpan.FromSeconds(120));
+        Check(picked && rig.Log.Count("changed to leave out less") == 1,
+            $"C19 removing it has a full backup pick up what it kept out ({Junk()} of {junkCount} there)");
+        await Task.Delay(TimeSpan.FromSeconds(12));
+        int scans = rig.Log.Count("Starting backup for") - scansBefore;
+        Check(scans == 1, $"C19 one full backup, not one after another ({scans})");
+
+        await rig.DisposeAsync();
+    }
+
+    // C20 -------------------------------------------------------------------
+    // The sets are read at the top of a pass, and one set's backup can hold the
+    // pass for hours. What was saved meanwhile about the set whose turn comes next
+    // must count when it comes.
+    {
+        string dir = Path.Combine(root, "c20");
+        void Configure(BackupSet set, string name)
+        {
+            string src = Path.Combine(dir, name);
+            Directory.CreateDirectory(src);
+            for (int i = 0; i < 3000; i++)
+                File.WriteAllText(Path.Combine(src, $"f{i:D5}.txt"), name + i);
+            set.Name = name;
+            set.SourceSelections = [ new SourceSelection { Path = src, IsDirectory = true, IsSelected = true } ];
+            set.SourceRoots = [src];
+            set.JobOptions!.TargetDirectory = src + "-dst";
+        }
+        var rig = await Rig.CreateAsync(Path.Combine(dir, "catalog.db"), stampedSetIds, s => Configure(s, "c20-a"));
+        await rig.AddSetAsync(stampedSetIds, s => Configure(s, "c20-b"));
+        rig.Destination.Connected = true;
+        await rig.Worker.StartAsync(CancellationToken.None);
+
+        // Whichever goes first; the other is switched off while it copies.
+        bool Started(string name) => rig.Log.Count($"Starting backup for \"{name}\"") > 0;
+        await WaitUntil(() => rig.Log.Count("Plan for") > 0, TimeSpan.FromSeconds(60));
+        string first = Started("c20-a") ? "c20-a" : "c20-b", second = first == "c20-a" ? "c20-b" : "c20-a";
+        var other = (await rig.Repo.GetAllBackupSetsAsync()).Single(s => s.Name == second);
+        bool inTime = !Started(second);
+        other.JobOptions!.Schedule!.Enabled = false;
+        await rig.Repo.UpdateBackupSetMetadataAsync(other);
+        bool done = await WaitUntil(() => rig.Log.Count($"Backup completed for \"{first}\"") > 0, TimeSpan.FromSeconds(120));
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Check(inTime && done && !Started(second),
+            $"C20 a set switched off while another's backup holds the pass is not backed up after it (in time {inTime}, done {done})");
+        await rig.DisposeAsync();
+    }
+#endif
 }
 
 #if !OLD_CODE

@@ -132,6 +132,12 @@ public sealed class BackupWorker : BackgroundService
     private long _loadedSetsStamp = -1;
 
     /// <summary>
+    /// Whether the sets have been read again since their selections were last
+    /// looked over for entries to remove (<see cref="RemoveRedundantSelectionEntriesAsync"/>).
+    /// </summary>
+    private bool _selectionsToTidy;
+
+    /// <summary>
     /// Whether each drive letter had a volume behind it, memoised for one pass:
     /// every watch root asks, and a set can have hundreds. Cleared at the start of
     /// each pass. Poll thread only.
@@ -438,6 +444,11 @@ public sealed class BackupWorker : BackgroundService
                 {
                     _volumePresence.Clear();
                     await ReloadBackupSetsAsync(stoppingToken);
+                    if (_selectionsToTidy)
+                    {
+                        _selectionsToTidy = false;
+                        await RemoveRedundantSelectionEntriesAsync(stoppingToken);
+                    }
                     await CheckSchedulesAsync(stoppingToken);
                     await CheckContinuousAsync(stoppingToken);
 
@@ -500,7 +511,9 @@ public sealed class BackupWorker : BackgroundService
 
     /// <summary>
     /// Reload backup sets from the catalog and update per-set state, if the
-    /// catalog reports that they may have changed since the last reload.
+    /// catalog reports that they may have changed since the last reload. At the
+    /// top of every pass, and again before each run, which in a pass that has just
+    /// spent hours on another set is when what was edited meanwhile has to count.
     /// </summary>
     private async Task ReloadBackupSetsAsync(CancellationToken ct)
     {
@@ -613,19 +626,46 @@ public sealed class BackupWorker : BackgroundService
             // roots). Used to decide which volumes to read and which changes
             // are relevant.
             state.WatchRoots = ResolveWatchRoots(set);
-            state.ApplyExclusionRules(set.JobOptions);
+            ApplyExclusionRules(state);
         }
 
         // Remove sets that no longer exist in the catalog.
         foreach (var id in _sets.Keys)
         {
-            if (!seen.Contains(id))
-                _sets.TryRemove(id, out _);
+            // Inactive too: a pass that is under way still has it in its list.
+            if (!seen.Contains(id) && _sets.TryRemove(id, out var gone))
+                gone.IsActive = false;
         }
 
         _loadedSetsStamp = stamp;
+        _selectionsToTidy = true;
+    }
 
-        await RemoveRedundantSelectionEntriesAsync(ct);
+    /// <summary>
+    /// Adopt the exclusion rules of a set just reloaded, if they are not the ones
+    /// in force. When they may let in files the old ones kept out, a continuous set
+    /// is flagged for a full scan: the journal reported those files' changes when
+    /// they were excluded, so nothing else would find them before the next
+    /// safety-net scan. Any other set finds them at its next scheduled backup.
+    /// </summary>
+    private void ApplyExclusionRules(SetState state)
+    {
+        var set = state.BackupSet;
+        if (state.Rules is { } inForce && inForce.AreFrom(set.JobOptions))
+            return;
+
+        var rules = ExclusionRules.Of(set.JobOptions);
+        if (state.Rules is { } old && state.IsActive
+            && set.JobOptions?.Schedule is { Mode: ScheduleMode.Continuous }
+            && rules.MayLetInWhatWasKeptOutBy(old))
+        {
+            state.NeedsReconcile = true;
+            state.RulesLoosenedSincePlan = true;
+            _logger.LogInformation(
+                "The exclusions of \"{Name}\" were changed to leave out less; running a full backup to pick up "
+                + "the files they no longer exclude.", set.Name);
+        }
+        state.Rules = rules;
     }
 
     /// <summary>
@@ -651,7 +691,9 @@ public sealed class BackupWorker : BackgroundService
     /// inside folders its own rules exclude entirely and record nothing but
     /// "included" (<see cref="SourceSelection.RemoveRedundantEntriesInExcludedFolders"/>).
     /// They cannot change any backup, and every read of the set parses them. Runs
-    /// after each reload, so a rule the user adds later clears what it covers too.
+    /// at the top of a pass after each reload, so a rule the user adds later clears
+    /// what it covers too - never inside a backup, which must not have the
+    /// selection it is working from rewritten.
     /// </summary>
     /// <remarks>
     /// Only active continuous sets, the ones the Worker pins folders into: the
@@ -783,12 +825,13 @@ public sealed class BackupWorker : BackgroundService
 
             if (shouldRun && !FullBackupsBlocked(state))
             {
-                // A reconcile pending when the scan starts is settled by it.
+                // A reconcile pending when the scan starts is settled by it, and so is
+                // one flagged as the run read the set again.
                 bool reconcilePending = state.NeedsReconcile;
                 var scanStartedUtc = DateTime.UtcNow;
                 int movesQueuedBefore = state.PendingMoves.Count;
                 var outcome = await RunFullBackupAsync(state, ct);
-                if (reconcilePending)
+                if (reconcilePending || state.NeedsReconcile)
                     SettleReconcile(state, outcome, scanStartedUtc, movesQueuedBefore);
             }
         }
@@ -1342,8 +1385,10 @@ public sealed class BackupWorker : BackgroundService
         // for a set with a permanently unreadable file (a locked venv binary,
         // say — this machine has ~78 of them) that is an endless full-scan
         // loop. The failed files are covered by keeping their queued deltas
-        // below, which costs one cheap targeted retry instead.
-        state.NeedsReconcile = false;
+        // below, which costs one cheap targeted retry instead. Unless the rules
+        // came to let more files in while it ran: what it had passed by then, it
+        // did not see.
+        state.NeedsReconcile = state.RulesLoosenedSincePlan;
 
         if (outcome == ReconcileOutcome.RanClean)
         {
@@ -1512,8 +1557,10 @@ public sealed class BackupWorker : BackgroundService
             return;
         _lastFullScanDrainUtc = now;
 
-        // A full scan holds one pass for hours; volumes come and go meanwhile.
+        // A full scan holds one pass for hours; volumes come and go meanwhile, and
+        // sets are edited.
         _volumePresence.Clear();
+        await ReloadBackupSetsAsync(ct);
 
         var continuousSets = _sets.Values
             .Where(s => s.IsActive
@@ -2083,7 +2130,7 @@ public sealed class BackupWorker : BackgroundService
         {
             if (outer is null)
             {
-                run = StartSetRun(state, stopForApp: true, ct);
+                run = await StartSetRunAsync(state, stopForApp: true, ct);
                 if (run is null)
                 {
                     Requeue();
@@ -2125,6 +2172,7 @@ public sealed class BackupWorker : BackgroundService
 
             state.LastRunUtc = DateTime.UtcNow;
             RecordHeldRetries(state, paths, result.FailedFiles, startedUtc);
+            LogExcludedSincePlanned(set, result);
 
             if (result.Success)
             {
@@ -2195,7 +2243,7 @@ public sealed class BackupWorker : BackgroundService
         {
             // Announced, so a cleanup waits for the moves, but not stopped by
             // one: they are quick renames, and the queue is cleared below.
-            run = StartSetRun(state, stopForApp: false, ct);
+            run = await StartSetRunAsync(state, stopForApp: false, ct);
             if (run is null)
                 return; // moves stay queued until the app is done with the set
 
@@ -2514,19 +2562,32 @@ public sealed class BackupWorker : BackgroundService
     }
 
     /// <summary>
-    /// Start a run on a set, or null if the app is working on it
-    /// (<see cref="AppWorkOn"/>; the caller keeps the work for later, as for a
-    /// destination that is not connected). The run announces itself before it
-    /// checks (<see cref="ICatalogRepository.HoldSetForBackgroundBackup"/>), and
-    /// with <paramref name="stopForApp"/> watches for app work that begins while
+    /// Start a run on a set as the catalog has it now, or null if it is not to be
+    /// backed up any more (switched off, held or deleted since the pass began), or
+    /// if the app is working on it (<see cref="AppWorkOn"/>): the caller keeps the
+    /// work for later, as for a destination that is not connected. The caller
+    /// reads the set's settings after this, not before. The run announces itself
+    /// before it checks (<see cref="ICatalogRepository.HoldSetForBackgroundBackup"/>),
+    /// and with <paramref name="stopForApp"/> watches for app work that begins while
     /// it runs and cancels <see cref="SetRun.Token"/> within a second: a purge
     /// waits for the run's marker to go before it deletes anything, a backup in
     /// the app waits for the set's lock, and a full backup can run for hours: a
     /// run that went on would copy files at the very paths the purge deletes.
     /// </summary>
-    private SetRun? StartSetRun(SetState state, bool stopForApp, CancellationToken ct)
+    private async Task<SetRun?> StartSetRunAsync(SetState state, bool stopForApp, CancellationToken ct)
     {
         int setId = state.BackupSet.Id;
+        try
+        {
+            await ReloadBackupSetsAsync(ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The set as last read, then: the next pass logs what is wrong if it lasts.
+            _logger.LogWarning(ex, "Could not read the sets again before backing up set {Id}.", setId);
+        }
+        if (!state.IsActive)
+            return null;
         // Asked first without announcing anything: while the app holds the set,
         // every attempt would otherwise create and delete the run's marker, and
         // that churn itself wakes the loop. Then announced and asked again, so of
@@ -2548,7 +2609,7 @@ public sealed class BackupWorker : BackgroundService
         return run;
     }
 
-    /// <summary>One Worker run on one set; see <see cref="StartSetRun"/>.</summary>
+    /// <summary>One Worker run on one set; see <see cref="StartSetRunAsync"/>.</summary>
     private sealed class SetRun : IDisposable
     {
         private static readonly TimeSpan WatchInterval = TimeSpan.FromSeconds(1);
@@ -2620,7 +2681,7 @@ public sealed class BackupWorker : BackgroundService
         BackupDiff? planned = null;
         try
         {
-            run = StartSetRun(state, stopForApp: true, ct);
+            run = await StartSetRunAsync(state, stopForApp: true, ct);
             if (run is null)
                 return ReconcileOutcome.DidNotRun; // retried once the app is done with the set
             // The run's own token from here: a cleanup of the set stops it.
@@ -2642,6 +2703,8 @@ public sealed class BackupWorker : BackgroundService
             _logger.LogInformation("Starting backup for \"{Name}\" → {Target}", set.Name, targetDir);
 
             var job = BuildJob(set, opts, targetDir);
+            // The scan goes by the rules as they are now.
+            state.RulesLoosenedSincePlan = false;
 
             var (diff, totalBytes, totalFiles) = await _directoryBackup.PlanAsync(job, runCt);
             planned = diff;
@@ -2678,6 +2741,7 @@ public sealed class BackupWorker : BackgroundService
 
             state.LastRunUtc = DateTime.UtcNow;
             RecordFullRunHeldRetries(state, diff, result.FailedFiles, startedUtc);
+            LogExcludedSincePlanned(set, result);
 
             if (result.Success)
             {
@@ -2933,6 +2997,15 @@ public sealed class BackupWorker : BackgroundService
         }
     }
 
+    /// <summary>Say which files a run left alone because of a rule saved while it was going on.</summary>
+    private void LogExcludedSincePlanned(BackupSet set, BackupResult result)
+    {
+        if (result.FilesExcludedSincePlanned > 0)
+            _logger.LogInformation(
+                "\"{Name}\": {Count} file(s) were left out of this backup, excluded since it was planned.",
+                set.Name, result.FilesExcludedSincePlanned);
+    }
+
     /// <summary>Build a <see cref="BackupJob"/> from a set's saved options.</summary>
     /// <remarks>
     /// Refreshes the machine settings first: a pass can run backups for hours,
@@ -2969,6 +3042,7 @@ public sealed class BackupWorker : BackgroundService
             ExcludedExtensions = opts.ExcludedExtensions,
             RetentionTiers = opts.RetentionTiers,
             TierSets = opts.TierSets,
+            OptionsReadAtStamp = _loadedSetsStamp,
             // Machine-global memory budget + disc staging mode so scheduled
             // backups honor the same limits and burn-in-place preference.
             MemoryBudget = machineSettings.MemoryBudget,
@@ -2993,7 +3067,7 @@ public sealed class BackupWorker : BackgroundService
         public bool LoggedAppWait { get; set; }
 
         /// <summary>
-        /// The Worker's run on this set, while there is one (see StartSetRun). A
+        /// The Worker's run on this set, while there is one (see StartSetRunAsync). A
         /// targeted backup the full scan's journal drain makes of this set runs
         /// inside it, and must neither announce itself again nor end the marker.
         /// </summary>
@@ -3060,43 +3134,26 @@ public sealed class BackupWorker : BackgroundService
         public HeldFileRetries HeldRetries { get; } = new();
 
         /// <summary>
-        /// The set's exclusion rules as tests, rebuilt by <see cref="ApplyExclusionRules"/>
-        /// at each reload. <see cref="IsExcludedFile"/> is the backup's own per-file
-        /// filter; <see cref="PrunesDirectory"/> says whether every file beneath one
-        /// directory is excluded, answered for that directory alone;
-        /// <see cref="IsInsideExcludedSubtree"/> answers the same for the directory
-        /// or any of its ancestors.
+        /// The set's exclusion rules, as of the last reload; null before the first
+        /// (see <c>ApplyExclusionRules</c>).
         /// </summary>
-        public Func<string, bool> IsExcludedFile { get; private set; } = _ => false;
-
-        /// <inheritdoc cref="IsExcludedFile"/>
-        public Func<string, bool> PrunesDirectory { get; private set; } = _ => false;
-
-        /// <inheritdoc cref="IsExcludedFile"/>
-        public Func<string, bool> IsInsideExcludedSubtree { get; private set; } = _ => false;
-
-        /// <summary>The rules the tests above were built from, so that an unchanged set does not recompile them.</summary>
-        private string? _exclusionRulesKey;
+        public ExclusionRules? Rules { get; set; }
 
         /// <summary>
-        /// Build the exclusion tests from the set's options, unless the rules are
-        /// the ones already built: they compile a regular expression per pattern,
-        /// and the sets are reloaded after every backup.
+        /// The rules have come to let more files in since the last full scan was
+        /// planned, so that scan does not settle the reconcile they call for.
         /// </summary>
-        public void ApplyExclusionRules(JobOptions? options)
-        {
-            var excluded = options?.ExcludedExtensions ?? [];
-            var tierSets = options?.TierSets ?? [];
-            string key = System.Text.Json.JsonSerializer.Serialize(new { excluded, tierSets });
-            if (key == _exclusionRulesKey)
-                return;
+        public bool RulesLoosenedSincePlan { get; set; }
 
-            IsExcludedFile = DirectoryBackupService.BuildExclusionFilter(excluded, tierSets) ?? (_ => false);
-            var prunes = DirectoryBackupService.BuildDirectoryPruneFilter(excluded, tierSets) ?? (_ => false);
-            PrunesDirectory = prunes;
-            IsInsideExcludedSubtree = directory => SourceSelection.IsInsidePrunedDirectory(directory, prunes);
-            _exclusionRulesKey = key;
-        }
+        /// <summary>Whether the rules leave a file out: the backup's own per-file filter.</summary>
+        public bool IsExcludedFile(string path) => Rules?.Excludes(path) ?? false;
+
+        /// <summary>Whether they leave out every file beneath a directory, answered for that directory alone.</summary>
+        public bool PrunesDirectory(string directory) => Rules?.PrunesDirectory(directory) ?? false;
+
+        /// <summary>The same, for the directory or any of its ancestors.</summary>
+        public bool IsInsideExcludedSubtree(string directory)
+            => SourceSelection.IsInsidePrunedDirectory(directory, PrunesDirectory);
 
         /// <summary>
         /// Pending continuous-mode changes for this set: path → (first seen,

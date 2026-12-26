@@ -1305,6 +1305,40 @@ filter too** — including routes that only rewrite a `SourcePath` without copyi
 bytes, which are exactly the ones where the omission is invisible until a
 Cleanup scan contradicts the backup.
 
+### A rule counts from when it is saved, not from the next run
+
+A run used to compile the rules as it was planned and hold them to its end. On a
+large set that is hours of copying a folder the user has excluded, often because
+the run was seen to be copying it. (Saved is when it counts: the editor and
+Largest Files write nothing before their Save.)
+
+* **`LiveExclusions` follows the set's saved rules through a scan and a copy**, for
+  a job made from saved options: `BackupJob.OptionsReadAtStamp`, the catalog's
+  change stamp before those options were read. It looks every second, which is one
+  `PRAGMA` until a set has been written, by either process. A job without the
+  stamp keeps its own rules: the editor's size check runs on edits not saved yet.
+* **The file being read or copied is stopped too.** Its reads and writes take
+  `LiveExclusions.Reading.Token`, not the run's. A copy cut short takes its temp
+  file with it, and leaves the versions already backed up as a failed copy would:
+  recorded where they are. Pass that token to any new read of a source file in
+  the copy loop.
+* **What a rule newly excludes is left out, not failed**, and counted in
+  `BackupResult.FilesExcludedSincePlanned`, which the Worker and the app log. Copies
+  already on the destination stay, as when any rule is added: Cleanup lists them.
+* **A rule removed calls for a full scan of a continuous set.** The journal
+  reported the files it kept out while they were excluded, and will not again, so
+  they would wait for the daily safety-net scan. `ExclusionRules.MayLetInWhatWasKeptOutBy`
+  decides, on the safe side: it says no only when the new rules cannot let in
+  anything the old ones kept out. Other sets find the files at their next
+  scheduled backup. An edit made while the scan runs has a second one follow it
+  (`RulesLoosenedSincePlan`), since the first had passed some folders already.
+* **A disc set's run leaves the file off** if it is excluded by the time its disc
+  has been staged. A disc already burned keeps it, as does a file split over
+  discs once its first part is placed.
+
+Tests: `tools\live_exclusions_test` (the engine), `worker_idle_test` C18–C19 (the
+real loop), `disc_test_harness` (discs).
+
 ## Cleanup's categories have to cover every way a backup becomes garbage
 
 Nothing removes a backup automatically. The full backup computes
@@ -2259,17 +2293,21 @@ keep a pass cheap:
   repository makes to the sets, and whenever `PRAGMA data_version` moves, which
   reports every other connection's commits, the other process's included, but
   never the connection's own: hence the counter beside it. The Worker's reload
-  compares the stamp before reading. It suits the Worker because the GUI writes
-  the catalog rarely; it does not suit the GUI, because the Worker commits its
-  journal cursors to the same database at nearly every pass, which moves every
-  other connection's `data_version`. So the GUI's `DestinationSpaceMonitor`, which
-  needs only each set's destination, reads `GetAllBackupSetOptionsAsync`: the
-  options without the selection trees, as a type no whole-set writer takes. That
-  saves parsing the trees, not reading them: the options column comes after the
-  selection in the row, and SQLite reaches it only by paging through the
-  selection's overflow pages. Keeping selections small is what keeps it cheap.
-  SQLite does not rewrite a row whose bytes are unchanged, so writing a set back
-  as it was moves no other connection's stamp, correctly.
+  compares the stamp before reading. It asks at the top of a pass, in the journal
+  drain, and before each run (`StartSetRunAsync`): one set's scan can hold a pass
+  for hours, and a set edited, switched off, held or deleted meanwhile must not
+  be backed up as it was when the pass began (`worker_idle_test` C20). It suits
+  the Worker because the GUI writes the catalog rarely; it does not suit the
+  GUI, because the Worker commits its journal cursors to the same database at
+  nearly every pass, which moves every other connection's `data_version`. So the
+  GUI's `DestinationSpaceMonitor`, which needs only each set's destination,
+  reads `GetAllBackupSetOptionsAsync`: the options without the selection trees,
+  as a type no whole-set writer takes. That saves parsing the trees, not reading
+  them: the options column comes after the selection in the row, and SQLite
+  reaches it only by paging through the selection's overflow pages. Keeping
+  selections small is what keeps it cheap. SQLite does not rewrite a row whose
+  bytes are unchanged, so writing a set back as it was moves no other
+  connection's stamp, correctly.
 * **SQLite never sorts the sets.** A row carries the set's selection tree, and
   `ORDER BY` sorts whole rows: past its cache, through a temp file. Measured: 9.2
   MB of rows cost 18.4 MB read and 9.2 MB written per read. `GetAllBackupSetsAsync`

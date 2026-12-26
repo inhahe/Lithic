@@ -43,6 +43,12 @@ public interface ICatalogRepository : IDiscRecordSink, IDisposable
     /// </summary>
     Task<IReadOnlyList<BackupSetOptions>> GetAllBackupSetOptionsAsync(CancellationToken ct = default);
 
+    /// <summary>
+    /// One set's id, name and options, as <see cref="GetAllBackupSetOptionsAsync"/>
+    /// returns them; null when there is no such set.
+    /// </summary>
+    Task<BackupSetOptions?> GetBackupSetOptionsAsync(int id, CancellationToken ct = default);
+
     Task UpdateBackupSetAsync(BackupSet set, CancellationToken ct = default);
 
     /// <summary>

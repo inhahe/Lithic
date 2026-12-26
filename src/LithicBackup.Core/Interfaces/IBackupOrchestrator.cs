@@ -248,6 +248,13 @@ public class BackupResult
     public int DiscsWritten { get; init; }
     public long BytesWritten { get; init; }
     public IReadOnlyList<FailedFile> FailedFiles { get; init; } = [];
+
+    /// <summary>
+    /// Planned files that were not backed up because an exclusion rule saved
+    /// after the plan matches them (<see cref="Models.BackupJob.OptionsReadAtStamp"/>).
+    /// They are no failures.
+    /// </summary>
+    public int FilesExcludedSincePlanned { get; init; }
 }
 
 /// <summary>

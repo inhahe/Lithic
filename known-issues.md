@@ -1,5 +1,32 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: an exclusion did not reach a backup that was already running, or one waiting behind another set's (seen and fixed 2026-12-26)
+
+The user asked for the exclusion list to be respected as soon as it changes,
+suspecting it was not. It was not, in three ways:
+
+- A run compiled the rules once, when it was planned. A full backup under way
+  went on copying a folder excluded since, for hours on a large set.
+- The Worker read the sets at the top of a pass, and a pass runs one set after
+  another. A set edited while another set's scan held the pass was then backed up
+  as it had been when the pass began: its old exclusions, and also its old
+  selection and destination, even when it had been switched off, held or deleted
+  meanwhile.
+- A pattern removed from a continuous set brought nothing back until the daily
+  safety-net scan: the journal had reported those files while they were excluded.
+
+Now a run follows the saved rules, the file it is on included; the Worker reads the
+sets again before each run; and a removed pattern has it run a full backup
+(design.md, "A rule counts from when it is saved"). With the following switched
+off, 14 checks of `live_exclusions_test` fail.
+
+**Not covered:** unticking a folder in the source tree reaches the next run, not
+one already going. To have it reach that one too, `LiveExclusions` would read the
+selection as well when a set has been written (megabytes on a large set, and in
+the app that is nearly every look while the Worker is busy), and leave out a
+planned file that `SourceSelection.IsPathIncluded` includes by the selection the
+job was made from and not by the saved one.
+
 ## FIXED: a disc whose identity could not be read was taken to have none, and a date the destination cannot hold lost the file (seen and fixed 2026-11-23)
 
 Found by the Opus review (xhigh) of 818f169..08e454c. Telling whether a disc

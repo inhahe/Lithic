@@ -1394,6 +1394,49 @@ await runner.Run("the-plan-keeps-room-for-the-catalog", async ws =>
     }
 });
 
+await runner.Run("an-exclusion-saved-during-a-run-keeps-files-off-its-discs", async ws =>
+{
+    // Six files, two to a disc. A rule that excludes three of them is saved as
+    // the first disc is staged: none of the three is burned, the one being staged
+    // included, and the catalog still goes on the run's last disc.
+    var burner = ws.NewBurner(b => b.ActualCapacityBytes = 200_000);
+    var srcs = ws.MakeTree(("x/1.bin", 90_000), ("x/1.tmp", 90_000), ("x/2.bin", 90_000),
+        ("x/2.tmp", 90_000), ("x/3.bin", 90_000), ("x/3.tmp", 90_000));
+    var set = await ws.Catalog.CreateBackupSetAsync(new BackupSet
+    {
+        Name = "live-exclusions", CreatedUtc = DateTime.UtcNow, JobOptions = new JobOptions(),
+    });
+    ws.BackupSetId = set.Id;
+    var orch = ws.BuildOrchestrator(burner);
+    var job = ws.JobFor(srcs, capacityBytes: 200_000, includeCatalog: true);
+    job.OptionsReadAtStamp = await ws.Catalog.GetBackupSetsChangeStampAsync();
+    var plan = await orch.PlanAsync(job);
+
+    string? staging = null;
+    var result = await orch.ExecuteAsync(plan, new SyncProgress<BackupProgress>(p =>
+    {
+        if (staging is not null || p.CurrentFileActivity != "Staging files" || p.CurrentFile.Length == 0)
+            return;
+        staging = p.CurrentFile;
+        set.JobOptions.ExcludedExtensions.Add("*.tmp");
+        ws.Catalog.UpdateBackupSetMetadataAsync(set).GetAwaiter().GetResult();
+        Thread.Sleep(2500);
+    }), requestBlankDisc: ws.BlankDiscs(burner));
+
+    var recorded = await ws.Catalog.GetAllFilesForBackupSetAsync(ws.BackupSetId);
+    ws.Assert(plan.Diff.NewFiles.Count == 6 && staging is not null && srcs.Contains(staging, StringComparer.OrdinalIgnoreCase),
+        $"staging names the file it is on, by its full path ({staging})");
+    ws.Assert(result.Success && result.FailedFiles.Count == 0 && result.FilesExcludedSincePlanned == 3,
+        $"the run says it left three out ({result.FilesExcludedSincePlanned}; "
+        + $"{string.Join("; ", result.FailedFiles.Select(f => f.Error))})");
+    ws.Assert(recorded.Count == 3 && recorded.All(f => f.SourcePath.EndsWith(".bin")),
+        $"none of them is recorded ({string.Join(", ", recorded.Select(f => Path.GetFileName(f.SourcePath)))})");
+    ws.Assert(!burner.GetAllDiscPaths().SelectMany(d => Directory.EnumerateFiles(d, "*.tmp", SearchOption.AllDirectories)).Any(),
+        "or on a disc");
+    ws.Assert(Enumerable.Range(1, result.DiscsWritten).Any(n => Workspace.CatalogOn(burner, n, $"Disc-{n:D3}") is not null),
+        $"the catalog is on one of the {result.DiscsWritten} disc(s)");
+});
+
 await runner.Run("a-plan-with-no-disc-in-the-drive-takes-the-sets-own", async ws =>
 {
     // The set's discs hold 200 KB. Planned with nothing readable in the drive,

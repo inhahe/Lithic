@@ -1,0 +1,477 @@
+// A backup follows its set's exclusion rules while it runs (LiveExclusions).
+//
+// A run used to compile the rules once, as it was planned, and hold them to its
+// end: hours, on a large set, of copying a folder the user had excluded because
+// the run was seen to be copying it.
+//
+//   1. ExclusionRules.MayLetInWhatWasKeptOutBy, which decides whether an edit
+//      calls for a full scan: named cases, then random edits checked against what
+//      the filters really do. It may say yes for nothing, never no wrongly.
+//   2. A rule saved while the plan's scan runs keeps out what the scan had found
+//      already and what it had not.
+//   3. A rule saved while files are copied leaves out those not reached yet.
+//   4. A rule saved while a file is being copied stops that copy: no temp file is
+//      left, and the version backed up before can still be read back.
+//   5. One saved while a file is being read to look for duplicates, the same.
+//   6. One saved while a file is read for block deduplication, the same.
+//   7. A rule saved between the plan and the run counts.
+//   8. A targeted run's candidates are filtered by the saved rules.
+//   9. A job whose rules are its own (a size check of unsaved edits) ignores the
+//      saved ones.
+//  10. A cancel is still a cancel.
+
+using LithicBackup.Core.Interfaces;
+using LithicBackup.Core.Models;
+using LithicBackup.Harness;
+using LithicBackup.Infrastructure.Data;
+using LithicBackup.Infrastructure.Deduplication;
+using LithicBackup.Infrastructure.FileSystem;
+using LithicBackup.Services;
+
+Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+int failures = 0;
+void Check(bool cond, string msg)
+{
+    Console.WriteLine((cond ? "  ✓ " : "  ✗ FAIL: ") + msg);
+    if (!cond) failures++;
+}
+
+// Longer than a run takes to see a save (it looks every second).
+TimeSpan seen = TimeSpan.FromSeconds(2.5);
+
+string root = ScratchFolder.Create("lithic_exclusions_");
+try
+{
+    RulesCases();
+    RulesAgainstTheFilters();
+    await PlanCaseAsync();
+    await CopyCaseAsync();
+    await MidCopyCaseAsync();
+    await MidHashCaseAsync(blocks: false);
+    await MidHashCaseAsync(blocks: true);
+    await BetweenCaseAsync();
+    await TargetedCaseAsync();
+    await OwnRulesCaseAsync();
+    await CancelCaseAsync();
+}
+finally
+{
+    Check(ScratchFolder.Delete(root), $"the harness leaves no scratch folder behind ({root})");
+}
+
+Console.WriteLine();
+Console.WriteLine(failures == 0 ? "ALL PASSED" : $"{failures} FAILURE(S)");
+return failures == 0 ? 0 : 1;
+
+// ---------------------------------------------------------------------------
+// 1. Whether an edit of the rules may let files in
+// ---------------------------------------------------------------------------
+
+static VersionTierSet Default() => new() { Name = "Default", Tiers = [new VersionRetentionTier { MaxVersions = 3 }] };
+static VersionTierSet None(params string[] patterns) => new() { Name = "None", FilePatterns = [.. patterns] };
+static VersionTierSet Keeps(string name, params string[] patterns)
+    => new() { Name = name, Tiers = [new VersionRetentionTier { MaxVersions = 5 }], FilePatterns = [.. patterns] };
+
+void RulesCases()
+{
+    Console.WriteLine("=== 1. whether an edit may let in what was kept out ===");
+    void Case(string what, bool expected, ExclusionRules older, ExclusionRules newer)
+        => Check(newer.MayLetInWhatWasKeptOutBy(older) == expected, $"{what}: {(expected ? "yes" : "no")}");
+
+    static ExclusionRules R(string[] patterns, params VersionTierSet[] tierSets) => new(patterns, tierSets);
+    var exempted = None("*.tmp");
+    exempted.FileExemptPatterns.Add("keep*.tmp");
+
+    Case("a pattern added", false, R(["*.log"]), R(["*.log", "*.tmp"]));
+    Case("a pattern removed", true, R(["*.log", "*.tmp"]), R(["*.log"]));
+    Case("a pattern edited", true, R(["*.log"]), R(["*.logs"]));
+    Case("the same patterns in another order and case", false, R(["*.log", "*.tmp"]), R(["*.TMP", "*.log"]));
+    Case("a pattern added to the excluding tier set", false,
+        R([], Default(), None("*.tmp")), R([], Default(), None("*.tmp", "*.bak")));
+    Case("a pattern removed from it", true,
+        R([], Default(), None("*.tmp", "*.bak")), R([], Default(), None("*.tmp")));
+    Case("an exemption added to it", true, R([], Default(), None("*.tmp")), R([], Default(), exempted));
+    Case("an exemption removed from it", false, R([], Default(), exempted), R([], Default(), None("*.tmp")));
+    Case("tiers given to it, so that it versions its files", true,
+        R([], Default(), None("*.tmp")), R([], Default(), Keeps("None", "*.tmp")));
+    Case("the set removed", true, R([], Default(), None("*.tmp")), R([], Default()));
+    Case("a versioning set before it claiming more", true,
+        R([], Keeps("Docs", "*.doc"), None("*.tmp")), R([], Keeps("Docs", "*.doc", "*.tmp"), None("*.tmp")));
+    Case("a versioning set added after it", false,
+        R([], Default(), None("*.tmp")), R([], Default(), None("*.tmp"), Keeps("Docs", "*.tmp")));
+    Case("only how many versions are kept", false,
+        R([], Default(), None("*.tmp")),
+        R([], new VersionTierSet { Name = "Default", Tiers = [new VersionRetentionTier { MaxVersions = 9 }] }, None("*.tmp")));
+    Case("a first excluding tier set", false, R([], Default()), R([], Default(), None("*.tmp")));
+}
+
+void RulesAgainstTheFilters()
+{
+    var rng = new Random(20261226);
+    string[] patterns = ["*.tmp", "*.log", "a*", @"*\build\*", @"*\build\keep\*", "*.t*", @"C:\src\x\*"];
+    var probes =
+        (from dir in new[] { @"C:\src", @"C:\src\build", @"C:\src\build\keep", @"C:\src\x" }
+         from name in new[] { "a.tmp", "b.tmp", "a.log", "b.log", "c.txt", "d.doc" }
+         select dir + "\\" + name).ToList();
+    List<string> Some(int atMost) => [.. patterns.OrderBy(_ => rng.Next()).Take(rng.Next(atMost + 1))];
+    VersionTierSet RandomTierSet(int i)
+    {
+        var ts = rng.Next(4) == 0 ? Default() : rng.Next(2) == 0 ? None() : Keeps("Keeps");
+        if (!ts.IsDefault)
+        {
+            ts.Name += i;
+            ts.FilePatterns = Some(2);
+            ts.FileExemptPatterns = Some(1);
+        }
+        return ts;
+    }
+    ExclusionRules RandomRules(out List<string> excluded, out List<VersionTierSet> tierSets)
+    {
+        excluded = Some(2);
+        tierSets = [.. Enumerable.Range(0, rng.Next(4)).Select(RandomTierSet)];
+        return new ExclusionRules(excluded, tierSets);
+    }
+
+    int wrongNo = 0, letIn = 0, saidNo = 0;
+    const int trials = 20_000;
+    for (int t = 0; t < trials; t++)
+    {
+        var older = RandomRules(out var excluded, out var tierSets);
+        ExclusionRules newer;
+        if (rng.Next(3) == 0)
+            newer = RandomRules(out _, out _);
+        else
+        {
+            // One small edit, as a user makes: these are where a "no" is likely.
+            excluded = [.. excluded];
+            if (tierSets.Count > 0 && rng.Next(2) == 0)
+            {
+                int i = rng.Next(tierSets.Count);
+                var was = tierSets[i];
+                var edited = new VersionTierSet
+                {
+                    Name = was.Name, Tiers = was.Tiers,
+                    FilePatterns = [.. was.FilePatterns], FileExemptPatterns = [.. was.FileExemptPatterns],
+                };
+                var list = rng.Next(2) == 0 ? edited.FilePatterns : edited.FileExemptPatterns;
+                if (list.Count > 0 && rng.Next(2) == 0) list.RemoveAt(0);
+                else list.Add(patterns[rng.Next(patterns.Length)]);
+                tierSets = [.. tierSets];
+                tierSets[i] = edited;
+            }
+            else if (excluded.Count > 0 && rng.Next(2) == 0) excluded.RemoveAt(0);
+            else excluded.Add(patterns[rng.Next(patterns.Length)]);
+            newer = new ExclusionRules(excluded, tierSets);
+        }
+        bool really = probes.Any(p => older.Excludes(p) && !newer.Excludes(p));
+        bool said = newer.MayLetInWhatWasKeptOutBy(older);
+        if (really) letIn++;
+        if (!said) saidNo++;
+        if (really && !said) wrongNo++;
+    }
+    Check(wrongNo == 0 && letIn > trials / 10 && saidNo > trials / 10,
+        $"over {trials:N0} random edits, never a no when a file is let in ({wrongNo} wrong; {letIn:N0} let one in, {saidNo:N0} were a no)");
+}
+
+// ---------------------------------------------------------------------------
+// Backups
+// ---------------------------------------------------------------------------
+
+async Task PlanCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 2. a rule saved while the scan runs ===");
+    using var rig = await RigAsync("plan");
+    rig.File(@"a\skip1.tmp");
+    rig.File(@"a\one.txt");
+    rig.File(@"b\skip2.tmp");
+    rig.File(@"b\two.txt");
+    rig.File(@"junk\deep\three.txt");
+
+    // Saved, and seen, once the scan has been through a\ and before it enters b\.
+    int sawJunk = 0;
+    bool saved = false;
+    var during = new Inline<ScanProgress>(p =>
+    {
+        if (p.CurrentDirectory.Contains("junk", StringComparison.OrdinalIgnoreCase)) sawJunk++;
+        if (saved || !p.CurrentDirectory.EndsWith(@"\b", StringComparison.OrdinalIgnoreCase)) return;
+        saved = true;
+        rig.SaveRules("*.tmp", @"*\junk\*").GetAwaiter().GetResult();
+        Thread.Sleep(seen);
+    });
+    var (diff, _, files) = await rig.Service.PlanAsync(await rig.JobAsync(), CancellationToken.None, during);
+    var names = diff.NewFiles.Select(f => Path.GetFileName(f.FullPath)).Order().ToList();
+    Check(saved && names.SequenceEqual(["one.txt", "two.txt"]) && files == 2,
+        $"the plan holds only what the rules leave in ({string.Join(", ", names)})");
+    Check(sawJunk == 0, "and a folder excluded before the scan reached it is not entered");
+}
+
+async Task CopyCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 3. a rule saved while files are copied ===");
+    using var rig = await RigAsync("copy");
+    for (int i = 0; i < 6; i++) rig.File($@"a\f{i}.tmp");
+    rig.File(@"z\last.txt");
+
+    var gate = new ManualResetEventSlim(true);
+    int at = 0;
+    var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+    {
+        if (string.IsNullOrEmpty(p.StatusMessage) && p.CurrentFile.EndsWith(".tmp") && ++at == 3)
+        {
+            rig.SaveRules("*.tmp").GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }
+    }), gate);
+
+    // The third is named, then excluded before it is read.
+    Check(result.Success && rig.Stored(".tmp").Count == 2, $"files not reached yet are left out ({rig.Stored(".tmp").Count} of 6 copied)");
+    Check(rig.Stored("last.txt").Count == 1, "the rest of the run goes on");
+    Check(result.FilesExcludedSincePlanned == 4, $"the result says how many ({result.FilesExcludedSincePlanned})");
+    var records = await rig.Repo.GetAllFilesForBackupSetAsync(rig.SetId);
+    Check(records.Count == 3, $"and the catalog records only what was copied ({records.Count} records)");
+}
+
+async Task MidCopyCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 4. a rule saved while a file is being copied ===");
+    using var rig = await RigAsync("midcopy");
+    string big = rig.File(@"a\big.bin", 40 << 20, seed: 1);
+    rig.File(@"z\last.txt");
+    var first = await rig.RunAsync();
+    Check(first.Success && rig.Stored("big.bin").Count == 1, "a first version is backed up");
+    byte[] v1 = File.ReadAllBytes(big);
+
+    rig.File(@"a\big.bin", 60 << 20, seed: 2);
+    rig.File(@"z\later.txt");
+    long copiedAtSave = 0, copiedMost = 0;
+    var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+    {
+        if (!p.CurrentFile.EndsWith("big.bin") || p.CurrentFileActivity is not null || p.CurrentFileBytesWritten == 0) return;
+        copiedMost = Math.Max(copiedMost, p.CurrentFileBytesWritten);
+        if (copiedAtSave > 0 || p.CurrentFileBytesWritten < 10 << 20) return;
+        copiedAtSave = p.CurrentFileBytesWritten;
+        rig.SaveRules("*.bin").GetAwaiter().GetResult();
+        Thread.Sleep(seen);
+    }));
+
+    Check(copiedAtSave > 0 && copiedMost == copiedAtSave,
+        $"the copy stops where it was ({copiedAtSave:N0} bytes at the save, {copiedMost:N0} in all, of {60 << 20:N0})");
+    Check(result.Success && result.FilesExcludedSincePlanned == 1 && result.FailedFiles.Count == 0, "it is no failure");
+    Check(rig.Stored("later.txt").Count == 1, "the rest of the run goes on");
+    Check(rig.Stored(".lbtmp").Count == 0, "no part of the copy is left on the destination");
+    var live = (await rig.Repo.GetFileRecordsByPathAsync(rig.SetId, big)).Where(r => !r.IsDeleted).ToList();
+    string? stored = live.Count == 1 ? Path.Combine(rig.Destination, live[0].DiscPath) : null;
+    Check(stored is not null && File.Exists(stored) && File.ReadAllBytes(stored).AsSpan().SequenceEqual(v1),
+        "the version backed up before is recorded where it is, whole");
+}
+
+async Task MidHashCaseAsync(bool blocks)
+{
+    Console.WriteLine();
+    Console.WriteLine(blocks
+        ? "=== 6. a rule saved while a file is read for block deduplication ==="
+        : "=== 5. a rule saved while a file is read to look for duplicates ===");
+    using var rig = await RigAsync(blocks ? "midblocks" : "midhash");
+    void Configure(BackupJob j) { j.EnableFileDeduplication = !blocks; j.EnableDeduplication = blocks; }
+    rig.File(@"a\big1.bin", 40 << 20, seed: 1);
+    rig.File(@"a\big2.bin", 40 << 20, seed: 2);
+    if (!blocks)
+    {
+        // A changed file is read whole first, to see whether its content is new.
+        await rig.RunAsync(job: Configure);
+        rig.File(@"a\big1.bin", 40 << 20, seed: 3);
+        rig.File(@"a\big2.bin", 40 << 20, seed: 4);
+    }
+    var before = rig.Stored(".bin").ToDictionary(f => f, System.IO.File.GetLastWriteTimeUtc);
+    rig.File(@"z\last.txt");
+
+    string during = blocks ? "Analyzing files for deduplication" : "Checking for duplicates";
+    long readAtSave = 0, readMost = 0;
+    var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+    {
+        if (!p.CurrentFile.EndsWith(".bin") || p.CurrentFileBytesWritten == 0
+            || (p.CurrentFileActivity ?? p.StatusMessage) != during) return;
+        readMost = Math.Max(readMost, p.CurrentFileBytesWritten);
+        if (readAtSave > 0 || p.CurrentFileBytesWritten < 10 << 20) return;
+        readAtSave = p.CurrentFileBytesWritten;
+        rig.SaveRules("*.bin").GetAwaiter().GetResult();
+        Thread.Sleep(seen);
+    }), job: Configure);
+
+    Check(readAtSave > 0 && readMost == readAtSave,
+        $"the read stops where it was ({readAtSave:N0} bytes at the save, {readMost:N0} in all, of {40 << 20:N0})");
+    var after = rig.Stored(".bin").ToDictionary(f => f, System.IO.File.GetLastWriteTimeUtc);
+    Check(result.Success && result.FilesExcludedSincePlanned == 2 && before.Count == (blocks ? 0 : 2)
+          && after.OrderBy(f => f.Key).SequenceEqual(before.OrderBy(f => f.Key)),
+        $"neither file is backed up, and what was stored of them stays as it was "
+        + $"({before.Count} stored before, {after.Count} after, {result.FilesExcludedSincePlanned} left out)");
+    Check(rig.Stored("last.txt").Count == 1, "the rest of the run goes on");
+}
+
+async Task BetweenCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 7. a rule saved between the plan and the run ===");
+    using var rig = await RigAsync("between");
+    rig.File(@"a\one.tmp");
+    rig.File(@"a\two.txt");
+    var job = await rig.JobAsync();
+    var (diff, _, files) = await rig.Service.PlanAsync(job, CancellationToken.None);
+    await rig.SaveRules("*.tmp");
+    var result = await rig.Service.ExecuteAsync(
+        job, rig.Destination, null, null, CancellationToken.None, precomputedDiff: diff);
+    Check(files == 2 && rig.Stored(".tmp").Count == 0 && rig.Stored("two.txt").Count == 1
+          && result.FilesExcludedSincePlanned == 1,
+        "the run leaves out the planned file it excludes, the first of the run too");
+}
+
+async Task TargetedCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 8. a targeted run ===");
+    using var rig = await RigAsync("targeted");
+    string skip = rig.File(@"a\one.tmp"), keep = rig.File(@"a\two.txt");
+    var job = await rig.JobAsync();
+    await rig.SaveRules("*.tmp");
+    var result = await rig.Service.ExecuteTargetedAsync(job, rig.Destination, [skip, keep], null, CancellationToken.None);
+    Check(result.Success && rig.Stored(".tmp").Count == 0 && rig.Stored("two.txt").Count == 1,
+        "takes its candidates by the rules as saved, not as the job was made");
+}
+
+async Task OwnRulesCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 9. a job whose rules are its own ===");
+    using var rig = await RigAsync("own");
+    rig.File(@"a\one.tmp");
+    rig.File(@"a\two.txt");
+    await rig.SaveRules("*.txt");
+    var job = await rig.JobAsync();
+    job.OptionsReadAtStamp = null;
+    job.ExcludedExtensions = ["*.tmp"];
+    var (diff, _, _) = await rig.Service.PlanAsync(job, CancellationToken.None);
+    Check(diff.NewFiles.Select(f => Path.GetFileName(f.FullPath)).SequenceEqual(["two.txt"]),
+        "keeps them, whatever is saved");
+}
+
+async Task CancelCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 10. a cancel while a file is being copied ===");
+    using var rig = await RigAsync("cancel");
+    rig.File(@"a\big.bin", 40 << 20, seed: 1);
+    using var cts = new CancellationTokenSource();
+    BackupCanceledException? cancelled = null;
+    try
+    {
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (p.CurrentFileBytesWritten > 10 << 20) cts.Cancel();
+        }), ct: cts.Token);
+    }
+    catch (BackupCanceledException ex) { cancelled = ex; }
+    Check(cancelled is { CopyFinished: false } && rig.Stored("big.bin").Count == 0, "ends the run as cancelled");
+}
+
+async Task<Rig> RigAsync(string name)
+{
+    string dir = Path.Combine(root, name);
+    var rig = new Rig
+    {
+        Source = Path.Combine(dir, "src"),
+        Destination = Path.Combine(dir, "dst"),
+        Repo = new SqliteCatalogRepository(Path.Combine(Directory.CreateDirectory(dir).FullName, "catalog.db")),
+        Other = new SqliteCatalogRepository(Path.Combine(dir, "catalog.db")),
+    };
+    Directory.CreateDirectory(rig.Source);
+    Directory.CreateDirectory(rig.Destination);
+    var set = await rig.Repo.CreateBackupSetAsync(new BackupSet
+    {
+        Name = name, SourceRoots = [rig.Source], CreatedUtc = DateTime.UtcNow,
+        DefaultMediaType = MediaType.Directory,
+        JobOptions = new JobOptions { TargetDirectory = rig.Destination },
+    });
+    rig.SetId = set.Id;
+    rig.Service = new DirectoryBackupService(
+        rig.Repo, new FileScanner(rig.Repo), new VersionRetentionService(rig.Repo), new BlockDeduplicationEngine());
+    return rig;
+}
+
+/// <summary>Reports in place, on the run's own thread, so a test can hold the run where it reports.</summary>
+sealed class Inline<T>(Action<T> onReport) : IProgress<T>
+{
+    public void Report(T value) => onReport(value);
+}
+
+/// <summary>A set on its own catalog, with a second connection to save it through, as the other process would.</summary>
+sealed class Rig : IDisposable
+{
+    public required string Source { get; init; }
+    public required string Destination { get; init; }
+    public required SqliteCatalogRepository Repo { get; init; }
+    public required SqliteCatalogRepository Other { get; init; }
+    public DirectoryBackupService Service { get; set; } = null!;
+    public int SetId { get; set; }
+
+    /// <summary>Write a source file of random bytes; returns its full path.</summary>
+    public string File(string relative, int size = 100, int seed = 0)
+    {
+        string path = Path.Combine(Source, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var bytes = new byte[size];
+        new Random(seed == 0 ? relative.Length * 31 + relative[^5] + relative[2] : seed).NextBytes(bytes);
+        System.IO.File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    public async Task SaveRules(params string[] patterns)
+    {
+        var set = (await Other.GetBackupSetAsync(SetId))!;
+        set.JobOptions!.ExcludedExtensions = [.. patterns];
+        await Other.UpdateBackupSetMetadataAsync(set);
+    }
+
+    /// <summary>A job as the app and the Worker make one, from the set as saved now.</summary>
+    public async Task<BackupJob> JobAsync()
+    {
+        long stamp = await Repo.GetBackupSetsChangeStampAsync();
+        var set = (await Repo.GetBackupSetAsync(SetId))!;
+        return new BackupJob
+        {
+            BackupSetId = SetId,
+            Sources = [new SourceSelection { Path = Source, IsDirectory = true, IsSelected = true }],
+            TargetDirectory = Destination,
+            ExcludedExtensions = set.JobOptions!.ExcludedExtensions,
+            TierSets = set.JobOptions.TierSets,
+            // Nothing is read into memory whole, so that a big file is copied from
+            // its source, in chunks, as one too big for the budget is.
+            MemoryBudget = new MemoryBudgetOptions { Mode = MemoryBudgetMode.Fixed, FixedGb = 0 },
+            OptionsReadAtStamp = stamp,
+        };
+    }
+
+    public async Task<BackupResult> RunAsync(
+        IProgress<BackupProgress>? progress = null, ManualResetEventSlim? pause = null,
+        Action<BackupJob>? job = null, CancellationToken ct = default)
+    {
+        var made = await JobAsync();
+        job?.Invoke(made);
+        return await Task.Run(() => Service.ExecuteAsync(
+            made, Destination, VersionRetentionService.DefaultTiers, progress, ct, pause));
+    }
+
+    /// <summary>The files on the destination whose names end so.</summary>
+    public List<string> Stored(string ending)
+        => [.. Directory.EnumerateFiles(Destination, "*", SearchOption.AllDirectories)
+            .Where(f => f.EndsWith(ending, StringComparison.OrdinalIgnoreCase))];
+
+    public void Dispose()
+    {
+        Repo.Dispose();
+        Other.Dispose();
+    }
+}
