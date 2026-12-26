@@ -73,6 +73,10 @@ var builder = Host.CreateDefaultBuilder(args)
         // (see VolumeFlushServer). Returns at once, like the listener above.
         services.AddHostedService<VolumeFlushServer>();
 
+        // Tells the app what is being backed up (see BackgroundRunServer).
+        services.AddSingleton<BackgroundRunBoard>();
+        services.AddHostedService<BackgroundRunServer>();
+
         services.AddHostedService<BackupWorker>();
     });
 

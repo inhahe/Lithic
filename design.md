@@ -152,6 +152,24 @@ when the other process is running.
   process may do; the app asks the Worker over `\\.\pipe\LithicBackup.FlushVolume`,
   and falls back to flushing file by file when nobody answers. See "A copy is
   recorded only once it is on the disk".
+* **The Worker tells the app what it is backing up.** Its runs are not the app's,
+  so a set being backed up in the background showed nothing on its row. The app
+  now listens on `\\.\pipe\LithicBackup.BackgroundRuns` (`BackgroundRunPipe`; both
+  pipes are served by `LocalPipeServer`) and shows each run at the end of the
+  row's status line (`BackupSetRowViewModel.ServiceRunText`).
+  * The runs report to `BackgroundRunBoard` as they would to a progress panel,
+    at every file. The server reads the board at the `ProgressCadence` and sends
+    a line only when it changed; with nothing running, or nobody listening, it
+    waits and costs nothing. Not a file beside the catalog, which would be
+    written twice a second for as long as a backup lasts, each write a record in
+    the journal the Worker reads.
+  * Most continuous backups copy a file or two in well under a second. So a run
+    stays on the board for two seconds after it ends, naming its last file, and a
+    step that names no file ("Finalizing...") replaces the file only once it has
+    lasted a second.
+  * The line wraps, and grows by a line when a path needs one, then keeps that
+    height until the run ends (`Behaviors.KeepHeight`). Setting two lines aside
+    would move every row below it at the start and end of each run.
 * **Opening a set must not need the write lock.** Every process runs
   `SetSchema.sql` when it first opens a set, while the other may be mid-run. So
   the script is `CREATE ... IF NOT EXISTS` only, which is a no-op on an existing

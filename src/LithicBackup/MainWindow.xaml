@@ -5,6 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:LithicBackup.ViewModels"
         xmlns:views="clr-namespace:LithicBackup.Views"
+        xmlns:b="clr-namespace:LithicBackup.Behaviors"
         mc:Ignorable="d"
         d:DataContext="{d:DesignInstance Type=vm:MainViewModel, IsDesignTimeCreatable=False}"
         Style="{StaticResource MainWindowStyle}"
@@ -203,13 +204,20 @@
 
                                                     <!-- Idle status line (hidden when this set is running) -->
                                                     <StackPanel Visibility="{Binding IsRunning, Converter={StaticResource BoolToVis}, ConverterParameter=Invert}">
+                                                        <!-- With what the background service is backing up of the set, if
+                                                             it is: the full path, wrapped, never cut off at the file name.
+                                                             No height is set aside for it, as a continuous set's backups
+                                                             come and go every few seconds, but a line a long path took stays
+                                                             until the backup ends. -->
                                                         <TextBlock FontSize="11"
+                                                                   TextWrapping="Wrap"
+                                                                   b:KeepHeight.While="{Binding HasServiceRun}"
                                                                    Foreground="{StaticResource TextDimBrush}">
                                                             <Run Text="{Binding SourceRoots.Count, Mode=OneWay, StringFormat='{}{0} source(s)'}" />
                                                             <Run Text="  ·  " />
                                                             <Run Text="{Binding LastBackupUtc, Mode=OneWay,
                                                                         StringFormat='Last: {0:MMM d, yyyy}',
-                                                                        TargetNullValue='Never backed up'}" />
+                                                                        TargetNullValue='Never backed up'}" /><Run Text="{Binding ServiceRunSuffix, Mode=OneWay}" />
                                                         </TextBlock>
 
                                                         <!-- Most-recent run result (persists on the row until the next run) -->

@@ -36,6 +36,7 @@ public sealed class BackupWorker : BackgroundService
     private readonly DirectoryBackupService _directoryBackup;
     private readonly IDestinationResolver _destinationResolver;
     private readonly ISourceResolver _sourceResolver;
+    private readonly BackgroundRunBoard _board;
 
     /// <summary>
     /// Default cadence for reloading backup sets, checking schedules, and reading
@@ -149,8 +150,10 @@ public sealed class BackupWorker : BackgroundService
         ICatalogRepository catalog,
         DirectoryBackupService directoryBackup,
         IDestinationResolver destinationResolver,
-        ISourceResolver sourceResolver)
+        ISourceResolver sourceResolver,
+        BackgroundRunBoard board)
     {
+        _board = board;
         _logger = logger;
         _catalog = catalog;
         _directoryBackup = directoryBackup;
@@ -1630,6 +1633,11 @@ public sealed class BackupWorker : BackgroundService
                 + "{Count} file(s); {Routed} new journal record(s) this drain.",
                 state.BackupSet.Name, ready.Count, routed);
 
+            // The scan stands still meanwhile, so the file on its row is not being
+            // copied. (For the scanned set itself, the backup reports on that row.)
+            if (!ReferenceEquals(state, scanningSet))
+                scanningSet.ActiveRun?.Board.OnStep($"Waiting while \"{state.BackupSet.Name}\" is backed up");
+
             // Calls the backup service directly: _backupLock is already held by the
             // full scan we are running inside, and it is not reentrant.
             await ExecuteTargetedPathsAsync(state, ready, ct);
@@ -2168,7 +2176,7 @@ public sealed class BackupWorker : BackgroundService
 
             var startedUtc = DateTime.UtcNow;
             var result = await _directoryBackup.ExecuteTargetedAsync(
-                job, targetDir, paths, retentionTiers, ct);
+                job, targetDir, paths, retentionTiers, ct, (run ?? outer)!.Board);
 
             state.LastRunUtc = DateTime.UtcNow;
             RecordHeldRetries(state, paths, result.FailedFiles, startedUtc);
@@ -2299,6 +2307,7 @@ public sealed class BackupWorker : BackgroundService
                         "(isDir={IsDir}) for \"{Name}\".",
                         move.OldPath, move.NewPath, move.IsDirectory, set.Name);
 
+                    run.Board.OnFile("Moving in the backup", move.NewPath);
                     var outcome = await _directoryBackup.MoveTargetedAsync(
                         job, targetDir, move.OldPath, move.NewPath, move.IsDirectory, ct,
                         trace: msg => _logger.LogDebug("[rename-trace] step 5: {Msg}", msg));
@@ -2604,7 +2613,8 @@ public sealed class BackupWorker : BackgroundService
             WaitForApp(state);
             return null;
         }
-        var run = new SetRun(state, marker, stopForApp ? () => AppWorkOn(setId) is not null : null, ct);
+        var run = new SetRun(state, marker, _board.Start(setId),
+            stopForApp ? () => AppWorkOn(setId) is not null : null, ct);
         state.ActiveRun = run;
         return run;
     }
@@ -2621,10 +2631,13 @@ public sealed class BackupWorker : BackgroundService
         private int _stopped;
         private int _disposed;
 
-        public SetRun(SetState state, IDisposable marker, Func<bool>? appWorking, CancellationToken ct)
+        public SetRun(
+            SetState state, IDisposable marker, BackgroundRunBoard.Run board,
+            Func<bool>? appWorking, CancellationToken ct)
         {
             _state = state;
             _marker = marker;
+            Board = board;
             _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Token = _cts.Token;
             if (appWorking is not null)
@@ -2640,6 +2653,9 @@ public sealed class BackupWorker : BackgroundService
 
         public CancellationToken Token { get; }
 
+        /// <summary>Where the run says what it is at, for the app to show.</summary>
+        public BackgroundRunBoard.Run Board { get; }
+
         /// <summary>Whether the app's work on the set, not shutdown, stopped the run.</summary>
         public bool StoppedForApp => Volatile.Read(ref _stopped) != 0;
 
@@ -2648,6 +2664,7 @@ public sealed class BackupWorker : BackgroundService
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
             _watch?.Dispose();
+            Board.Dispose();
             if (ReferenceEquals(_state.ActiveRun, this))
                 _state.ActiveRun = null;
             // Last: a cleanup waiting on the marker must not start while this
@@ -2706,7 +2723,7 @@ public sealed class BackupWorker : BackgroundService
             // The scan goes by the rules as they are now.
             state.RulesLoosenedSincePlan = false;
 
-            var (diff, totalBytes, totalFiles) = await _directoryBackup.PlanAsync(job, runCt);
+            var (diff, totalBytes, totalFiles) = await _directoryBackup.PlanAsync(job, runCt, run.Board);
             planned = diff;
 
             if (totalFiles == 0)
@@ -2730,7 +2747,7 @@ public sealed class BackupWorker : BackgroundService
             // Hand over the plan's diff: without it ExecuteAsync scans the whole
             // tree and diffs it against the catalog all over again.
             var result = await _directoryBackup.ExecuteAsync(
-                job, targetDir, retentionTiers, progress: null, runCt,
+                job, targetDir, retentionTiers, run.Board, runCt,
                 precomputedDiff: diff,
                 onCommitBoundary: (excluded, innerCt) =>
                     DrainJournalDuringFullScanAsync(state, excluded, innerCt),

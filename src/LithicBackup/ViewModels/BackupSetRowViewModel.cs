@@ -109,6 +109,32 @@ public class BackupSetRowViewModel : ViewModelBase
     /// <summary>Stops the work shown in <see cref="BackgroundWorkText"/>.</summary>
     internal Action? StopBackgroundWork;
 
+    private string _serviceRunText = "";
+    /// <summary>
+    /// What the background service is backing up of this set now, naming the file
+    /// by its full path; empty when it is not. On the row's status line, beside
+    /// the sources: the service's backups leave the row's actions available, and
+    /// its panel is for backups the app runs.
+    /// </summary>
+    public string ServiceRunText
+    {
+        get => _serviceRunText;
+        set
+        {
+            if (SetProperty(ref _serviceRunText, value))
+            {
+                OnPropertyChanged(nameof(HasServiceRun));
+                OnPropertyChanged(nameof(ServiceRunSuffix));
+            }
+        }
+    }
+
+    /// <summary>True while <see cref="ServiceRunText"/> has something to show.</summary>
+    public bool HasServiceRun => _serviceRunText.Length > 0;
+
+    /// <summary><see cref="ServiceRunText"/> as the status line ends in it, separator included; empty without one.</summary>
+    public string ServiceRunSuffix => HasServiceRun ? "   \u00B7   " + _serviceRunText : "";
+
     private bool _isChecking;
     /// <summary>True while a pre-backup size check is running for this set.</summary>
     public bool IsChecking

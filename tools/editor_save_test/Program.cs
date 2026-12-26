@@ -30,6 +30,7 @@ using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 using LithicBackup.Harness;
 using LithicBackup.Infrastructure.Data;
+using LithicBackup.Infrastructure.FileSystem;
 using LithicBackup.Services;
 using LithicBackup.ViewModels;
 using LithicBackup.Views;
@@ -1192,6 +1193,43 @@ internal static class Program
             Check(commands.Contains(_vm.NewBackupSetCommand) && commands.Contains(_vm.ImportBackupSetCommand)
                   && commands.Contains(_vm.SetBackupCommand),
                 "with the toolbar's New and Import, and each row's Backup");
+
+            // What the background service is backing up: on that set's status line,
+            // after its sources, by the full path, all of it on screen.
+            // (Its Text says nothing: the line is made of bound runs.)
+            static string TextOf(System.Windows.Controls.TextBlock t)
+                => string.Concat(t.Inlines.OfType<System.Windows.Documents.Run>().Select(r => r.Text));
+            System.Windows.Controls.TextBlock StatusLine(BackupSetRowViewModel row) => Descendants(win)
+                .OfType<System.Windows.Controls.TextBlock>()
+                .Single(t => ReferenceEquals(t.DataContext, row) && TextOf(t).Contains(" source(s)"));
+            async Task ShowAsync(params BackgroundRun[] runs)
+            {
+                _vm.ApplyBackgroundRuns(runs);
+                await win.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+            }
+            var row = _vm.BackupSets[0];
+            var others = _vm.BackupSets.Skip(1).ToList();
+            string idle = TextOf(StatusLine(row));
+            double idleHeight = StatusLine(row).ActualHeight;
+            string path = @"C:\Users\someone\Documents\projects\" + string.Join("\\", Enumerable.Repeat("a folder", 40)) + @"\report.docx";
+            await ShowAsync(new BackgroundRun(row.Id, "Backing up (37%): " + path));
+            var line = StatusLine(row);
+            Check(TextOf(line) == idle + "   \u00B7   Backing up (37%): " + path && line.TextTrimming == TextTrimming.None,
+                $"a set the background service is backing up says which file, after its sources: \"{TextOf(line)}\"");
+            Check(others.All(o => !TextOf(StatusLine(o)).Contains("Backing up")), "and the other rows do not");
+            double longHeight = line.ActualHeight;
+            double lineHeight = line.FontSize * line.FontFamily.LineSpacing;
+            await ShowAsync(new BackgroundRun(row.Id, @"Backing up: C:\a.txt"));
+            Check(longHeight >= 2 * lineHeight - 1 && StatusLine(row).ActualHeight == longHeight,
+                $"a long path wraps, and the line keeps the height it took at the next file ({idleHeight:F0} idle, {longHeight:F0} long, {StatusLine(row).ActualHeight:F0} short)");
+            await (Task)typeof(MainViewModel).GetMethod("LoadBackupSetsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(_vm, null)!;
+            Check(TextOf(StatusLine(row)).EndsWith(@"C:\a.txt"), "a reload of the sets leaves it up");
+            await ShowAsync();
+            Check(TextOf(StatusLine(row)) == idle && StatusLine(row).ActualHeight == idleHeight, "and it goes, with the height, when the service is done");
+            await ShowAsync(new BackgroundRun(row.Id, @"Backing up: C:\b.txt"));
+            Check(StatusLine(row).ActualHeight == idleHeight, "a path that fits moves nothing on the screen");
+            await ShowAsync();
             Check(errors.Messages.Count == 0,
                 $"and no binding error ({errors.Messages.Count}: {string.Join(" | ", errors.Messages.Take(3))})");
         }

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 
@@ -104,67 +103,11 @@ public static class VolumeFlushPipe
     /// What flushes a volume: <see cref="DurableFlush.TryFlushVolume"/>, or in a
     /// test something that counts.
     /// </param>
-    public static async Task ServeAsync(CancellationToken ct, Action<Exception>? onError = null, string pipeName = Name,
+    public static Task ServeAsync(CancellationToken ct, Action<Exception>? onError = null, string pipeName = Name,
         Func<string, (DurableFlush.Outcome Outcome, string? Error)>? flushVolume = null)
     {
         var flushes = new Flushes(flushVolume ?? (volume => (DurableFlush.TryFlushVolume(volume, out var why), why)));
-        int acceptFailures = 0;
-        while (!ct.IsCancellationRequested)
-        {
-            NamedPipeServerStream server;
-            try
-            {
-                server = NamedPipeServerStreamAcl.Create(
-                    pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, Security());
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                onError?.Invoke(ex);
-                if (!await BackOffAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
-                    return;
-                continue;
-            }
-
-            try
-            {
-                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                await server.DisposeAsync().ConfigureAwait(false);
-                if (ct.IsCancellationRequested)
-                    return;
-                // A client that hung up before it was answered fails this too, so
-                // only a run of failures is the pipe itself failing, which would
-                // fail again at once: say so, and wait.
-                if (++acceptFailures < AcceptFailuresBeforeBackOff)
-                    continue;
-                acceptFailures = 0;
-                onError?.Invoke(ex);
-                if (!await BackOffAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false))
-                    return;
-                continue;
-            }
-            acceptFailures = 0;
-            _ = Task.Run(() => AnswerAsync(server, flushes, onError, ct), CancellationToken.None);
-        }
-    }
-
-    private const int AcceptFailuresBeforeBackOff = 10;
-
-    /// <summary>Wait before trying a failing pipe again; false when told to stop meanwhile.</summary>
-    private static async Task<bool> BackOffAsync(TimeSpan delay, CancellationToken ct)
-    {
-        try
-        {
-            await Task.Delay(delay, ct).ConfigureAwait(false);
-            return true;
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
+        return LocalPipeServer.ServeAsync(pipeName, server => AnswerAsync(server, flushes, ct), onError, ct);
     }
 
     /// <summary>
@@ -211,35 +154,24 @@ public static class VolumeFlushPipe
         }
     }
 
-    /// <summary>Read one request, flush, answer, hang up.</summary>
-    private static async Task AnswerAsync(
-        NamedPipeServerStream server, Flushes flushes, Action<Exception>? onError, CancellationToken ct)
+    /// <summary>Read one request, flush, answer.</summary>
+    private static async Task AnswerAsync(NamedPipeServerStream server, Flushes flushes, CancellationToken ct)
     {
-        await using (server)
+        using var reader = new StreamReader(server, new UTF8Encoding(false), false, 1024, leaveOpen: true);
+        using var writer = new StreamWriter(server, new UTF8Encoding(false), 1024, leaveOpen: true)
         {
-            try
-            {
-                using var reader = new StreamReader(server, new UTF8Encoding(false), false, 1024, leaveOpen: true);
-                using var writer = new StreamWriter(server, new UTF8Encoding(false), 1024, leaveOpen: true)
-                {
-                    AutoFlush = true,
-                    NewLine = "\n",
-                };
-                using var requestTime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                requestTime.CancelAfter(TimeSpan.FromSeconds(10));
-                string? volume = await reader.ReadLineAsync(requestTime.Token).ConfigureAwait(false);
+            AutoFlush = true,
+            NewLine = "\n",
+        };
+        using var requestTime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        requestTime.CancelAfter(TimeSpan.FromSeconds(10));
+        string? volume = await reader.ReadLineAsync(requestTime.Token).ConfigureAwait(false);
 
-                var (outcome, error) = await flushes.FlushAsync(volume ?? "", ct).ConfigureAwait(false);
-                string reply = outcome == DurableFlush.Outcome.Flushed
-                    ? "OK"
-                    : $"{outcome.ToString().ToUpperInvariant()} {OneLine(error)}";
-                await writer.WriteLineAsync(reply.AsMemory(), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                onError?.Invoke(ex);
-            }
-        }
+        var (outcome, error) = await flushes.FlushAsync(volume ?? "", ct).ConfigureAwait(false);
+        string reply = outcome == DurableFlush.Outcome.Flushed
+            ? "OK"
+            : $"{outcome.ToString().ToUpperInvariant()} {OneLine(error)}";
+        await writer.WriteLineAsync(reply.AsMemory(), ct).ConfigureAwait(false);
     }
 
     /// <summary>An answer read back into an outcome; a garbled one is a failure.</summary>
@@ -258,32 +190,4 @@ public static class VolumeFlushPipe
     }
 
     private static string OneLine(string? text) => (text ?? "").Replace('\r', ' ').Replace('\n', ' ');
-
-    /// <summary>
-    /// Every authenticated local user may ask (<see cref="PipeAccessRights.ReadWrite"/>
-    /// does not take in creating instances); nobody over the network; SYSTEM,
-    /// administrators and the account serving it own it. The last is SYSTEM in
-    /// the service, and must be named for a server in a test, which needs to
-    /// create every instance after the first.
-    /// </summary>
-    private static PipeSecurity Security()
-    {
-        var security = new PipeSecurity();
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Deny));
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.ReadWrite, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        using var self = WindowsIdentity.GetCurrent();
-        if (self.User is not null)
-            security.AddAccessRule(new PipeAccessRule(self.User, PipeAccessRights.FullControl, AccessControlType.Allow));
-        return security;
-    }
 }

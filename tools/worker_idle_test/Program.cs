@@ -32,13 +32,14 @@
 //      C16 a file another program keeps to itself is tried again later; C17 so
 //          is one held during a full scan.
 //      C18 an exclusion saved during a full backup keeps out the files it has not
-//          reached.
+//          reached; the app is told each file it copies, and that it ended.
 //      C19 one removed starts a full backup, which picks up what it kept out.
 //      C20 a set switched off while another set's backup holds the pass is not
 //          backed up when its turn comes.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
 //      a change starting the tries over, a run ending them, a full
 //      destination ending none, a run that throws putting them off.
+//   E. What the app is told of the runs (BackgroundRunBoard, BackgroundRunPipe).
 //
 // Build with -p:OldCode=true to compile only what also builds against the code
 // before the change (A2 and C), and watch it fail there.
@@ -79,7 +80,7 @@ if (args.Length == 3 && args[0] == "--touch")
 }
 
 // --catalog <path>: also run B3 on a copy of that catalog.
-// --part A|B|C|D: run only that part (B3 runs whenever --catalog is given).
+// --part A|B|C|D|E: run only that part (B3 runs whenever --catalog is given).
 string? realCatalog = null;
 string? onlyPart = null;
 for (int i = 0; i < args.Length; i++)
@@ -111,6 +112,8 @@ try
 #if !OLD_CODE
     if (Run("D"))
         PartD();
+    if (Run("E"))
+        await PartE();
 #endif
 #if !OLD_CODE
     if (realCatalog is not null)
@@ -1132,6 +1135,13 @@ async Task PartC()
         });
         rig.Destination.Connected = true;
 
+        // The app, listening.
+        string pipe = BackgroundRunPipe.Name + ".test-" + Guid.NewGuid().ToString("N");
+        using var stopPipe = new CancellationTokenSource();
+        var told = new ConcurrentQueue<IReadOnlyList<BackgroundRun>>();
+        var serving = BackgroundRunPipe.ServeAsync(rig.Board.Running, rig.Board.WaitForRunAsync, stopPipe.Token, null, pipe);
+        var following = BackgroundRunPipe.FollowAsync(told.Enqueue, stopPipe.Token, pipe);
+
         await rig.Worker.StartAsync(CancellationToken.None);
         bool copying = await WaitUntil(() => Junk() >= 200, TimeSpan.FromSeconds(90));
         async Task SaveExclusionsAsync(Action<List<string>> edit)
@@ -1148,6 +1158,14 @@ async Task PartC()
         Check(rig.Log.Count("were left out of this backup") == 1 && rig.Log.Count("changed to leave out less") == 0,
             $"C18 which is logged ({rig.Log.Last("were left out of this backup")})");
 
+        bool ended = await WaitUntil(() => told.LastOrDefault() is { Count: 0 }, TimeSpan.FromSeconds(10));
+        var texts = told.SelectMany(t => t).ToList();
+        var files = texts.Where(t => t.Text.StartsWith("Backing up")).ToList();
+        Check(texts.Count > 0 && texts.All(t => t.SetId == rig.SetId) && files.Count > 0
+              && files.All(t => t.Text.Contains(": " + src + Bs, StringComparison.OrdinalIgnoreCase)),
+            $"C18 meanwhile the app is told which file is being backed up, by its full path ({files.LastOrDefault()?.Text})");
+        Check(ended, "C18 and that nothing is, once it is done");
+
         // Nothing under the folder changes from here on: only the rule does.
         await Task.Delay(TimeSpan.FromSeconds(6));
         int scansBefore = rig.Log.Count("Starting backup for");
@@ -1159,6 +1177,8 @@ async Task PartC()
         int scans = rig.Log.Count("Starting backup for") - scansBefore;
         Check(scans == 1, $"C19 one full backup, not one after another ({scans})");
 
+        stopPipe.Cancel();
+        await Task.WhenAll(serving, following);
         await rig.DisposeAsync();
     }
 
@@ -1202,6 +1222,96 @@ async Task PartC()
 }
 
 #if !OLD_CODE
+// ---------------------------------------------------------------------------
+// E. What the app is told
+// ---------------------------------------------------------------------------
+
+async Task PartE()
+{
+    Console.WriteLine("== E. What the app is told of the runs ==");
+    string? Text(BackgroundRunBoard b, int set) => b.Running().SingleOrDefault(r => r.SetId == set)?.Text;
+
+    var board = new BackgroundRunBoard();
+    var waiting = board.WaitForRunAsync(CancellationToken.None);
+    bool idle = !waiting.IsCompleted && board.Running().Count == 0;
+    var run = board.Start(7);
+    Check(idle && !waiting.Wait(100) && Text(board, 7) is null, "E1 a run that has reported nothing is not up");
+    run.OnStep("Scanning source files...");
+    Check(waiting.Wait(1000) && board.WaitForRunAsync(CancellationToken.None).IsCompleted
+          && Text(board, 7) == "Scanning source files...",
+        "E1 its first report puts it up, and wakes who waits for one");
+
+    run.Report(new ScanProgress { CurrentDirectory = @"C:\src\docs", FilesFound = 1234 });
+    Check(Text(board, 7) == $@"Scanning ({1234:N0} files found): C:\src\docs", $"E2 the scan names its folder ({Text(board, 7)})");
+    run.Report(new BackupProgress { StatusMessage = "Checking files against the catalog", PhaseFilesDone = 3, PhaseFilesTotal = 9, CurrentFile = @"C:\src\c.txt" });
+    Check(Text(board, 7) == @"Checking files against the catalog (3 of 9): C:\src\c.txt", $"E2 a check its count and file ({Text(board, 7)})");
+    run.Report(new BackupProgress { CurrentFile = @"C:\src\a.txt", BytesTotalAll = 1000 });
+    Check(Text(board, 7) == @"Backing up: C:\src\a.txt", $"E2 the copy its file ({Text(board, 7)})");
+    run.Report(new BackupProgress { CurrentFile = @"C:\src\b.txt", BytesTotalAll = 1000, OverallPercentage = 37.4, CurrentFileActivity = "Checking for duplicates" });
+    Check(Text(board, 7) == @"Checking for duplicates (37%): C:\src\b.txt", $"E2 and how far the run has got ({Text(board, 7)})");
+    run.Report(new BackupProgress { Advisory = "slow" });
+    Check(Text(board, 7) == @"Checking for duplicates (37%): C:\src\b.txt", "E2 an advisory changes nothing");
+
+    run.Report(new BackupProgress { StatusMessage = "Finalizing..." });
+    bool notAtOnce = Text(board, 7)!.EndsWith("b.txt");
+    await Task.Delay(1200);
+    Check(notAtOnce && Text(board, 7) == "Finalizing...", "E3 a step that names no file replaces the file only once it lasts");
+    // Worded for a run in the app; in the Worker, the app is who has the lock.
+    run.Report(new BackupProgress { StatusMessage = DirectoryBackupService.WaitingForOtherWriterMessage });
+    Check(Text(board, 7) == "Waiting for the app to finish with this set", $"E3 waiting for the app says so ({Text(board, 7)})");
+
+    var second = board.Start(8);
+    second.Report(new BackupProgress { CurrentFile = @"C:\other\x.txt" });
+    Check(board.Running().Count == 2, "E4 each set has its own");
+    second.Dispose();
+    second.Dispose();
+    bool lingers = Text(board, 8) == @"Backing up: C:\other\x.txt";
+    await Task.Delay(2300);
+    Check(lingers && Text(board, 8) is null && Text(board, 7) is not null, "E4 one that ended stays up a moment, naming its last file, then goes");
+    var third = board.Start(9);
+    third.OnStep("Applying retention rules...");
+    third.Dispose();
+    Check(Text(board, 9) is null, "E4 one that named no file goes at once");
+    run.Dispose();
+
+    // Over the pipe. A file name can hold what no text can.
+    string pipe = BackgroundRunPipe.Name + ".test-" + Guid.NewGuid().ToString("N");
+    var told = new ConcurrentQueue<IReadOnlyList<BackgroundRun>>();
+    using var stopFollowing = new CancellationTokenSource();
+    var following = BackgroundRunPipe.FollowAsync(told.Enqueue, stopFollowing.Token, pipe);
+    await Task.Delay(500);
+    Check(told.IsEmpty, "E5 with no service running, nothing is said");
+    using (var stopServing = new CancellationTokenSource())
+    {
+        var errors = new ConcurrentQueue<Exception>();
+        var served = new BackgroundRunBoard();
+        var serving = BackgroundRunPipe.ServeAsync(served.Running, served.WaitForRunAsync, stopServing.Token, errors.Enqueue, pipe);
+        bool found = await WaitUntil(() => told.LastOrDefault() is { Count: 0 }, TimeSpan.FromSeconds(12));
+        Check(found, "E5 a service that starts later is found, running nothing");
+        var over = served.Start(5);
+        string odd = "C:\\src\\caf\u00E9 \"q\" \uD83D\uDE00 \uD800.txt";
+        over.OnFile("Backing up", odd);
+        bool heard = await WaitUntil(() => told.LastOrDefault() is [{ SetId: 5 } r] && r.Text.StartsWith("Backing up: C:"), TimeSpan.FromSeconds(3));
+        Check(heard && told.Last()[0].Text.Contains("caf\u00E9 \"q\" \uD83D\uDE00"), $"E5 a run is told as it starts ({told.LastOrDefault()?.FirstOrDefault()?.Text})");
+        for (int i = 0; i < 100_000; i++)
+            over.OnFile("Backing up", $@"C:\src\{i}.txt");
+        int before = told.Count;
+        for (int i = 0; i < 40; i++)
+        {
+            over.OnFile("Backing up", $@"C:\src\later{i}.txt");
+            await Task.Delay(50);
+        }
+        int updates = told.Count - before;
+        Check(updates is >= 2 and <= 7, $"E6 at the display's pace, whatever the files' ({updates} updates in two seconds)");
+        stopServing.Cancel();
+        await serving;
+        bool cleared = await WaitUntil(() => told.LastOrDefault() is { Count: 0 }, TimeSpan.FromSeconds(3));
+        Check(cleared && errors.IsEmpty, $"E7 a service that stops leaves nothing up ({errors.Count} errors)");
+    }
+    stopFollowing.Cancel();
+    await following;
+}
+
 // ---------------------------------------------------------------------------
 // D. HeldFileRetries
 // ---------------------------------------------------------------------------
@@ -1462,6 +1572,9 @@ sealed class Rig
     public required ListLogger<BackupWorker> Log { get; init; }
     public required BackupWorker Worker { get; init; }
     public required int SetId { get; init; }
+#if !OLD_CODE
+    public required BackgroundRunBoard Board { get; init; }
+#endif
 
     /// <summary>
     /// Create a catalog holding one continuous set, configured by <paramref name="configure"/>,
@@ -1492,12 +1605,20 @@ sealed class Rig
         var sources = new SwitchableSources(new SourceResolver(new Win32VolumeResolver()));
         var log = new ListLogger<BackupWorker>();
         var service = new DirectoryBackupService(repo, new FileScanner(repo), new VersionRetentionService(repo));
+#if OLD_CODE
         var worker = new BackupWorker(log, proxy, service, destination, sources);
+#else
+        var board = new BackgroundRunBoard();
+        var worker = new BackupWorker(log, proxy, service, destination, sources, board);
+#endif
 
         return new Rig
         {
             Repo = repo, Catalog = counter, Destination = destination, Sources = sources,
             Log = log, Worker = worker, SetId = set.Id,
+#if !OLD_CODE
+            Board = board,
+#endif
         };
     }
 

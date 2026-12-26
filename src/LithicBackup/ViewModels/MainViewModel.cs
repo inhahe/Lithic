@@ -7025,6 +7025,7 @@ public class MainViewModel : ViewModelBase
                     HoldIfImported(newRow);
                 }
             }
+            ApplyBackgroundRuns(_backgroundRuns);
         }
         catch
         {
@@ -7055,6 +7056,25 @@ public class MainViewModel : ViewModelBase
                 row.DestinationFullText = "";
             }
         }
+    }
+
+    /// <summary>
+    /// What the service last said it is running, for rows loaded after that: it
+    /// speaks again only when that changes.
+    /// </summary>
+    private IReadOnlyList<Infrastructure.FileSystem.BackgroundRun> _backgroundRuns = [];
+
+    /// <summary>
+    /// Show on each set's row what the background service is backing up of it
+    /// (<see cref="BackupSetRowViewModel.ServiceRunText"/>), and clear the rows of
+    /// the others. Must be called on the UI thread.
+    /// </summary>
+    /// <param name="runs">Everything the service is running now.</param>
+    public void ApplyBackgroundRuns(IReadOnlyList<Infrastructure.FileSystem.BackgroundRun> runs)
+    {
+        _backgroundRuns = runs;
+        foreach (var row in BackupSets)
+            row.ServiceRunText = runs.FirstOrDefault(r => r.SetId == row.Id)?.Text ?? "";
     }
 
     /// <summary>

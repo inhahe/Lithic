@@ -20,6 +20,9 @@ public partial class App : Application
     private SqliteCatalogRepository? _catalog;
     private TrayService? _trayService;
     private DestinationSpaceMonitor? _destinationSpaceMonitor;
+
+    /// <summary>Ends listening to what the background service is backing up.</summary>
+    private readonly CancellationTokenSource _stopFollowingRuns = new();
     private WinForms.NotifyIcon? _notifyIcon;
     private WinForms.ToolStripMenuItem? _remindersItem;
     private UserSettings _settings = new();
@@ -457,6 +460,12 @@ public partial class App : Application
             Current.Dispatcher.BeginInvoke(() =>
                 mainViewModel.ApplyDestinationSpaceStatus(statuses));
 
+        // What the background service is backing up, on the rows of its sets: its
+        // backups are not this process's, so nothing else here knows of them.
+        _ = BackgroundRunPipe.FollowAsync(
+            runs => Dispatcher.BeginInvoke(() => mainViewModel.ApplyBackgroundRuns(runs)),
+            _stopFollowingRuns.Token);
+
         // Swap splash for main window.
         // Explicitly set MainWindow so MinimizeToTray and other
         // callers of Application.MainWindow reference the real window
@@ -882,6 +891,7 @@ public partial class App : Application
         _notifyIcon?.Dispose();
         _trayService?.Dispose();
         _destinationSpaceMonitor?.Dispose();
+        _stopFollowingRuns.Cancel();
         _catalog?.Dispose();
 
         // Release the installer shutdown-signal listeners (both names).

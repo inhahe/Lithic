@@ -124,6 +124,13 @@ public class DirectoryBackupService
         "Indexing this set's earlier versions (once per set; minutes on a large one)...";
 
     /// <summary>
+    /// What it says while another process has the set's write lock: to a run in the
+    /// app, that is the background service.
+    /// </summary>
+    public const string WaitingForOtherWriterMessage =
+        "Waiting for the background backup of this set to pause...";
+
+    /// <summary>
     /// Execute a directory backup: copy files with versioned history,
     /// update catalog, and apply retention.
     /// When <paramref name="precomputedDiff"/> is supplied the scan/diff
@@ -672,7 +679,7 @@ public class DirectoryBackupService
         // lock, which reads as hung.
         void ReportWaitingForLock() => progress?.Report(new BackupProgress
         {
-            StatusMessage = "Waiting for the background backup of this set to pause...",
+            StatusMessage = WaitingForOtherWriterMessage,
         });
         var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, ReportWaitingForLock);
 
