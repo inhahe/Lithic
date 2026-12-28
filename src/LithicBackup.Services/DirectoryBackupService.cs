@@ -176,7 +176,7 @@ public class DirectoryBackupService
     }
 
     /// <inheritdoc cref="ExecuteAsync(BackupJob, string, IReadOnlyList{VersionRetentionTier}?, IProgress{BackupProgress}?, CancellationToken, ManualResetEventSlim?, FailureCallback?, BackupDiff?, bool, CommitBoundaryHandler?, Action?)"/>
-    /// <param name="exclusions">The exclusion rules the run goes by, which its caller is following.</param>
+    /// <param name="exclusions">What the run leaves out, which its caller is following.</param>
     private async Task<BackupResult> ExecuteAsync(
         BackupJob job,
         string targetDirectory,
@@ -243,7 +243,7 @@ public class DirectoryBackupService
         {
             // No pre-computed diff — scan and compute from scratch.
             progress?.Report(new BackupProgress { StatusMessage = "Scanning source files..." });
-            var scanned = await exclusions.ScanAsync(_scanner, job.Sources, progress: null, ct);
+            var scanned = await exclusions.ScanAsync(_scanner, progress: null, ct);
 
             progress?.Report(new BackupProgress { StatusMessage = "Computing changes..." });
             if (job.BackupSetId.HasValue)
@@ -640,7 +640,7 @@ public class DirectoryBackupService
         // recording a "disk full" failure for every remaining file (which spams
         // the failed/skipped list), stop the run cleanly after the first one.
         bool diskFullAbort = false;
-        // Planned files left out because a rule saved since excludes them.
+        // Planned files left out because the set has been saved without them since.
         int excludedSincePlanned = 0;
 
         // Track hashes + formats of successfully backed-up files for verification.
@@ -898,7 +898,7 @@ public class DirectoryBackupService
                     throw new VersionTakenException();
             }
             Func<Task>? waitMidFile = pauseEvent is null ? null : WaitMidFileAsync;
-            // Its reads and copies stop when a rule saved meanwhile excludes it; a
+            // Its reads and copies stop when a save made meanwhile leaves it out; a
             // copy cut short takes its temp file with it.
             using var reading = exclusions.Read(file.FullPath, ct);
             bool restartFile = false;
@@ -2421,7 +2421,7 @@ public class DirectoryBackupService
     {
         IReadOnlyList<ScannedFile> scanned;
         await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
-            scanned = await exclusions.ScanAsync(_scanner, job.Sources, scanProgress, ct);
+            scanned = await exclusions.ScanAsync(_scanner, scanProgress, ct);
 
         BackupDiff diff;
         if (job.BackupSetId.HasValue)

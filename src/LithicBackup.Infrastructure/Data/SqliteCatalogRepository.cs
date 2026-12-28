@@ -307,7 +307,12 @@ public class SqliteCatalogRepository : ICatalogRepository
             using (var r = cmd.ExecuteReader())
             {
                 while (r.Read())
-                    list.Add(ReadBackupSetOptions(r));
+                {
+                    list.Add(new BackupSetOptions(
+                        r.GetInt32(0),
+                        r.GetString(1),
+                        r.IsDBNull(2) ? null : JsonSerializer.Deserialize<JobOptions>(r.GetString(2))));
+                }
             }
             list.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
             return list;
@@ -317,30 +322,6 @@ public class SqliteCatalogRepository : ICatalogRepository
             _masterGate.Release();
         }
     }
-
-    public async Task<BackupSetOptions?> GetBackupSetOptionsAsync(int id, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        await _masterGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            using var cmd = _master.CreateCommand();
-            cmd.CommandText = "SELECT Id, Name, JobOptionsJson FROM BackupSets WHERE Id = $id";
-            cmd.Parameters.AddWithValue("$id", id);
-            using var r = cmd.ExecuteReader();
-            return r.Read() ? ReadBackupSetOptions(r) : null;
-        }
-        finally
-        {
-            _masterGate.Release();
-        }
-    }
-
-    /// <summary>A row of Id, Name, JobOptionsJson.</summary>
-    private static BackupSetOptions ReadBackupSetOptions(SqliteDataReader r) => new(
-        r.GetInt32(0),
-        r.GetString(1),
-        r.IsDBNull(2) ? null : JsonSerializer.Deserialize<JobOptions>(r.GetString(2)));
 
     public async Task<long> GetBackupSetsChangeStampAsync(CancellationToken ct = default)
     {

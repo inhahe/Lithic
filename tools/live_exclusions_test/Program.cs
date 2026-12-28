@@ -1,4 +1,5 @@
-// A backup follows its set's exclusion rules while it runs (LiveExclusions).
+// A backup leaves out what its set does as saved, while it runs (LiveExclusions):
+// what the exclusion rules match, and what is no longer ticked.
 //
 // A run can go on for hours, and what the user excludes meanwhile is often what
 // it is seen to be copying.
@@ -20,6 +21,12 @@
 //  10. A cancel is still a cancel.
 //  11. A deduplication block is stored whole or not at all, and one left
 //      part-written is not taken for the block.
+//  12. The selection's tests: SourceSelection.IsPathIncluded and
+//      LeavesOutDirectory against a plain reading of random trees, SameChoices.
+//  13. A folder unticked while the scan runs, while files are copied and in the
+//      middle of one, is left out like an excluded one; ticked again, it is not.
+//  14. A folder newly ticked is not the running backup's, and a job of its own
+//      keeps its selection.
 
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
@@ -56,6 +63,9 @@ try
     await OwnRulesCaseAsync();
     await CancelCaseAsync();
     await BlockStoreCaseAsync();
+    SelectionTests();
+    await UntickedCaseAsync();
+    await TickedCaseAsync();
 }
 finally
 {
@@ -426,6 +436,214 @@ async Task BlockStoreCaseAsync()
         $"blocks left part-written are written again when a file has them ({whole.Count} whole of {rig.Stored(".blk").Count})");
 }
 
+// ---------------------------------------------------------------------------
+// 12-14. The selection
+// ---------------------------------------------------------------------------
+
+static SourceSelection Dir(string path, bool? selected, params SourceSelection[] children) => new()
+{
+    Path = path, IsDirectory = true, IsSelected = selected, AutoIncludeNewSubdirectories = false,
+    Children = [.. children],
+};
+
+void SelectionTests()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 12. what a selection includes ===");
+
+    // The rules as they read, with no regard for speed.
+    static bool Within(string path, string folder)
+        => path.Equals(folder, StringComparison.OrdinalIgnoreCase)
+           || path.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+    static bool Included(IEnumerable<SourceSelection> level, string file, bool unlisted)
+    {
+        var node = level.FirstOrDefault(n =>
+            n.IsDirectory ? Within(file, n.Path) : n.Path.Equals(file, StringComparison.OrdinalIgnoreCase));
+        if (node is null) return unlisted;
+        if (node.IsSelected == false) return false;
+        if (!node.IsDirectory) return true;
+        return Included(node.Children, file,
+            node is { IsSelected: true, Children.Count: 0 } || node.AutoIncludeNewSubdirectories);
+    }
+
+    var rng = new Random(20261228);
+    string[] names = ["a", "ab", "b", "B.txt", "a b"];
+    SourceSelection RandomNode(string path, int depth)
+    {
+        bool folder = depth < 4 && !path.EndsWith(".txt") && rng.Next(5) > 0;
+        var node = new SourceSelection
+        {
+            Path = rng.Next(6) == 0 ? path.ToUpperInvariant() : path,
+            IsDirectory = folder,
+            IsSelected = rng.Next(3) switch { 0 => false, 1 => true, _ => folder ? null : true },
+            AutoIncludeNewSubdirectories = rng.Next(2) == 0,
+            IsExpanded = rng.Next(2) == 0,
+        };
+        if (folder)
+            foreach (var name in names.Where(_ => rng.Next(3) == 0))
+                // Now and then listed without the folder between.
+                node.Children.Add(RandomNode(
+                    path.TrimEnd('\\') + "\\" + (rng.Next(8) == 0 ? "gap\\" : "") + name, depth + 1));
+        return node;
+    }
+    var folders = new List<string> { @"C:\", @"C:", @"D:\x" };
+    for (int depth = 0, from = 0; depth < 3; depth++)
+    {
+        int to = folders.Count;
+        for (; from < to; from++)
+            folders.AddRange(names.Where(n => !n.EndsWith(".txt")).Append("gap").Append("new")
+                .Select(n => folders[from].TrimEnd('\\') + "\\" + n));
+    }
+    var files = folders.SelectMany(f => new[] { f, f.TrimEnd('\\') + "\\b.txt", f.TrimEnd('\\') + "\\f.dat" }).ToList();
+
+    int differ = 0, unsound = 0, leftOut = 0, missed = 0;
+    string? example = null;
+    const int trials = 400;
+    for (int t = 0; t < trials; t++)
+    {
+        List<SourceSelection> tree = [RandomNode(@"C:\", 0)];
+        if (rng.Next(2) == 0) tree.Add(RandomNode(@"D:\x", 1));
+        var included = files.Where(f => Included(tree, f, unlisted: false)).ToList();
+        var said = files.Where(f => SourceSelection.IsPathIncluded(tree, f)).ToHashSet();
+        if (!said.SetEquals(included)) { differ++; example ??= said.Except(included).Concat(included.Except(said)).First(); }
+        foreach (var folder in folders)
+        {
+            bool anyIn = included.Any(f => Within(f, folder));
+            bool leaves = SourceSelection.LeavesOutDirectory(tree, folder);
+            if (leaves) leftOut++;
+            if (leaves && anyIn) { unsound++; example ??= folder; }
+            if (!leaves && !anyIn) missed++;
+        }
+        var again = System.Text.Json.JsonSerializer.Deserialize<List<SourceSelection>>(
+            System.Text.Json.JsonSerializer.Serialize(tree))!;
+        again[0].IsExpanded = !again[0].IsExpanded;
+        if (!SourceSelection.SameChoices(tree, again)) differ++;
+        again[0].AutoIncludeNewSubdirectories = !again[0].AutoIncludeNewSubdirectories;
+        if (SourceSelection.SameChoices(tree, again)) differ++;
+    }
+    Check(differ == 0, $"over {trials} random trees and {files.Count} paths, as the rules read ({differ} differ{(example is null ? "" : ", " + example)})");
+    Check(unsound == 0 && leftOut > 1000, $"a folder said to be left out has nothing in it that is included ({unsound} of {leftOut:N0} wrong; {missed:N0} not noticed)");
+}
+
+async Task UntickedCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 13. a folder unticked while a backup runs ===");
+    SourceSelection Tree(Rig rig, bool? a, bool? b) => Dir(rig.Source, null,
+        Dir(Path.Combine(rig.Source, "a"), a), Dir(Path.Combine(rig.Source, "b"), b));
+
+    using (var rig = await RigAsync("untick-scan"))
+    {
+        rig.File(@"a\one.txt");
+        rig.File(@"b\deep\two.txt");
+        await rig.SaveSelection(Tree(rig, true, true));
+        int sawInside = 0;
+        bool saved = false;
+        var during = new Inline<ScanProgress>(p =>
+        {
+            if (p.CurrentDirectory.EndsWith("deep")) sawInside++;
+            if (saved || !p.CurrentDirectory.EndsWith(@"\a")) return;
+            saved = true;
+            rig.SaveSelection(Tree(rig, false, false)).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        });
+        var (diff, _, files) = await rig.Service.PlanAsync(await rig.JobAsync(), CancellationToken.None, during);
+        Check(saved && files == 0 && sawInside == 0,
+            $"during the scan: neither what it had found nor what it had not is planned, and it is not entered ({files} planned)");
+    }
+
+    using (var rig = await RigAsync("untick-copy"))
+    {
+        for (int i = 0; i < 6; i++) rig.File($@"a\f{i}.txt");
+        rig.File(@"b\last.txt");
+        await rig.SaveSelection(Tree(rig, true, true));
+        int at = 0;
+        var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (!string.IsNullOrEmpty(p.StatusMessage) || !p.CurrentFile.Contains(@"\a\")) return;
+            if (++at != 3) return;
+            rig.SaveSelection(Tree(rig, false, true)).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(result.Success && rig.Stored(".txt").Count == 3 && rig.Stored("last.txt").Count == 1
+              && result.FilesExcludedSincePlanned == 4,
+            $"while files are copied: those not reached yet are left out, and the rest goes on "
+            + $"({rig.Stored(".txt").Count - 1} of 6 copied, {result.FilesExcludedSincePlanned} left out)");
+    }
+
+    using (var rig = await RigAsync("untick-midfile"))
+    {
+        rig.File(@"a\big.bin", 40 << 20, seed: 1);
+        rig.File(@"b\last.txt");
+        await rig.SaveSelection(Tree(rig, true, true));
+        long atSave = 0, most = 0;
+        var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (!p.CurrentFile.EndsWith("big.bin") || p.CurrentFileBytesWritten == 0) return;
+            most = Math.Max(most, p.CurrentFileBytesWritten);
+            if (atSave > 0 || p.CurrentFileBytesWritten < 10 << 20) return;
+            atSave = p.CurrentFileBytesWritten;
+            rig.SaveSelection(Tree(rig, null, true)).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(result.Success && atSave > 0 && most == atSave && rig.Stored("big.bin").Count == 0
+              && rig.Stored(".lbtmp").Count == 0 && rig.Stored("last.txt").Count == 1,
+            $"in the middle of a file: its copy stops and goes ({atSave:N0} bytes at the save, {most:N0} in all)");
+    }
+
+    using (var rig = await RigAsync("untick-again"))
+    {
+        for (int i = 0; i < 3; i++) rig.File($@"b\f{i}.txt");
+        rig.File(@"a\first.txt");
+        await rig.SaveSelection(Tree(rig, true, true));
+        bool done = false;
+        var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (done || !p.CurrentFile.EndsWith("first.txt")) return;
+            done = true;
+            rig.SaveSelection(Tree(rig, true, false)).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+            rig.SaveSelection(Tree(rig, true, true)).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(done && result.Success && rig.Stored(".txt").Count == 4 && result.FilesExcludedSincePlanned == 0,
+            $"ticked again before it is reached, it is backed up ({rig.Stored(".txt").Count} of 4)");
+    }
+}
+
+async Task TickedCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 14. a folder ticked while a backup runs, and a job of its own ===");
+    using var rig = await RigAsync("tick");
+    rig.File(@"a\one.txt");
+    string added = rig.File(@"b\two.txt");
+    var before = Dir(rig.Source, null, Dir(Path.Combine(rig.Source, "a"), true), Dir(Path.Combine(rig.Source, "b"), false));
+    var after = Dir(rig.Source, null, Dir(Path.Combine(rig.Source, "a"), true), Dir(Path.Combine(rig.Source, "b"), true));
+    await rig.SaveSelection(before);
+    bool saved = false;
+    var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+    {
+        if (saved || !p.CurrentFile.EndsWith("one.txt")) return;
+        saved = true;
+        rig.SaveSelection(after).GetAwaiter().GetResult();
+        Thread.Sleep(seen);
+    }));
+    Check(saved && result.Success && rig.Stored(".txt").Count == 1, "what is newly ticked waits for the next backup");
+
+    // As the app backs up the files of folders just added.
+    var job = await rig.JobAsync();
+    await rig.Service.ExecuteTargetedAsync(job, rig.Destination, [added], null, CancellationToken.None);
+    Check(rig.Stored("two.txt").Count == 1, "which takes it");
+
+    job = await rig.JobAsync();
+    job.FollowSavedExclusions = false;
+    await rig.SaveSelection(Dir(rig.Source, null, Dir(Path.Combine(rig.Source, "a"), false)));
+    rig.File(@"a\three.txt");
+    var (diff, _, _) = await rig.Service.PlanAsync(job, CancellationToken.None);
+    Check(diff.NewFiles.Count == 1, "a job of its own keeps its selection, whatever is saved");
+}
+
 async Task<Rig> RigAsync(string name)
 {
     string dir = Path.Combine(root, name);
@@ -484,6 +702,13 @@ sealed class Rig : IDisposable
         await Other.UpdateBackupSetMetadataAsync(set);
     }
 
+    public async Task SaveSelection(params SourceSelection[] roots)
+    {
+        var set = (await Other.GetBackupSetAsync(SetId))!;
+        set.SourceSelections = [.. roots];
+        await Other.UpdateBackupSetAsync(set);
+    }
+
     /// <summary>A job as the app and the Worker make one, from the set as saved now.</summary>
     public async Task<BackupJob> JobAsync()
     {
@@ -491,7 +716,8 @@ sealed class Rig : IDisposable
         return new BackupJob
         {
             BackupSetId = SetId,
-            Sources = [new SourceSelection { Path = Source, IsDirectory = true, IsSelected = true }],
+            Sources = set.SourceSelections
+                      ?? [new SourceSelection { Path = Source, IsDirectory = true, IsSelected = true }],
             TargetDirectory = Destination,
             ExcludedExtensions = set.JobOptions!.ExcludedExtensions,
             TierSets = set.JobOptions.TierSets,

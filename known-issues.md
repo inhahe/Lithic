@@ -56,12 +56,10 @@ sets again before each run; and a removed pattern has it run a full backup
 (design.md, "A rule counts from when it is saved"). With the following switched
 off, 14 checks of `live_exclusions_test` fail.
 
-**Not covered:** unticking a folder in the source tree reaches the next run, not
-one already going. To have it reach that one too, `LiveExclusions` would read the
-selection as well when a set has been written (megabytes on a large set, and in
-the app that is nearly every look while the Worker is busy), and leave out a
-planned file that `SourceSelection.IsPathIncluded` includes by the selection the
-job was made from and not by the saved one.
+Since 2026-12-28 the same goes for a folder unticked in the source tree. A change
+already queued in such a folder was also still backed up by the Worker, which
+asked whether a file is the set's as it queued it and not again as it backed it
+up; it asks then too (`worker_idle_test` C21).
 
 ## FIXED: a disc whose identity could not be read was taken to have none, and a date the destination cannot hold lost the file (seen and fixed 2026-11-23)
 

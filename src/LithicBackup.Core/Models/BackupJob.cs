@@ -114,11 +114,13 @@ public class BackupJob
     public List<string> ExcludedExtensions { get; set; } = [];
 
     /// <summary>
-    /// Whether the run goes by the set's exclusion rules as saved (its patterns, and
-    /// the tier sets that exclude), those saved while it runs included, rather than
-    /// by <see cref="ExcludedExtensions"/> and <see cref="TierSets"/> as they are
-    /// here. For a backup of the set; not for a job whose rules are its own, such as
-    /// a size check of edits not saved yet.
+    /// Whether the run leaves out what the set as saved does, by saves made while it
+    /// runs too: what its exclusion rules match (its patterns, and the tier sets that
+    /// exclude), rather than by <see cref="ExcludedExtensions"/> and
+    /// <see cref="TierSets"/> as they are here, and what of <see cref="Sources"/> is
+    /// no longer ticked. (What is newly ticked is the next run's.) For a backup of
+    /// the set; not for a job of its own, such as a size check of edits not saved
+    /// yet.
     /// </summary>
     public bool FollowSavedExclusions { get; set; }
 

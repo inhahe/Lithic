@@ -51,7 +51,7 @@ public class BackupOrchestrator : IBackupOrchestrator
         // 1. Scan source directories (global + tier-set exclusions).
         IReadOnlyList<ScannedFile> scanned;
         await using (var exclusions = await LiveExclusions.StartAsync(_catalog, job, ct))
-            scanned = await exclusions.ScanAsync(_scanner, job.Sources, scanProgress, ct);
+            scanned = await exclusions.ScanAsync(_scanner, scanProgress, ct);
 
         // 2. Compute diff against existing catalog (if this is an existing set).
         BackupDiff diff;
@@ -300,8 +300,8 @@ public class BackupOrchestrator : IBackupOrchestrator
         var extraWanted = RoomWanted(plan.Job, backupSetId, plan.Diff.NewFiles.Concat(plan.Diff.ChangedFiles));
         long ExtraReserve() => ExtraDisc(freshCapacity, capacityCap, extraWanted).Reserve;
 
-        // The set's exclusion rules, followed while the run goes on: a file they
-        // exclude by the time its disc is staged is left off it. Not in a
+        // What the set leaves out, followed while the run goes on: a file excluded or
+        // unticked by the time its disc is staged is left off it. Not in a
         // consolidation, which re-burns what is recorded already.
         await using var exclusions = await LiveExclusions.StartAsync(_catalog, plan.Job, ct);
         bool ExcludedNow(ScannedFile f) => consolidating is null && exclusions.ExcludesPlanned(f.FullPath);

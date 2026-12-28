@@ -3508,9 +3508,9 @@ public class MainViewModel : ViewModelBase
     /// settings last read stay, and the status line says so once.
     /// </remarks>
     /// <param name="followSavedExclusions">
-    /// True for a backup, which goes by the exclusion rules as saved
+    /// True for a backup, which leaves out what the set as saved does
     /// (<see cref="BackupJob.FollowSavedExclusions"/>). False for a size check,
-    /// whose rules may be the editor's, not saved yet.
+    /// whose rules and selection may be the editor's, not saved yet.
     /// </param>
     private BackupJob BuildJob(
         BackupSet backupSet, JobOptions opts, List<SourceSelection> sources, bool followSavedExclusions = false)
@@ -5001,13 +5001,14 @@ public class MainViewModel : ViewModelBase
 
     /// <summary>
     /// A line for a finished run's detail when it left files out because they were
-    /// excluded after it was planned, which is logged as well; empty otherwise.
+    /// excluded or unticked after it was planned, which is logged as well; empty
+    /// otherwise.
     /// </summary>
     private static string LeftOutNote(BackupSetRowViewModel row, BackupResult result)
     {
         if (result.FilesExcludedSincePlanned == 0)
             return "";
-        string note = $"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded after the backup started";
+        string note = $"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded or unticked after the backup started";
         CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {note}.");
         return "\n" + note;
     }

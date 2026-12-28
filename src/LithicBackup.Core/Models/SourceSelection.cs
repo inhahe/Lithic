@@ -224,14 +224,62 @@ public class SourceSelection
         return false;
     }
 
+    /// <summary>
+    /// Whether a path is a node's own, or beneath it. Asked of every child at each
+    /// level on the way to a path, so it allocates nothing.
+    /// </summary>
     private static bool NodeContains(SourceSelection node, string filePath)
     {
-        if (string.Equals(node.Path, filePath, StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (!node.IsDirectory)
+        var folder = node.Path.AsSpan().TrimEnd('\\');
+        return node.IsDirectory && filePath.Length > folder.Length
+            ? filePath[folder.Length] == '\\'
+              && filePath.AsSpan().StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(node.Path, filePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Whether the selection leaves out everything at and beneath a directory, so
+    /// that a scan need not enter it. Decided on the safe side: no, when something
+    /// beneath it is listed.
+    /// </summary>
+    public static bool LeavesOutDirectory(IReadOnlyList<SourceSelection> roots, string directory)
+    {
+        SourceSelection? above = null;   // the deepest node that contains it
+        var level = roots;
+        while (level.FirstOrDefault(n => n.IsDirectory && NodeContains(n, directory)) is { } node)
+        {
+            if (node.IsSelected == false)
+                return true;
+            if (string.Equals(node.Path.TrimEnd('\\'), directory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                return false;
+            above = node;
+            level = node.Children;
+        }
+        // Not listed: it goes as its parent has what it does not list - unless the
+        // tree lists something in it without listing it.
+        var itself = new SourceSelection { Path = directory, IsDirectory = true };
+        return !level.Any(n => NodeContains(itself, n.Path))
+               && (above is null || !IncludesUnlistedDescendants(above));
+    }
+
+    /// <summary>
+    /// Whether two selections are the same choices: the same entries, ticked the
+    /// same way. How the editor last showed them (<see cref="IsExpanded"/>) is none.
+    /// </summary>
+    public static bool SameChoices(IReadOnlyList<SourceSelection> a, IReadOnlyList<SourceSelection> b)
+    {
+        if (a.Count != b.Count)
             return false;
-        var prefix = node.Path.TrimEnd('\\') + "\\";
-        return filePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (!string.Equals(a[i].Path, b[i].Path, StringComparison.OrdinalIgnoreCase)
+                || a[i].IsDirectory != b[i].IsDirectory
+                || a[i].IsSelected != b[i].IsSelected
+                || a[i].AutoIncludeNewSubdirectories != b[i].AutoIncludeNewSubdirectories
+                || !SameChoices(a[i].Children, b[i].Children))
+                return false;
+        }
+        return true;
     }
 
     private static bool EvaluateNode(SourceSelection node, string filePath)

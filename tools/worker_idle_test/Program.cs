@@ -34,6 +34,8 @@
 //      C18 an exclusion saved during a full backup keeps out the files it has not
 //          reached; the app is told each file it copies, and that it ended.
 //      C19 one removed starts a full backup, which picks up what it kept out.
+//      C21 a folder unticked during a full backup is left out of it, and so is a
+//          change already queued in it.
 //      C20 a set switched off while another set's backup holds the pass is not
 //          backed up when its turn comes.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
@@ -1198,6 +1200,68 @@ async Task PartC()
 
         stopPipe.Cancel();
         await Task.WhenAll(serving, following);
+        await rig.DisposeAsync();
+    }
+
+    // C21 -------------------------------------------------------------------
+    // The same for a folder unticked: the full backup that is going leaves the
+    // rest of it out, and a file of it whose change was queued before the save, to
+    // be backed up once it has been quiet for a while, is not backed up after it.
+    {
+        string dir = Path.Combine(root, "c21");
+        string src = Path.Combine(dir, "src");
+        string dst = Path.Combine(dir, "dst");
+        string kept = Path.Combine(src, "z_kept"), dropped = Path.Combine(src, "m_dropped");
+        Directory.CreateDirectory(kept);
+        Directory.CreateDirectory(dropped);
+        Directory.CreateDirectory(dst);
+        const int droppedCount = 6000;
+        for (int i = 0; i < droppedCount; i++)
+            File.WriteAllText(Path.Combine(dropped, $"d{i:D5}.obj"), new string('x', 256) + i);
+        File.WriteAllText(Path.Combine(kept, "kept.txt"), "kept");
+        SourceSelection Folder(string path, bool ticked) => new() { Path = path, IsDirectory = true, IsSelected = ticked };
+        SourceSelection Tree(bool withDropped) => new()
+        {
+            Path = src, IsDirectory = true, IsSelected = null, AutoIncludeNewSubdirectories = false,
+            Children = [ Folder(dropped, withDropped), Folder(kept, true) ],
+        };
+        int Dropped() => Directory.EnumerateFiles(dst, "*.obj", SearchOption.AllDirectories).Count();
+        Rig rig = null!;
+        async Task SaveSelectionAsync(BackupSet saved, bool withDropped)
+        {
+            saved.SourceSelections = [ Tree(withDropped) ];
+            await rig.Repo.UpdateBackupSetAsync(saved);
+        }
+
+        rig = await Rig.CreateAsync(Path.Combine(dir, "catalog.db"), stampedSetIds, set =>
+        {
+            set.SourceSelections = [ Tree(true) ];
+            set.SourceRoots = [src];
+            set.JobOptions!.TargetDirectory = dst;
+        });
+        rig.Destination.Connected = true;
+        await rig.Worker.StartAsync(CancellationToken.None);
+        bool copying = await WaitUntil(() => Dropped() >= 200, TimeSpan.FromSeconds(90));
+        await SaveSelectionAsync((await rig.Repo.GetBackupSetAsync(rig.SetId))!, withDropped: false);
+        bool finished = await WaitUntil(() => rig.Log.Count("Backup completed for") > 0, TimeSpan.FromSeconds(120));
+        int copied = Dropped();
+        Check(copying && finished && copied < droppedCount && FindFile(dst, "kept.txt") is not null
+              && rig.Log.Count("excluded or unticked since it was planned") == 1,
+            $"C21 a folder unticked during a full backup is left out of the rest of it ({copied} of {droppedCount} copied)");
+
+        // Ticked again and settled; then a change in each folder, and unticked
+        // before the changes have been quiet long enough to be backed up.
+        await SaveSelectionAsync((await rig.Repo.GetBackupSetAsync(rig.SetId))!, withDropped: true);
+        await Task.Delay(TimeSpan.FromSeconds(12));
+        File.WriteAllText(Path.Combine(kept, "queued-kept.txt"), "kept");
+        File.WriteAllText(Path.Combine(dropped, "queued-dropped.txt"), "dropped");
+        await Task.Delay(TimeSpan.FromSeconds(1));
+        bool early = FindFile(dst, "queued-kept.txt") is not null;
+        await SaveSelectionAsync((await rig.Repo.GetBackupSetAsync(rig.SetId))!, withDropped: false);
+        bool keptCame = await WaitUntil(() => FindFile(dst, "queued-kept.txt") is not null, TimeSpan.FromSeconds(120));
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        Check(!early && keptCame && FindFile(dst, "queued-dropped.txt") is null,
+            $"C21 and a change queued in it before it was unticked is not backed up (early {early}, the other's {keptCame})");
         await rig.DisposeAsync();
     }
 

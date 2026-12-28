@@ -2164,6 +2164,11 @@ public sealed class BackupWorker : BackgroundService
                 ct = run.Token;
             }
 
+            // Queued before the set was last saved, and excluded or unticked since.
+            paths = [.. paths.Where(p => IsBackupCandidate(state, p))];
+            if (paths.Count == 0)
+                return;
+
             var set = state.BackupSet;
             var opts = set.JobOptions!;
             var targetDir = await ResolveDestinationAsync(state, ct);
@@ -3023,12 +3028,12 @@ public sealed class BackupWorker : BackgroundService
         }
     }
 
-    /// <summary>Say which files a run left alone because of a rule saved while it was going on.</summary>
+    /// <summary>Say how many files a run left alone because of a save made while it was going on.</summary>
     private void LogExcludedSincePlanned(BackupSet set, BackupResult result)
     {
         if (result.FilesExcludedSincePlanned > 0)
             _logger.LogInformation(
-                "\"{Name}\": {Count} file(s) were left out of this backup, excluded since it was planned.",
+                "\"{Name}\": {Count} file(s) were left out of this backup, excluded or unticked since it was planned.",
                 set.Name, result.FilesExcludedSincePlanned);
     }
 

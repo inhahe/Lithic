@@ -1323,29 +1323,40 @@ filter too** — including routes that only rewrite a `SourcePath` without copyi
 bytes, which are exactly the ones where the omission is invisible until a
 Cleanup scan contradicts the backup.
 
-### A rule counts from when it is saved, not from the next run
+### A rule or an untick counts from when it is saved, not from the next run
 
-A run used to compile the rules as it was planned and hold them to its end. On a
-large set that is hours of copying a folder the user has excluded, often because
-the run was seen to be copying it. (Saved is when it counts: the editor and
-Largest Files write nothing before their Save.)
+A run used to compile the rules as it was planned and hold them, and its
+selection, to its end. On a large set that is hours of copying a folder the user
+has excluded or unticked, often because the run was seen to be copying it. (Saved
+is when it counts: the editor and Largest Files write nothing before their Save.)
 
-* **`LiveExclusions` follows the set's saved rules through a scan and a copy**, for
-  a backup of the set (`BackupJob.FollowSavedExclusions`). It reads them as the run
+* **`LiveExclusions` follows the set as saved through a scan and a copy**, for a
+  backup of the set (`BackupJob.FollowSavedExclusions`). It reads the set as the run
   starts, and looks every second, which is one `PRAGMA` while the catalog's change
   stamp holds. In the app it seldom does while the Worker is busy (the Worker's
-  journal cursors are in the same database), so a look reads the set's options:
-  measured, 0.01 ms beside a 0.6 MB selection and 2.3 ms beside 5 MB. Any other
-  job keeps its own rules: the editor's size check runs on edits not saved yet.
+  journal cursors are in the same database), so a look reads the set: measured,
+  4 ms with a 0.6 MB selection and 32 ms with 5 MB. Any other job keeps its own
+  rules and selection: the editor's size check runs on edits not saved yet.
+* **Only an edit takes a file out for its selection.** A planned file goes when the
+  selection the run was planned from includes it and the saved one does not, so a
+  file on the run's list for another reason stays. What is newly ticked is not
+  added: the plan is made, and the editor offers those files itself. Asked only
+  once the selections differ (`SourceSelection.SameChoices`), 0.2 ms a file with
+  4,000 folders side by side. A scan does not enter a folder the saved selection
+  leaves out whole (`LeavesOutDirectory`).
+* **The Worker asks again as it backs a queued change up** whether the file is the
+  set's (`IsBackupCandidate`), not only as it queues it: a change can wait in the
+  queue for hours.
 * **The file being read or copied is stopped too.** Its reads and writes take
   `LiveExclusions.Reading.Token`, not the run's. A copy cut short takes its temp
   file with it, and leaves the versions already backed up as a failed copy would:
   recorded where they are. Pass that token to any new read of a source file in
   the copy loop, and expect it to fire at any await: `StoreBlockAsync` heeds it
   only between blocks, since part of a block under its name would pass for it.
-* **What a rule newly excludes is left out, not failed**, and counted in
+* **What is newly excluded or unticked is left out, not failed**, and counted in
   `BackupResult.FilesExcludedSincePlanned`, which the Worker and the app log. Copies
-  already on the destination stay, as when any rule is added: Cleanup lists them.
+  already on the destination stay, as when any rule is added: Cleanup lists them,
+  and the editor offers to remove those of dropped folders.
 * **A rule removed calls for a full scan of a continuous set.** The journal
   reported the files it kept out while they were excluded, and will not again, so
   they would wait for the daily safety-net scan. `ExclusionRules.MayLetInWhatWasKeptOutBy`
@@ -1359,8 +1370,8 @@ Largest Files write nothing before their Save.)
   has been staged. A disc already burned keeps it, as does a file split over
   discs once its first part is placed.
 
-Tests: `tools\live_exclusions_test` (the engine), `worker_idle_test` C18–C19 (the
-real loop), `disc_test_harness` (discs).
+Tests: `tools\live_exclusions_test` (the engine), `worker_idle_test` C18–C19 and
+C21 (the real loop), `disc_test_harness` (discs).
 
 ## Cleanup's categories have to cover every way a backup becomes garbage
 

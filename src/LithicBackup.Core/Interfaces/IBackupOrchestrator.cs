@@ -250,9 +250,9 @@ public class BackupResult
     public IReadOnlyList<FailedFile> FailedFiles { get; init; } = [];
 
     /// <summary>
-    /// Planned files that were not backed up because an exclusion rule saved
-    /// after the plan matches them (<see cref="Models.BackupJob.FollowSavedExclusions"/>).
-    /// They are no failures.
+    /// Planned files that were not backed up because the set was saved after the
+    /// plan with an exclusion rule that matches them, or with them unticked
+    /// (<see cref="Models.BackupJob.FollowSavedExclusions"/>). They are no failures.
     /// </summary>
     public int FilesExcludedSincePlanned { get; init; }
 }
