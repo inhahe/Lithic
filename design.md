@@ -1375,12 +1375,15 @@ is when it counts: the editor and Largest Files write nothing before their Save.
   already on the destination stay, as when any rule is added: Cleanup lists them,
   and the editor offers to remove those of dropped folders.
 * **How many versions are kept goes by the set as saved, too**
-  (`LiveExclusions.TierSetOf`), since a version pruned by settings the user has
+  (`LiveExclusions.Retention`), since a version pruned by settings the user has
   changed to keep it cannot be brought back. The pass looks once more before it
-  decides (`RefreshAsync`), and stops, before the next deletion, when the
-  settings are saved again: another `TierSetOf` than it began with. The next full
-  backup does the rest. Whatever else a run does that cannot be undone asks the
-  same way.
+  decides (`RefreshAsync`), and does nothing if that fails; and it stops, before
+  the next deletion, when the tier sets change. The next full backup that has
+  something to copy does the rest (one that has not ends before the pass).
+  Whatever else a run does that cannot be undone asks the same way.
+  **A pass that can stop anywhere removes references before plain copies**: its
+  last-plain-copy guard takes an expired `.fileref` for gone, so a copy removed
+  before a reference that then stays would leave it nothing to resolve to.
 * **A rule removed calls for a full scan of a continuous set.** The journal
   reported the files it kept out while they were excluded, and will not again, so
   they would wait for the daily safety-net scan. `ExclusionRules.MayLetInWhatWasKeptOutBy`

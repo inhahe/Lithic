@@ -14,6 +14,13 @@ and stops when they are saved again; whether a file keeps any history is asked
 as each is copied (`live_exclusions_test` 15: with the old behaviour put back,
 a backup removes 5 of 7 versions the saved settings keep).
 
+A pass that stops part-way must not leave a duplicate's reference without the
+copy it resolves to. The pass took an expired reference for gone when it let its
+copy go, and removed them in path order, so a stop between the two (the settings
+changed; a cancel, before this too) left a version listed that could not be
+restored. References go first now (Fable review, xhigh, of a5ce403..2f3434c;
+`live_exclusions_test` 15).
+
 ## FIXED: a backup stopped while it wrote a deduplication block left part of the block, which later files then took for it (seen and fixed 2026-12-26)
 
 Found by the Opus review (max) of 59e77b4..b940ccb. A block went into the

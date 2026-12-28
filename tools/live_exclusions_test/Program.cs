@@ -25,11 +25,17 @@
 //      LeavesOutDirectory against a plain reading of random trees, SameChoices.
 //  13. A folder unticked while the scan runs, while files are copied and in the
 //      middle of one, is left out like an excluded one; ticked again, it is not.
+//      Everything unticked leaves out everything.
 //  14. A folder newly ticked is not the running backup's, and a job of its own
 //      keeps its selection.
 //  15. How many versions are kept goes by the settings as saved when the backup
-//      prunes, and it stops pruning when they are saved again.
+//      prunes. It stops pruning when they change, not when something else is
+//      saved, and prunes nothing when they cannot be read. A pass that stops
+//      part-way leaves every duplicate's reference the copy it resolves to.
 
+using System.Reflection;
+using System.Runtime.ExceptionServices;
+using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
 using LithicBackup.Harness;
@@ -621,6 +627,22 @@ async Task UntickedCaseAsync()
         Check(done && result.Success && rig.Stored(".txt").Count == 4 && result.FilesExcludedSincePlanned == 0,
             $"ticked again before it is reached, it is backed up ({rig.Stored(".txt").Count} of 4)");
     }
+
+    using (var rig = await RigAsync("untick-all"))
+    {
+        for (int i = 0; i < 6; i++) rig.File($@"a\f{i}.txt");
+        await rig.SaveSelection(Tree(rig, true, true));
+        int at = 0;
+        var result = await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (!string.IsNullOrEmpty(p.StatusMessage) || !p.CurrentFile.Contains(@"\a\") || ++at != 3) return;
+            // As the editor saves it: no tree, and no roots.
+            rig.Save(s => { s.SourceSelections = []; s.SourceRoots = []; }).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(result.Success && rig.Stored(".txt").Count == 2 && result.FilesExcludedSincePlanned == 4,
+            $"everything unticked: nothing more is copied ({rig.Stored(".txt").Count} of 6 copied, {result.FilesExcludedSincePlanned} left out)");
+    }
 }
 
 async Task TickedCaseAsync()
@@ -713,6 +735,103 @@ async Task RetentionCaseAsync()
         Check(gone.Count == 0, $"with every version the catalog lists still there ({gone.Count} missing)");
     }
 
+    using (var rig = await WithVersionsAsync("rule-late", files: 30, versions: 4))
+    {
+        await SaveTiers(rig, 1);
+        rig.File(@"a\f0.txt", 300, seed: 77);
+        bool saved = false;
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (saved || p.StatusMessage != "Removing expired versions" || p.CurrentFile.Length == 0) return;
+            saved = true;
+            rig.SaveRules("*.unrelated").GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(saved && Earlier(rig) == 30, $"an exclusion rule saved then does not stop it ({Earlier(rig)} left of 91, to keep 30)");
+    }
+
+    using (var rig = await WithVersionsAsync("unreadable", files: 2, versions: 4))
+    {
+        await SaveTiers(rig, 1);
+        rig.File(@"a\f0.txt", 300, seed: 77);
+        var catalog = FailsWhenArmed.Wrap(rig.Repo, nameof(ICatalogRepository.GetBackupSetsChangeStampAsync), out var failing);
+        rig.Service = new DirectoryBackupService(
+            catalog, new FileScanner(catalog), new VersionRetentionService(catalog), new BlockDeduplicationEngine());
+        var result = await rig.RunAsync(new Inline<BackupProgress>(p => failing.Armed |= p.CurrentFile.EndsWith("f0.txt")));
+        Check(result.Success && failing.Armed && Earlier(rig) == 7,
+            $"settings that cannot be read when it would prune: nothing is removed ({Earlier(rig)} of 7 left)");
+        failing.Armed = false;
+        rig.File("later.txt");   // a run with nothing to copy prunes nothing
+        await rig.RunAsync();
+        Check(Earlier(rig) == 2, $"until they can ({Earlier(rig)} left)");
+    }
+
+    // a.txt and b.txt the same in every version, so that of each version one is a
+    // plain copy and the other a reference to it.
+    static void Deduplicated(BackupJob job) => job.EnableFileDeduplication = true;
+    async Task<Rig> WithDuplicatesAsync(string name)
+    {
+        var rig = await RigAsync(name);
+        await SaveTiers(rig, 50);
+        for (int v = 0; v < 4; v++)
+        {
+            foreach (string file in (string[])["a.txt", "b.txt"]) rig.File(@"d\" + file, 200 + v, seed: 500 + v);
+            await rig.RunAsync(job: Deduplicated);
+        }
+        await SaveTiers(rig, 1);
+        rig.File(@"d\c.txt", 50, seed: 9);
+        return rig;
+    }
+    static async Task<(int References, int Orphans)> ReferencesAsync(Rig rig)
+    {
+        var live = (await rig.Repo.GetAllFilesForBackupSetAsync(rig.SetId))
+            .Where(r => !r.IsDeleted && File.Exists(Path.Combine(rig.Destination, r.DiscPath))).ToList();
+        var plain = live.Where(r => !r.IsFileRef && !r.IsDeduped).Select(r => r.Hash).ToHashSet();
+        var references = live.Where(r => r.IsFileRef).ToList();
+        return (references.Count, references.Count(r => !plain.Contains(r.Hash)));
+    }
+
+    using (var rig = await WithDuplicatesAsync("stop-between"))
+    {
+        int before = Earlier(rig);
+        bool saved = false;
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (saved || p.StatusMessage != "Removing expired versions") return;
+            if (Earlier(rig) == before)
+            {
+                Thread.Sleep(ProgressCadence.IntervalMs + 100);   // so that the next one is reported too
+                return;
+            }
+            saved = true;
+            SaveTiers(rig, 50).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }), job: Deduplicated);
+        int left = Earlier(rig);
+        var (references, orphans) = await ReferencesAsync(rig);
+        Check(saved && before == 6 && left is > 2 and < 6, $"stopped after the first few of a pass ({before} earlier versions, {left} left)");
+        Check(references > 0 && orphans == 0, $"each reference left has the copy it resolves to ({references} left, {orphans} without)");
+        await SaveTiers(rig, 1);
+        rig.File("later.txt");
+        await rig.RunAsync(job: Deduplicated);
+        (references, orphans) = await ReferencesAsync(rig);
+        Check(Earlier(rig) == 2 && references > 0 && orphans == 0,
+            $"and the next pass does the rest ({Earlier(rig)} left, {orphans} of {references} without)");
+    }
+
+    using (var rig = await WithDuplicatesAsync("reference-held"))
+    {
+        string held = Directory.EnumerateFiles(rig.Destination, "*.v1.fileref", SearchOption.AllDirectories).Single();
+        using (new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read))
+            await rig.RunAsync(job: Deduplicated);
+        var (references, orphans) = await ReferencesAsync(rig);
+        Check(File.Exists(held) && orphans == 0 && Earlier(rig) == 3 + 1,
+            $"a reference that cannot be deleted keeps its copy ({Earlier(rig)} earlier versions left, {orphans} of {references} references without)");
+        rig.File("later.txt");
+        await rig.RunAsync(job: Deduplicated);
+        Check(Earlier(rig) == 2, $"and both go at the next ({Earlier(rig)} left)");
+    }
+
     using (var rig = await WithVersionsAsync("history-on", files: 1, versions: 1))
     {
         await rig.Save(s => s.JobOptions!.TierSets = [new VersionTierSet { Name = "Default" }]);   // no history
@@ -758,6 +877,39 @@ async Task<Rig> RigAsync(string name)
 sealed class Inline<T>(Action<T> onReport) : IProgress<T>
 {
     public void Report(T value) => onReport(value);
+}
+
+/// <summary>A catalog whose one named method throws while <see cref="Armed"/>; everything else passes through.</summary>
+public class FailsWhenArmed : DispatchProxy
+{
+    private ICatalogRepository _inner = null!;
+    private string _method = "";
+
+    public volatile bool Armed;
+
+    public static ICatalogRepository Wrap(ICatalogRepository inner, string method, out FailsWhenArmed failing)
+    {
+        var proxy = Create<ICatalogRepository, FailsWhenArmed>();
+        failing = (FailsWhenArmed)(object)proxy;
+        failing._inner = inner;
+        failing._method = method;
+        return proxy;
+    }
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        if (Armed && targetMethod!.Name == _method)
+            throw new IOException($"simulated failure in {_method}");
+        try
+        {
+            return targetMethod!.Invoke(_inner, args);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+    }
 }
 
 /// <summary>A set on its own catalog, with a second connection to save it through, as the other process would.</summary>

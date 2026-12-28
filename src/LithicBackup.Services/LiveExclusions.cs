@@ -6,10 +6,10 @@ namespace LithicBackup.Services;
 /// <summary>
 /// What a run leaves out, and how many versions it keeps, followed as the set is
 /// saved. It leaves out what the set's exclusion rules match, and what of the run's
-/// selection is no longer ticked. A run can last
-/// days, and a folder is often excluded or unticked because of what the run is seen
-/// to be copying: from within a second of the save, the run leaves out every such
-/// file, the one being read or copied included.
+/// selection is no longer ticked. A run can last days, and a folder is often
+/// excluded or unticked because of what the run is seen to be copying: from within
+/// a second of the save, the run leaves out every such file, the one being read or
+/// copied included.
 /// </summary>
 /// <remarks>
 /// Only for a job that says so (<see cref="BackupJob.FollowSavedExclusions"/>); any
@@ -69,17 +69,21 @@ internal sealed class LiveExclusions : IAsyncDisposable
     }
 
     /// <summary>
-    /// The tier set each file goes by, as of now (<see cref="ExclusionRules.TierSetOf"/>).
-    /// Another function than before says that the settings have been saved since, so
-    /// what was decided by the old one is not to be acted on.
+    /// What decides how many versions are kept, as of now: which tier set each file
+    /// goes by, and a key that changes when that does, so that what was decided by
+    /// other settings is not acted on (<see cref="ExclusionRules.RetentionKey"/>).
     /// </summary>
-    public Func<string, VersionTierSet>? TierSetOf => _rules.TierSetOf;
+    public (Func<string, VersionTierSet>? TierSetOf, string Key) Retention
+        => _rules is var rules ? (rules.TierSetOf, rules.RetentionKey) : default;
 
     /// <summary>
     /// Look now, not at the next second: before something that cannot be undone.
-    /// Does nothing for a job that does not follow the set.
     /// </summary>
-    public Task RefreshAsync(CancellationToken ct) => _setId is null ? Task.CompletedTask : LookAsync(ct);
+    /// <returns>
+    /// Whether what is known is the set as saved now; true for a job that does not
+    /// follow it. When not, leave undone what cannot be undone.
+    /// </returns>
+    public Task<bool> RefreshAsync(CancellationToken ct) => _setId is null ? Task.FromResult(true) : LookAsync(ct);
 
     /// <summary>Whether the file at <paramref name="path"/> is left out, as of now.</summary>
     public bool Excludes(string path) => _rules.Excludes(path) || IsUnticked(path);
@@ -105,7 +109,9 @@ internal sealed class LiveExclusions : IAsyncDisposable
             directory => _rules.PrunesDirectory(directory)
                          || (_saved is { } saved && SourceSelection.LeavesOutDirectory(saved, directory)));
         // Found before a save made during the scan left it out.
-        return [.. scanned.Where(f => !ExcludesPlanned(f.FullPath))];
+        return _rulesChanged || _saved is not null
+            ? [.. scanned.Where(f => !ExcludesPlanned(f.FullPath))]
+            : scanned;
     }
 
     /// <summary>
@@ -201,7 +207,8 @@ internal sealed class LiveExclusions : IAsyncDisposable
     }
 
     /// <summary>Read the set again if a set has been written since the last look.</summary>
-    private async Task LookAsync(CancellationToken ct)
+    /// <returns>False when it could not be read.</returns>
+    private async Task<bool> LookAsync(CancellationToken ct)
     {
         // One look at a time, or an older one could be adopted after a newer.
         await _looking.WaitAsync(ct).ConfigureAwait(false);
@@ -211,15 +218,17 @@ internal sealed class LiveExclusions : IAsyncDisposable
             // different, and is read at the next look.
             long stamp = await _catalog.GetBackupSetsChangeStampAsync(ct).ConfigureAwait(false);
             if (stamp == _seenStamp)
-                return;
+                return true;
             // Null: the set is gone, and what stops its run is not this.
             if (await _catalog.GetBackupSetAsync(_setId!.Value, ct).ConfigureAwait(false) is { } set)
                 Adopt(set);
             _seenStamp = stamp;
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // What was last read stands; the next look tries again.
+            return false;
         }
         finally
         {
@@ -230,8 +239,10 @@ internal sealed class LiveExclusions : IAsyncDisposable
     private void Adopt(BackupSet set)
     {
         var rules = _rules.AreFrom(set.JobOptions) ? _rules : ExclusionRules.Of(set.JobOptions);
-        // A set saved before selections were kept as trees has none to compare.
-        var saved = set.SourceSelections is { Count: > 0 } selection
+        // A set saved before selections were kept as trees has roots and no tree to
+        // compare. An empty tree without roots is a choice: everything unticked.
+        var saved = set.SourceSelections is { } selection
+                    && (selection.Count > 0 || set.SourceRoots.Count == 0)
                     && !SourceSelection.SameChoices(selection, _planned) ? selection : null;
         lock (_gate)
         {

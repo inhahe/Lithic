@@ -1203,7 +1203,7 @@ public class DirectoryBackupService
                 // Whether this file keeps version history, by the set as saved now.
                 // Excluded files never get here, so only an empty Default keeps
                 // none.
-                bool keepVersions = exclusions.TierSetOf?.Invoke(file.FullPath) is not { KeepsNoHistory: true };
+                bool keepVersions = exclusions.Retention.TierSetOf?.Invoke(file.FullPath) is not { KeepsNoHistory: true };
 
                 // No history for this file: the new copy replaces the old one in
                 // place, and the old one's live record has to go with it. It
@@ -2121,12 +2121,14 @@ public class DirectoryBackupService
         // Use per-file tier resolution when the set has tier sets, otherwise fall
         // back to the single retentionTiers list. By the settings as saved now, not
         // as the run began: a version deleted by settings the user has since changed
-        // to keep it cannot be brought back. Saved again while the pass goes on, it
-        // stops, and the next full backup's does the rest.
-        await exclusions.RefreshAsync(ct);
-        var tierSetOf = exclusions.TierSetOf;
-        bool SettingsSavedAgain() => !ReferenceEquals(tierSetOf, exclusions.TierSetOf);
-        bool hasRetention = tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0);
+        // to keep it cannot be brought back. Changed again while the pass goes on, it
+        // stops; that, or settings that cannot be read, leaves it to the next full
+        // backup's pass.
+        bool settingsKnown = await exclusions.RefreshAsync(ct);
+        var (tierSetOf, retentionKey) = exclusions.Retention;
+        bool SettingsSavedAgain() => exclusions.Retention.Key != retentionKey;
+        bool hasRetention = settingsKnown
+            && (tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0));
         if (hasRetention)
         {
             try
@@ -2184,6 +2186,11 @@ public class DirectoryBackupService
                     toDelete = expired;
                 }
 
+                // References first. The guard below takes an expired reference for gone
+                // when it lets go of the plain copy it resolves to, and the pass can
+                // stop at any record: were the copy to go first, a reference left
+                // behind would have nothing to resolve to.
+                toDelete = [.. toDelete.Where(f => f.IsFileRef), .. toDelete.Where(f => !f.IsFileRef)];
                 var toDeleteIds = toDelete.Select(f => f.Id).ToHashSet();
 
                 // The last-plain-copy guard below matches by hash: give one to any
@@ -2257,12 +2264,16 @@ public class DirectoryBackupService
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         {
-                            continue; // leave file + record consistent; retry next run
+                            // leave file + record consistent; retry next run
                         }
                         if (!File.Exists(storedPath))
                         {
                             record.IsDeleted = true;
                             gone.Add(record.Id);
+                        }
+                        else
+                        {
+                            toDeleteIds.Remove(record.Id);   // stays, and what it resolves to with it
                         }
                     }
                     if (gone.Count > 0)

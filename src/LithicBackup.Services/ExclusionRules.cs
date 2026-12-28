@@ -7,9 +7,10 @@ namespace LithicBackup.Services;
 /// <summary>
 /// What a set leaves out of its backups - its excluded patterns, and the tier sets
 /// that exclude the files they match - and which tier set every other file goes
-/// by, with the tests built from them. Building compiles a regular expression or two per pattern, and a continuous set starts a
-/// run every few seconds, so the same rules are built once: <see cref="Of(JobOptions?)"/>
-/// returns the instance in use, if there is one. Immutable, and safe to share.
+/// by, with the tests built from them. Building compiles a regular expression or
+/// two per pattern, and a continuous set starts a run every few seconds, so the
+/// same rules are built once: <see cref="Of(JobOptions?)"/> returns the instance
+/// in use, if there is one. Immutable, and safe to share.
 /// </summary>
 public sealed class ExclusionRules
 {
@@ -40,6 +41,7 @@ public sealed class ExclusionRules
         string key, IReadOnlyList<string> excludedPatterns, IReadOnlyList<VersionTierSet> tierSets)
     {
         _key = key;
+        RetentionKey = JsonSerializer.Serialize(tierSets);
         // Copied: the caller's lists belong to options that are edited in place.
         _patterns = [.. excludedPatterns];
         _tierSets = [.. tierSets.Select(t =>
@@ -48,7 +50,7 @@ public sealed class ExclusionRules
         PrunesDirectory = DirectoryBackupService.BuildDirectoryPruneFilter(excludedPatterns, tierSets) ?? (_ => false);
         // The resolver hands out the tier sets themselves: copies, likewise.
         TierSetOf = tierSets.Count == 0 ? null : VersionTierSet.BuildTierResolver(
-            JsonSerializer.Deserialize<List<VersionTierSet>>(JsonSerializer.Serialize(tierSets))!);
+            JsonSerializer.Deserialize<List<VersionTierSet>>(RetentionKey)!);
     }
 
     /// <summary>Whether the file at a full path is left out: the filter every backup applies.</summary>
@@ -65,6 +67,9 @@ public sealed class ExclusionRules
     /// null for a set without tier sets, whose files all go by its flat tiers.
     /// </summary>
     public Func<string, VersionTierSet>? TierSetOf { get; }
+
+    /// <summary>The tier sets as one string: equal for two rules that keep the same versions of every file.</summary>
+    public string RetentionKey { get; }
 
     /// <summary>Whether these are the rules <paramref name="options"/> has, and need not be built again.</summary>
     public bool AreFrom(JobOptions? options)
