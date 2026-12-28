@@ -6,8 +6,8 @@ namespace LithicBackup.Services;
 
 /// <summary>
 /// What a set leaves out of its backups - its excluded patterns, and the tier sets
-/// that exclude the files they match - with the tests built from them. Building
-/// compiles a regular expression or two per pattern, and a continuous set starts a
+/// that exclude the files they match - and which tier set every other file goes
+/// by, with the tests built from them. Building compiles a regular expression or two per pattern, and a continuous set starts a
 /// run every few seconds, so the same rules are built once: <see cref="Of(JobOptions?)"/>
 /// returns the instance in use, if there is one. Immutable, and safe to share.
 /// </summary>
@@ -46,6 +46,9 @@ public sealed class ExclusionRules
             new TierSetRule(t.IsDefault, t.ExcludesFromBackup, [.. t.FilePatterns], [.. t.FileExemptPatterns]))];
         Excludes = DirectoryBackupService.BuildExclusionFilter(excludedPatterns, tierSets) ?? (_ => false);
         PrunesDirectory = DirectoryBackupService.BuildDirectoryPruneFilter(excludedPatterns, tierSets) ?? (_ => false);
+        // The resolver hands out the tier sets themselves: copies, likewise.
+        TierSetOf = tierSets.Count == 0 ? null : VersionTierSet.BuildTierResolver(
+            JsonSerializer.Deserialize<List<VersionTierSet>>(JsonSerializer.Serialize(tierSets))!);
     }
 
     /// <summary>Whether the file at a full path is left out: the filter every backup applies.</summary>
@@ -56,6 +59,12 @@ public sealed class ExclusionRules
     /// enter it, answered for that directory alone and not for its ancestors.
     /// </summary>
     public Func<string, bool> PrunesDirectory { get; }
+
+    /// <summary>
+    /// The tier set a file goes by, which says how many of its versions are kept;
+    /// null for a set without tier sets, whose files all go by its flat tiers.
+    /// </summary>
+    public Func<string, VersionTierSet>? TierSetOf { get; }
 
     /// <summary>Whether these are the rules <paramref name="options"/> has, and need not be built again.</summary>
     public bool AreFrom(JobOptions? options)

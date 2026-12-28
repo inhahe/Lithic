@@ -489,8 +489,8 @@ How it holds:
 - **A set can be edited while it is being backed up**
   (`BackupSetRowViewModel.CanModify`), since the backup follows what is saved
   ("A rule or an untick counts from when it is saved"). Not while a seed, a history
-  clear or a removal holds it: those go by the set as it was when they began. Three
-  things make it safe:
+  clear, a removal or a consolidation holds it (`BusyActivity`): those go by the
+  set as it was when they began. Three things make it safe:
   - *The offers wait on the row.* They need the set to themselves, so while it is
     busy they become its `FollowUp` (`EditFollowUp`), shown as a link once it is
     free. They do not open when the backup happens to end: no background event may
@@ -1374,6 +1374,13 @@ is when it counts: the editor and Largest Files write nothing before their Save.
   `BackupResult.FilesExcludedSincePlanned`, which the Worker and the app log. Copies
   already on the destination stay, as when any rule is added: Cleanup lists them,
   and the editor offers to remove those of dropped folders.
+* **How many versions are kept goes by the set as saved, too**
+  (`LiveExclusions.TierSetOf`), since a version pruned by settings the user has
+  changed to keep it cannot be brought back. The pass looks once more before it
+  decides (`RefreshAsync`), and stops, before the next deletion, when the
+  settings are saved again: another `TierSetOf` than it began with. The next full
+  backup does the rest. Whatever else a run does that cannot be undone asks the
+  same way.
 * **A rule removed calls for a full scan of a continuous set.** The journal
   reported the files it kept out while they were excluded, and will not again, so
   they would wait for the daily safety-net scan. `ExclusionRules.MayLetInWhatWasKeptOutBy`

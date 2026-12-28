@@ -1,5 +1,19 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: a backup pruned earlier versions by the retention settings it began with, not the saved ones (seen and fixed 2026-12-28)
+
+Found by the Opus review (max) of a5ce403..62db104. A run took the set's tier
+sets as it started and applied them at its end, which on a large set can be
+days later. Raise how many versions are kept meanwhile, and it deleted the ones
+the new settings keep, for good. The service's backups always could; editing a
+set during a backup in the app, new in the same batch, would have made it
+common. The other way round it was only late.
+
+Pruning goes by the settings as saved at that moment, read again just before,
+and stops when they are saved again; whether a file keeps any history is asked
+as each is copied (`live_exclusions_test` 15: with the old behaviour put back,
+a backup removes 5 of 7 versions the saved settings keep).
+
 ## FIXED: a backup stopped while it wrote a deduplication block left part of the block, which later files then took for it (seen and fixed 2026-12-26)
 
 Found by the Opus review (max) of 59e77b4..b940ccb. A block went into the

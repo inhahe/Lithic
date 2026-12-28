@@ -27,6 +27,8 @@
 //      middle of one, is left out like an excluded one; ticked again, it is not.
 //  14. A folder newly ticked is not the running backup's, and a job of its own
 //      keeps its selection.
+//  15. How many versions are kept goes by the settings as saved when the backup
+//      prunes, and it stops pruning when they are saved again.
 
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
@@ -66,6 +68,7 @@ try
     SelectionTests();
     await UntickedCaseAsync();
     await TickedCaseAsync();
+    await RetentionCaseAsync();
 }
 finally
 {
@@ -517,7 +520,16 @@ void SelectionTests()
         var again = System.Text.Json.JsonSerializer.Deserialize<List<SourceSelection>>(
             System.Text.Json.JsonSerializer.Serialize(tree))!;
         again[0].IsExpanded = !again[0].IsExpanded;
+        again[0].Children.Reverse();
         if (!SourceSelection.SameChoices(tree, again)) differ++;
+        if (again[0].Children.Count > 1)
+        {
+            // The same number of entries, one of them twice and another gone.
+            var last = again[0].Children[^1];
+            again[0].Children[^1] = again[0].Children[0];
+            if (SourceSelection.SameChoices(tree, again) || SourceSelection.SameChoices(again, tree)) differ++;
+            again[0].Children[^1] = last;
+        }
         again[0].AutoIncludeNewSubdirectories = !again[0].AutoIncludeNewSubdirectories;
         if (SourceSelection.SameChoices(tree, again)) differ++;
     }
@@ -542,7 +554,7 @@ async Task UntickedCaseAsync()
         var during = new Inline<ScanProgress>(p =>
         {
             if (p.CurrentDirectory.EndsWith("deep")) sawInside++;
-            if (saved || !p.CurrentDirectory.EndsWith(@"\a")) return;
+            if (saved || !p.CurrentDirectory.EndsWith(@"\b")) return;   // a is done, b begun
             saved = true;
             rig.SaveSelection(Tree(rig, false, false)).GetAwaiter().GetResult();
             Thread.Sleep(seen);
@@ -644,6 +656,80 @@ async Task TickedCaseAsync()
     Check(diff.NewFiles.Count == 1, "a job of its own keeps its selection, whatever is saved");
 }
 
+async Task RetentionCaseAsync()
+{
+    Console.WriteLine();
+    Console.WriteLine("=== 15. how many versions are kept, changed while a backup runs ===");
+    static VersionTierSet Keep(int versions) => new() { Name = "Default", Tiers = [new VersionRetentionTier { MaxVersions = versions }] };
+    static Task SaveTiers(Rig rig, int versions) => rig.Save(s => s.JobOptions!.TierSets = [Keep(versions)]);
+    async Task<Rig> WithVersionsAsync(string name, int files, int versions)
+    {
+        var rig = await RigAsync(name);
+        await SaveTiers(rig, 50);
+        for (int v = 0; v < versions; v++)
+        {
+            for (int f = 0; f < files; f++) rig.File($@"a\f{f}.txt", 200 + v, seed: 1000 * v + f + 1);
+            await rig.RunAsync();
+        }
+        return rig;
+    }
+    static int Earlier(Rig rig) => Directory.EnumerateFiles(rig.Destination, "*.v*", SearchOption.AllDirectories).Count();
+
+    using (var rig = await WithVersionsAsync("keep-more", files: 2, versions: 4))
+    {
+        await SaveTiers(rig, 1);
+        rig.File(@"a\f0.txt", 300, seed: 77);
+        bool saved = false;
+        int before = Earlier(rig);
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (saved || !p.CurrentFile.EndsWith("f0.txt")) return;
+            saved = true;
+            SaveTiers(rig, 50).GetAwaiter().GetResult();
+        }));
+        Check(saved && before == 6 && Earlier(rig) == 7,
+            $"raised during the copy: nothing the new settings keep is removed ({before} earlier versions, then {Earlier(rig)})");
+        rig.File(@"a\f0.txt", 301, seed: 78);
+        await SaveTiers(rig, 1);
+        await rig.RunAsync();
+        Check(Earlier(rig) == 2, $"and a backup by the old ones would have ({Earlier(rig)} left by one that keeps 1)");
+    }
+
+    using (var rig = await WithVersionsAsync("keep-more-late", files: 30, versions: 4))
+    {
+        await SaveTiers(rig, 1);
+        rig.File(@"a\f0.txt", 300, seed: 77);
+        bool saved = false;
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (saved || p.StatusMessage != "Removing expired versions" || p.CurrentFile.Length == 0) return;
+            saved = true;
+            SaveTiers(rig, 50).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(saved && Earlier(rig) >= 90, $"raised as it begins to remove them: it stops ({Earlier(rig)} of 91 left)");
+        var gone = (await rig.Repo.GetAllFilesForBackupSetAsync(rig.SetId))
+            .Where(r => !r.IsDeleted && !File.Exists(Path.Combine(rig.Destination, r.DiscPath))).ToList();
+        Check(gone.Count == 0, $"with every version the catalog lists still there ({gone.Count} missing)");
+    }
+
+    using (var rig = await WithVersionsAsync("history-on", files: 1, versions: 1))
+    {
+        await rig.Save(s => s.JobOptions!.TierSets = [new VersionTierSet { Name = "Default" }]);   // no history
+        rig.File(@"a\f0.txt", 300, seed: 77);
+        rig.File(@"a\big.bin", 5 << 20, seed: 3);
+        bool saved = false;
+        await rig.RunAsync(new Inline<BackupProgress>(p =>
+        {
+            if (saved || !p.CurrentFile.EndsWith("big.bin")) return;
+            saved = true;
+            SaveTiers(rig, 50).GetAwaiter().GetResult();
+            Thread.Sleep(seen);
+        }));
+        Check(saved && Earlier(rig) == 1, $"history turned on during the copy: a file reached after keeps its earlier version ({Earlier(rig)})");
+    }
+}
+
 async Task<Rig> RigAsync(string name)
 {
     string dir = Path.Combine(root, name);
@@ -695,19 +781,17 @@ sealed class Rig : IDisposable
         return path;
     }
 
-    public async Task SaveRules(params string[] patterns)
+    /// <summary>Save the set with a change, as another process would.</summary>
+    public async Task Save(Action<BackupSet> change)
     {
         var set = (await Other.GetBackupSetAsync(SetId))!;
-        set.JobOptions!.ExcludedExtensions = [.. patterns];
-        await Other.UpdateBackupSetMetadataAsync(set);
-    }
-
-    public async Task SaveSelection(params SourceSelection[] roots)
-    {
-        var set = (await Other.GetBackupSetAsync(SetId))!;
-        set.SourceSelections = [.. roots];
+        change(set);
         await Other.UpdateBackupSetAsync(set);
     }
+
+    public Task SaveRules(params string[] patterns) => Save(s => s.JobOptions!.ExcludedExtensions = [.. patterns]);
+
+    public Task SaveSelection(params SourceSelection[] roots) => Save(s => s.SourceSelections = [.. roots]);
 
     /// <summary>A job as the app and the Worker make one, from the set as saved now.</summary>
     public async Task<BackupJob> JobAsync()

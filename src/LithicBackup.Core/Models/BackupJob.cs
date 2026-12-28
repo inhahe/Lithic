@@ -118,9 +118,9 @@ public class BackupJob
     /// runs too: what its exclusion rules match (its patterns, and the tier sets that
     /// exclude), rather than by <see cref="ExcludedExtensions"/> and
     /// <see cref="TierSets"/> as they are here, and what of <see cref="Sources"/> is
-    /// no longer ticked. (What is newly ticked is the next run's.) For a backup of
-    /// the set; not for a job of its own, such as a size check of edits not saved
-    /// yet.
+    /// no longer ticked. (What is newly ticked is the next run's.) How many versions
+    /// it keeps goes by the set as saved as well. For a backup of the set; not for a
+    /// job of its own, such as a size check of edits not saved yet.
     /// </summary>
     public bool FollowSavedExclusions { get; set; }
 

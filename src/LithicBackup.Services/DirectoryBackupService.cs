@@ -359,14 +359,6 @@ public class DirectoryBackupService
 
         void SetContentPath(string hash, string discPath) => contentPathCache[hash] = discPath;
 
-        // Pattern-based tier resolver: matches file paths against tier set
-        // FilePatterns to determine each file's retention policy.
-        // Tier sets with 0 tiers also serve as exclusion rules (handled at
-        // scan time), but we still need the resolver here for versioning.
-        var tierResolver = job.TierSets.Count > 0
-            ? VersionTierSet.BuildTierResolver(job.TierSets)
-            : null;
-
         // 5. Create a single "virtual" DiscRecord for this backup run.
         Directory.CreateDirectory(targetDirectory);
 
@@ -1208,21 +1200,10 @@ public class DirectoryBackupService
                 // else: (3) file-level dedup miss with block dedup off, or the
                 // pre-pass couldn't read this file — write a plain named copy.
 
-                // Check if this file should keep version history.
-                // The tier resolver determines versioning: tier sets with
-                // tiers > 0 keep versions, tier sets with 0 tiers do not.
-                bool keepVersions;
-                if (tierResolver is not null)
-                {
-                    var fileTierSet = tierResolver(file.FullPath);
-                    // Excluded files never get here, so only an empty Default
-                    // keeps no history.
-                    keepVersions = !fileTierSet.KeepsNoHistory;
-                }
-                else
-                {
-                    keepVersions = true;
-                }
+                // Whether this file keeps version history, by the set as saved now.
+                // Excluded files never get here, so only an empty Default keeps
+                // none.
+                bool keepVersions = exclusions.TierSetOf?.Invoke(file.FullPath) is not { KeepsNoHistory: true };
 
                 // No history for this file: the new copy replaces the old one in
                 // place, and the old one's live record has to go with it. It
@@ -2137,9 +2118,15 @@ public class DirectoryBackupService
         }
 
         // 8. Apply retention: physically delete old version files.
-        // Use per-file tier resolution when a tier resolver is available,
-        // otherwise fall back to the single retentionTiers list.
-        bool hasRetention = tierResolver is not null || (retentionTiers is not null && retentionTiers.Count > 0);
+        // Use per-file tier resolution when the set has tier sets, otherwise fall
+        // back to the single retentionTiers list. By the settings as saved now, not
+        // as the run began: a version deleted by settings the user has since changed
+        // to keep it cannot be brought back. Saved again while the pass goes on, it
+        // stops, and the next full backup's does the rest.
+        await exclusions.RefreshAsync(ct);
+        var tierSetOf = exclusions.TierSetOf;
+        bool SettingsSavedAgain() => !ReferenceEquals(tierSetOf, exclusions.TierSetOf);
+        bool hasRetention = tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0);
         if (hasRetention)
         {
             try
@@ -2155,8 +2142,8 @@ public class DirectoryBackupService
                 // core. Age-driven pruning of untouched paths still happens on
                 // the next full backup, which passes a null scope.
                 Func<string, IReadOnlyList<VersionRetentionTier>> tierSelector =
-                    tierResolver is not null
-                        ? path => tierResolver(path).Tiers
+                    tierSetOf is not null
+                        ? path => tierSetOf(path).Tiers
                         : _ => retentionTiers!;
 
                 IReadOnlyList<FileRecord> toDelete;
@@ -2253,6 +2240,8 @@ public class DirectoryBackupService
                     // Not cancellable from here, so a deletion made is recorded.
                     foreach (var (record, storedPath) in batch)
                     {
+                        if (SettingsSavedAgain())
+                            break;
                         removing.Advance(removingAt, storedPath);
                         if (!record.IsFileRef && !record.IsDeduped && !string.IsNullOrEmpty(record.Hash)
                             && File.Exists(storedPath))
@@ -2315,7 +2304,7 @@ public class DirectoryBackupService
 
                 try
                 {
-                for (int i = 0; i < toDelete.Count; i++)
+                for (int i = 0; i < toDelete.Count && !SettingsSavedAgain(); i++)
                 {
                     var fileRecord = toDelete[i];
                     removingAt = i;
@@ -2384,7 +2373,8 @@ public class DirectoryBackupService
                     if (deletions.Count >= DeletionsPerTransaction)
                         await DeleteQueuedAsync();
                 }
-                await SettleAsync();
+                if (!SettingsSavedAgain())
+                    await SettleAsync();
                 } // try (promotions pending)
                 finally
                 {

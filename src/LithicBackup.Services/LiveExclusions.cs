@@ -4,8 +4,9 @@ using LithicBackup.Core.Models;
 namespace LithicBackup.Services;
 
 /// <summary>
-/// What a run leaves out, followed as the set is saved: what its exclusion rules
-/// match, and what of the run's selection is no longer ticked. A run can last
+/// What a run leaves out, and how many versions it keeps, followed as the set is
+/// saved. It leaves out what the set's exclusion rules match, and what of the run's
+/// selection is no longer ticked. A run can last
 /// days, and a folder is often excluded or unticked because of what the run is seen
 /// to be copying: from within a second of the save, the run leaves out every such
 /// file, the one being read or copied included.
@@ -26,6 +27,7 @@ internal sealed class LiveExclusions : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private Task _following = Task.CompletedTask;
     private long? _seenStamp;   // null before the first look, which always reads
+    private readonly SemaphoreSlim _looking = new(1, 1);
 
     /// <summary>
     /// Guards what is left out and the reading together, so that a reading begun as
@@ -61,10 +63,23 @@ internal sealed class LiveExclusions : IAsyncDisposable
         var exclusions = new LiveExclusions(catalog, job);
         if (exclusions._setId is null)
             return exclusions;
-        await exclusions.LookAsync(ct);
+        await exclusions.RefreshAsync(ct);
         exclusions._following = Task.Run(exclusions.FollowAsync, CancellationToken.None);
         return exclusions;
     }
+
+    /// <summary>
+    /// The tier set each file goes by, as of now (<see cref="ExclusionRules.TierSetOf"/>).
+    /// Another function than before says that the settings have been saved since, so
+    /// what was decided by the old one is not to be acted on.
+    /// </summary>
+    public Func<string, VersionTierSet>? TierSetOf => _rules.TierSetOf;
+
+    /// <summary>
+    /// Look now, not at the next second: before something that cannot be undone.
+    /// Does nothing for a job that does not follow the set.
+    /// </summary>
+    public Task RefreshAsync(CancellationToken ct) => _setId is null ? Task.CompletedTask : LookAsync(ct);
 
     /// <summary>Whether the file at <paramref name="path"/> is left out, as of now.</summary>
     public bool Excludes(string path) => _rules.Excludes(path) || IsUnticked(path);
@@ -188,6 +203,8 @@ internal sealed class LiveExclusions : IAsyncDisposable
     /// <summary>Read the set again if a set has been written since the last look.</summary>
     private async Task LookAsync(CancellationToken ct)
     {
+        // One look at a time, or an older one could be adopted after a newer.
+        await _looking.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             // The stamp first: a save that lands between the two reads leaves it
@@ -203,6 +220,10 @@ internal sealed class LiveExclusions : IAsyncDisposable
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // What was last read stands; the next look tries again.
+        }
+        finally
+        {
+            _looking.Release();
         }
     }
 
