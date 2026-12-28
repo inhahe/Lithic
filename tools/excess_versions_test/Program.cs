@@ -2292,6 +2292,33 @@ internal static class Program
         Check(rows[pruneKept.Id].IsDeleted, "c.txt, still missing, was pruned");
         Check(!rows[pruneMoved.Id].IsDeleted && rows[pruneMoved.Id].DiscPath == d.DiscPath,
             "d.txt, moved into the history since, keeps its row and its new path");
+
+        // A folder of the backup that is a link to a drive: with the drive away, a
+        // row whose file is on it is left alone, and so is a reference (its manifest
+        // gone) whose content is.
+        var onDrive = await Add(@"linked\e.txt", isRef: false, "content e");
+        var missing = await Add(@"linked\f.txt", isRef: false, "content f");
+        string link = Path.GetDirectoryName(Path.Combine(target, Rel(@"linked\e.txt")))!, drive = Path.Combine(root, "drive13");
+        var reference = await repo.CreateFileRecordAsync(new FileRecord
+        {
+            DiscId = disc.Id, SourcePath = Path.Combine(source, "g.txt"), DiscPath = Rel("g.txt") + ".fileref",
+            SizeBytes = 9, Hash = onDrive.Hash, IsFileRef = true, Version = 1,
+            SourceLastWriteUtc = DateTime.UtcNow, BackedUpUtc = DateTime.UtcNow,
+        });
+        File.Delete(Path.Combine(target, Rel(@"linked\f.txt")));
+        await MoveAsync(link, drive);
+        await LinkAsync(link, drive);
+        report = await reconcile.AnalyzeAsync(set.Id, target);
+        Check(report.Prunes.Select(p => p.Record.Id).SequenceEqual([missing.Id]) && report.OutOfReach == 0,
+            $"through a link, only the row whose file is gone is to be pruned ({report.Prunes.Count}, {report.OutOfReach} out of reach)");
+        await MoveAsync(drive, drive + "-away");
+        result = await reconcile.ApplyAsync(set.Id, report, target);
+        Check(result.Pruned == 0 && result.Skipped == 1, $"with its drive gone by the time of Apply, nothing is ({result.Pruned} pruned)");
+        report = await reconcile.AnalyzeAsync(set.Id, target);
+        Check(report.Prunes.Count == 0 && report.OutOfReach == 3,
+            $"nor does Analyze list anything on it, or a reference to it ({report.Prunes.Count} to prune, {report.OutOfReach} out of reach)");
+        Directory.Delete(link);
+        await MoveAsync(drive + "-away", link);
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
     }
 

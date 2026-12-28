@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using LithicBackup.Core;
 using LithicBackup.Core.Interfaces;
 using LithicBackup.Core.Models;
+using LithicBackup.Infrastructure.FileSystem;
 
 namespace LithicBackup.Services;
 
@@ -23,7 +24,9 @@ namespace LithicBackup.Services;
 ///      of its hash resolvable) is marked deleted so it stops inflating coverage
 ///      and reappearing in the cleanup scan. Pruning NEVER runs when the
 ///      destination directory is absent or empty — a disconnected drive must not
-///      look like a mass deletion.
+///      look like a mass deletion. Nor does it take a row whose file is out of
+///      reach (<see cref="FileReach"/>): under a link inside the destination to a
+///      drive that is away, say.
 ///
 /// <see cref="AnalyzeAsync"/> is a pure dry run: it mutates nothing and returns a
 /// report. <see cref="ApplyAsync"/> performs the vetted changes, re-checking each
@@ -108,6 +111,7 @@ public sealed class CatalogReconcileService
         {
             processed = 0;
             cadence = new ProgressCadence();
+            var reach = new FileReach(targetDirectory);
             foreach (var r in active)
             {
                 ct.ThrowIfCancellationRequested();
@@ -119,11 +123,11 @@ public sealed class CatalogReconcileService
                 if (flipIds.Contains(r.Id))
                     continue; // becomes a present plain copy
 
-                string? reason = null;
+                if (File.Exists(Path.Combine(targetDirectory, r.DiscPath)))
+                    continue;
+                string reason;
                 if (r.IsFileRef)
                 {
-                    if (File.Exists(Path.Combine(targetDirectory, r.DiscPath)))
-                        continue; // manifest present
                     if (!resolvedPlain.TryGetValue(r.Hash, out bool resolves))
                     {
                         resolves = await PlainContent.ResolvesAsync(_catalog, backupSetId, r.Hash, targetDirectory, ct);
@@ -133,17 +137,14 @@ public sealed class CatalogReconcileService
                         continue; // content still resolvable, by another plain copy or with none (empty)
                     reason = "file reference: manifest missing and no plain copy of its content remains";
                 }
-                else if (r.IsDeduped)
-                {
-                    if (File.Exists(Path.Combine(targetDirectory, r.DiscPath)))
-                        continue;
-                    reason = "dedup manifest missing from destination";
-                }
                 else
                 {
-                    if (File.Exists(Path.Combine(targetDirectory, r.DiscPath)))
-                        continue;
-                    reason = "plain file missing from destination";
+                    reason = r.IsDeduped ? "dedup manifest missing from destination" : "plain file missing from destination";
+                }
+                if (!await IsGoneAsync(backupSetId, r, targetDirectory, reach, ct))
+                {
+                    report.OutOfReach++;
+                    continue;
                 }
 
                 report.Prunes.Add(new PruneCandidate
@@ -211,6 +212,7 @@ public sealed class CatalogReconcileService
         if (report.TargetPresent)
         {
             i = 0;
+            var reach = new FileReach(targetDirectory);
             foreach (var p in report.Prunes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -221,7 +223,7 @@ public sealed class CatalogReconcileService
 
                 // Re-verify the content is STILL missing before marking deleted.
                 var r = p.Record;
-                if (File.Exists(Path.Combine(targetDirectory, r.DiscPath))) { skipped++; continue; }
+                if (!await IsGoneAsync(backupSetId, r, targetDirectory, reach, ct)) { skipped++; continue; }
                 if (r.IsFileRef
                     && await PlainContent.ResolvesAsync(_catalog, backupSetId, r.Hash, targetDirectory, ct))
                 {
@@ -245,6 +247,28 @@ public sealed class CatalogReconcileService
     }
 
     // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Whether <paramref name="r"/>'s file is gone, and for a reference every
+    /// recorded plain copy of its content too, rather than out of reach.
+    /// </summary>
+    private async Task<bool> IsGoneAsync(
+        int backupSetId, FileRecord r, string targetDirectory, FileReach reach, CancellationToken ct)
+    {
+        if (reach.Look(Stored(targetDirectory, r.DiscPath)) != FilePresence.Gone)
+            return false;
+        if (!r.IsFileRef)
+            return true;
+        foreach (string path in await _catalog.GetActivePlainContentPathsByHashAsync(backupSetId, r.Hash, ct))
+        {
+            if (reach.Look(Stored(targetDirectory, path)) != FilePresence.Gone)
+                return false;
+        }
+        return true;
+    }
+
+    private static string Stored(string targetDirectory, string discPath)
+        => Path.GetFullPath(Path.Combine(targetDirectory, discPath));
 
     private static async Task<string?> ComputeFileHashAsync(string path, CancellationToken ct)
     {
@@ -320,6 +344,9 @@ public sealed class ReconcileReport
 
     public List<FlipCandidate> Flips { get; } = new();
     public List<PruneCandidate> Prunes { get; } = new();
+
+    /// <summary>Rows left alone because it cannot be told whether their files are there: they are out of reach.</summary>
+    public int OutOfReach { get; set; }
 
     public bool HasChanges => Flips.Count > 0 || Prunes.Count > 0;
 }

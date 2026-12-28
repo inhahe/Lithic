@@ -3046,7 +3046,9 @@ public class OrphanedDirectoriesViewModel : ViewModelBase, IConfirmClose, IDispo
 
             if (!report.HasChanges)
             {
-                ReconcileStatusText = report.TargetPresent
+                ReconcileStatusText = report.OutOfReach > 0
+                    ? $"Examined {report.RecordsExamined:N0} records, nothing to reconcile."
+                    : report.TargetPresent
                     ? $"Catalog is consistent — examined {report.RecordsExamined:N0} records, nothing to reconcile."
                     : $"Destination not found or empty — examined {report.RecordsExamined:N0} records, "
                       + "no stale references to flip (pruning of missing rows was skipped for safety).";
@@ -3067,6 +3069,9 @@ public class OrphanedDirectoriesViewModel : ViewModelBase, IConfirmClose, IDispo
                 ReconcileStatusText =
                     $"Found {string.Join(" and ", parts)}. Review, then click Apply.{suffix}";
             }
+            if (report.OutOfReach > 0)
+                ReconcileStatusText += $" {report.OutOfReach:N0} record(s) were left alone: their files are out of reach, "
+                    + "in a folder that leads to a drive that is away, or that may not be opened.";
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested)
         {

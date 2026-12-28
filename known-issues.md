@@ -1,5 +1,16 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## FIXED: Reconcile pruned the entries of files on a linked drive that was away (found and fixed 2026-12-28)
+
+Found by a review of the fix below, which had to tell a deleted file from one out
+of reach. Reconcile prunes a catalog entry whose file is missing from the
+destination, and skips that when the destination is absent or empty. With a folder
+inside it a junction or mount folder to another drive, and that drive away, the
+destination was there and every file under the link looked missing: Analyze listed
+them, and Apply marked them deleted, leaving the files on that drive untracked. It
+asks `FileReach.Look` now, and says how many it left alone
+(`excess_versions_test` 13).
+
 ## FIXED: a full backup with nothing to copy removed no expired versions (noticed and fixed 2026-12-28)
 
 The retention pass was the last step of a run that returned before it when there

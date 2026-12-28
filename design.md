@@ -1527,6 +1527,12 @@ changed the row - this window, the row, or the Worker - so it needs no
 coordination of its own. The rule generalises: **a record read some time ago may
 be used to find a row, never to overwrite it.**
 
+A row is pruned only when `FileReach.Look` says that its file is gone, at Analyze
+and again at Apply, and for a reference that every recorded copy of its content is
+too. `TargetPresent` covers a destination that is away as a whole; this covers a
+link inside it whose drive is. What cannot be told is counted (`OutOfReach`) and
+said.
+
 Pinned by `tools\excess_versions_test` §12 and §13, against real backups and a
 real destination scan; reverting the selection rule fails six of §12's checks,
 and reverting Apply fails four of §13's.
