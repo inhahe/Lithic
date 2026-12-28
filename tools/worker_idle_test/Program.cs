@@ -1249,19 +1249,21 @@ async Task PartC()
               && rig.Log.Count("excluded or unticked since it was planned") == 1,
             $"C21 a folder unticked during a full backup is left out of the rest of it ({copied} of {droppedCount} copied)");
 
-        // Ticked again and settled; then a change in each folder, and unticked
-        // before the changes have been quiet long enough to be backed up.
+        // Ticked again and settled; then a change in each folder, which wait in the
+        // queue for a destination that is away, and unticked while they do.
         await SaveSelectionAsync((await rig.Repo.GetBackupSetAsync(rig.SetId))!, withDropped: true);
         await Task.Delay(TimeSpan.FromSeconds(12));
+        rig.Destination.Connected = false;
         File.WriteAllText(Path.Combine(kept, "queued-kept.txt"), "kept");
         File.WriteAllText(Path.Combine(dropped, "queued-dropped.txt"), "dropped");
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        bool early = FindFile(dst, "queued-kept.txt") is not null;
+        bool queued = await WaitUntil(() => rig.Log.Count("destination drive not connected") > 0, TimeSpan.FromSeconds(60));
+        await Task.Delay(TimeSpan.FromSeconds(6));
         await SaveSelectionAsync((await rig.Repo.GetBackupSetAsync(rig.SetId))!, withDropped: false);
-        bool keptCame = await WaitUntil(() => FindFile(dst, "queued-kept.txt") is not null, TimeSpan.FromSeconds(120));
+        rig.Destination.Connected = true;
+        bool keptCame = await WaitUntil(() => FindFile(dst, "queued-kept.txt") is not null, TimeSpan.FromSeconds(60));
         await Task.Delay(TimeSpan.FromSeconds(8));
-        Check(!early && keptCame && FindFile(dst, "queued-dropped.txt") is null,
-            $"C21 and a change queued in it before it was unticked is not backed up (early {early}, the other's {keptCame})");
+        Check(queued && keptCame && FindFile(dst, "queued-dropped.txt") is null,
+            $"C21 and a change queued in it before it was unticked is not backed up (queued {queued}, the other's came {keptCame})");
         await rig.DisposeAsync();
     }
 
