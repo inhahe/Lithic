@@ -301,6 +301,7 @@ internal static class Program
         await RetiredCopiesComeBackAsync(root);
         await EmptyContentNeedsNoCopyAsync(root);
         await WrongAnchorIsReportedAsync(root);
+        await NothingToCopyAsync(root);
     }
 
     /// <summary>A set backing <paramref name="source"/> up to <paramref name="target"/> with file-level dedup, in a catalog of its own.</summary>
@@ -324,6 +325,88 @@ internal static class Program
             ZipMode = ZipMode.None,
         };
         return (repo, set, Job);
+    }
+
+    /// <summary>
+    /// §30. A full backup with nothing to copy removes the versions that have
+    /// expired, as any other does: a set whose files have stopped changing would
+    /// keep them for good. It does not touch the destination for nothing, and one
+    /// that is away loses no record.
+    /// </summary>
+    static async Task NothingToCopyAsync(string root)
+    {
+        Console.WriteLine();
+        Console.WriteLine("=== 30. A full backup with nothing to copy removes expired versions ===");
+        string source = Path.Combine(root, "idle-src"), target = Path.Combine(root, "idle-dst");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(target);
+        string file = Path.Combine(source, "f.txt");
+        var (repo, set, job) = await DedupSetAsync(root, "idle", source, target);
+        using var _ = repo;
+        var svc = new DirectoryBackupService(repo, new FileScanner(repo), new VersionRetentionService(repo));
+        List<VersionRetentionTier> all = [new() { MaxAge = null, MaxVersions = null }], one = [new() { MaxAge = null, MaxVersions = 1 }];
+        async Task<BackupResult> Run(List<VersionRetentionTier> tiers, IProgress<BackupProgress>? progress = null, CancellationToken ct = default)
+        {
+            // As the app and the Worker run it: planned first, the plan handed over.
+            var (diff, _, _) = await svc.PlanAsync(job(), CancellationToken.None);
+            return await svc.ExecuteAsync(job(), target, tiers, progress, ct, precomputedDiff: diff);
+        }
+        int Earlier() => Directory.Exists(target) ? Directory.EnumerateFiles(target, "f.txt.v*", SearchOption.AllDirectories).Count() : -1;
+        async Task<int> LiveEarlier() => (await repo.GetActivePreviousVersionsAsync(set.Id)).Count;
+
+        for (int v = 0; v < 5; v++)
+        {
+            File.WriteAllText(file, new string((char)('a' + v), 100 + v));
+            await Run(all);
+        }
+        Check(Earlier() == 4 && await LiveEarlier() == 4, $"set-up: a file with 4 earlier versions ({Earlier()})");
+
+        var targeted = await svc.ExecuteTargetedAsync(job(), target, [file], one, CancellationToken.None);
+        Check(targeted.ExpiredVersionsRemoved == 0 && Earlier() == 4, "a targeted run with nothing to copy leaves them to the next full one");
+
+        using (var cts = new CancellationTokenSource())
+        {
+            BackupCanceledException? cancelled = null;
+            try { await Run(one, new Inline(p => { if (p.StatusMessage == "Applying retention rules...") cts.Cancel(); }), cts.Token); }
+            catch (BackupCanceledException ex) { cancelled = ex; }
+            Check(cancelled is { CopyFinished: true } && Earlier() == 4, "stopped, it says that nothing was left to copy");
+        }
+
+        string away = target + "-away";
+        await MoveAsync(target, away);
+        var result = await Run(one);
+        Check(result.ExpiredVersionsRemoved == 0 && await LiveEarlier() == 4 && !Directory.Exists(target),
+            $"with the destination away, no version is taken for deleted ({await LiveEarlier()} of 4 still listed)");
+        await MoveAsync(away, target);
+
+        result = await Run(one);
+        Check(result is { Success: true, ExpiredVersionsRemoved: 3, DiscsWritten: 0, BytesWritten: 0 } && Earlier() == 1 && await LiveEarlier() == 1,
+            $"with it back, the 3 no longer kept go ({result.ExpiredVersionsRemoved} removed, {Earlier()} left)");
+        Check(File.Exists(Path.Combine(target, file[..1], file[3..])), "and the current copy stays");
+
+        // Nothing expired: a folder that is not there is not missed.
+        await MoveAsync(target, away);
+        bool looked = false;
+        result = await Run(one, new Inline(p => looked |= p.StatusMessage == "Removing expired versions"));
+        Check(result is { Success: true, ExpiredVersionsRemoved: 0 } && !looked && !Directory.Exists(target),
+            "with none expired, the destination is not touched");
+        await MoveAsync(away, target);
+    }
+
+    /// <summary>Rename a folder, trying again while something else (a scanner) has a file in it open.</summary>
+    private static async Task MoveAsync(string from, string to)
+    {
+        for (int tries = 0; ; tries++)
+        {
+            try { Directory.Move(from, to); return; }
+            catch (IOException) when (tries < 50) { await Task.Delay(200); }
+        }
+    }
+
+    /// <summary>Reports on the run's own thread.</summary>
+    private sealed class Inline(Action<BackupProgress> onReport) : IProgress<BackupProgress>
+    {
+        public void Report(BackupProgress value) => onReport(value);
     }
 
     /// <summary>

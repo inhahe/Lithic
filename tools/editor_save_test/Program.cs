@@ -721,6 +721,32 @@ internal static class Program
               && !row.HasFollowUp,
             $"the link then looks for them (\"{_vm.StatusText}\")");
 
+        // Backup with nothing to copy: it removes what has expired all the same.
+        string changing = Path.Combine(_c, "changing.txt");
+        async Task<string> BackUpAsync()
+        {
+            row.LastResultText = "";
+            _vm.SetBackupCommand.Execute(row);
+            await WaitFor(() => !row.IsRunning && row.LastResultText.Length > 0, 60000);
+            return row.LastResultText;
+        }
+        for (int v = 0; v < 4; v++)
+        {
+            File.WriteAllText(changing, new string('c', 50 + v));
+            await BackUpAsync();
+        }
+        int Versions() => Directory.EnumerateFiles(dst, "changing.txt.v*", SearchOption.AllDirectories).Count();
+        int before = Versions();
+        string idle = await BackUpAsync();
+        bool none = Versions() == before && idle.StartsWith("No new or changed files", StringComparison.Ordinal);
+        var stricter = await DbSetAsync();
+        stricter.JobOptions!.TierSets.First(t => t.Name == "Default").Tiers = [new() { MaxAge = null, MaxVersions = 1 }];
+        await _observer.UpdateBackupSetAsync(stricter);
+        string pruned = await BackUpAsync();
+        Check(before == 3 && none && Versions() == 1
+              && pruned == idle + " Removed 2 earlier version(s) the retention settings no longer keep.",
+            $"a backup with nothing to copy removes expired versions, and says so (\"{pruned}\")");
+
         Directory.Delete(many, recursive: true);
     }
 

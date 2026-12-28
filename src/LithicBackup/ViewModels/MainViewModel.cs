@@ -3854,6 +3854,44 @@ public class MainViewModel : ViewModelBase
             : "Nothing to back up — all files are already current.";
 
     /// <summary>
+    /// The rest of a directory backup that has nothing to copy: like any full
+    /// backup it removes the earlier versions that have expired, and leaves the
+    /// outcome on the row. The row's Abort stops it.
+    /// </summary>
+    /// <param name="diff">The backup's plan, with no new or changed files in it.</param>
+    private async Task FinishWithNothingToCopyAsync(
+        BackupSetRowViewModel row, BackupJob job, BackupDiff diff, CancellationToken ct)
+    {
+        bool over = false;
+        var progress = new Progress<BackupProgress>(p =>
+        {
+            // Over: this one was still queued when it ended.
+            if (over || p.StatusMessage is not { } phase)
+                return;
+            row.RunningStatusText = StatusText = p.PhaseFilesTotal > 0
+                ? $"{phase} ({p.PhaseFilesDone:N0} of {p.PhaseFilesTotal:N0}): {p.CurrentFile}"
+                : phase;
+        });
+        BackupResult result;
+        try
+        {
+            result = await Task.Run(() => _directoryBackupService.ExecuteAsync(
+                job, job.TargetDirectory!, VersionRetentionService.FlatTiersOf(job.RetentionTiers), progress, ct,
+                precomputedDiff: diff));
+        }
+        finally
+        {
+            over = true;
+        }
+        string message = BuildNothingToBackUpMessage(diff.DeletedFiles.Count);
+        ShowNoOpCompletion(row, ExpiredNote(result) is { Length: > 0 } note ? $"{message} {note}" : message);
+    }
+
+    /// <summary>What a finished run says of the expired versions it removed; empty when there were none.</summary>
+    private static string ExpiredNote(BackupResult result) => result.ExpiredVersionsRemoved == 0 ? ""
+        : $"Removed {result.ExpiredVersionsRemoved:N0} earlier version(s) the retention settings no longer keep.";
+
+    /// <summary>
     /// Record the outcome of a run that did nothing (no new/changed files, or a
     /// missing source). Rather than presenting a dismissible completion panel,
     /// the message is stored on the row's persistent result line (shown beneath
@@ -4285,8 +4323,7 @@ public class MainViewModel : ViewModelBase
                     // A full check that found everything backed up: the user has
                     // run a backup, as far as a hold on automated ones goes.
                     await AfterManualFullBackupAsync(row, nothingToBackUp: true);
-                    ShowNoOpCompletion(row,
-                        BuildNothingToBackUpMessage(diff.DeletedFiles.Count));
+                    await FinishWithNothingToCopyAsync(row, job, diff, scanToken);
                     return;
                 }
 
@@ -4338,8 +4375,7 @@ public class MainViewModel : ViewModelBase
                     int selectedFiles = diff.NewFiles.Count + diff.ChangedFiles.Count;
                     if (selectedFiles == 0)
                     {
-                        ShowNoOpCompletion(row,
-                            BuildNothingToBackUpMessage(diff.DeletedFiles.Count));
+                        await FinishWithNothingToCopyAsync(row, job, diff, scanToken);
                         return;
                     }
 
@@ -5154,7 +5190,7 @@ public class MainViewModel : ViewModelBase
             var result = await Task.Run(() => _directoryBackupService.ExecuteAsync(
                 plan.Job,
                 plan.Job.TargetDirectory!,
-                plan.Job.RetentionTiers.Count > 0 ? plan.Job.RetentionTiers : VersionRetentionService.DefaultTiers,
+                VersionRetentionService.FlatTiersOf(plan.Job.RetentionTiers),
                 progress,
                 cts.Token,
                 progressVm.PauseEvent,
@@ -5166,6 +5202,8 @@ public class MainViewModel : ViewModelBase
             await AfterManualFullBackupAsync(row, nothingToBackUp: false);
 
             string detail = $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result);
+            if (ExpiredNote(result) is { Length: > 0 } note)
+                detail += "\n" + note;
 
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Directory backup completed." : "Directory backup completed with errors.";

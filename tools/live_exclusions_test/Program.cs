@@ -761,7 +761,6 @@ async Task RetentionCaseAsync()
         Check(result.Success && failing.Armed && Earlier(rig) == 7,
             $"settings that cannot be read when it would prune: nothing is removed ({Earlier(rig)} of 7 left)");
         failing.Armed = false;
-        rig.File("later.txt");   // a run with nothing to copy prunes nothing
         await rig.RunAsync();
         Check(Earlier(rig) == 2, $"until they can ({Earlier(rig)} left)");
     }
@@ -812,7 +811,6 @@ async Task RetentionCaseAsync()
         Check(saved && before == 6 && left is > 2 and < 6, $"stopped after the first few of a pass ({before} earlier versions, {left} left)");
         Check(references > 0 && orphans == 0, $"each reference left has the copy it resolves to ({references} left, {orphans} without)");
         await SaveTiers(rig, 1);
-        rig.File("later.txt");
         await rig.RunAsync(job: Deduplicated);
         (references, orphans) = await ReferencesAsync(rig);
         Check(Earlier(rig) == 2 && references > 0 && orphans == 0,
@@ -827,7 +825,6 @@ async Task RetentionCaseAsync()
         var (references, orphans) = await ReferencesAsync(rig);
         Check(File.Exists(held) && orphans == 0 && Earlier(rig) == 3 + 1,
             $"a reference that cannot be deleted keeps its copy ({Earlier(rig)} earlier versions left, {orphans} of {references} references without)");
-        rig.File("later.txt");
         await rig.RunAsync(job: Deduplicated);
         Check(Earlier(rig) == 2, $"and both go at the next ({Earlier(rig)} left)");
     }

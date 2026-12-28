@@ -28,6 +28,10 @@ public class VersionRetentionService
         new() { MaxAge = null, MaxVersions = 1 },                          // Keep 1 version for older
     ];
 
+    /// <summary>The flat tiers a set without tier sets goes by: <paramref name="own"/>, or the defaults when it has none.</summary>
+    public static IReadOnlyList<VersionRetentionTier> FlatTiersOf(IReadOnlyList<VersionRetentionTier> own)
+        => own.Count > 0 ? own : DefaultTiers;
+
     /// <summary>
     /// The earlier versions the backup engine's retention pass retires, under
     /// per-file tiers. A file whose tiers are empty is left alone here: this pass

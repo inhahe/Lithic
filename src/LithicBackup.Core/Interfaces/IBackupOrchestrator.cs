@@ -255,6 +255,9 @@ public class BackupResult
     /// (<see cref="Models.BackupJob.FollowSavedExclusions"/>). They are no failures.
     /// </summary>
     public int FilesExcludedSincePlanned { get; init; }
+
+    /// <summary>Earlier versions deleted from the destination because the set's retention settings no longer keep them.</summary>
+    public int ExpiredVersionsRemoved { get; init; }
 }
 
 /// <summary>

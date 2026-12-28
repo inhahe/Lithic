@@ -1,20 +1,22 @@
 # LithicBackup — Known Issues & Tech Debt
 
-## OPEN (needs a decision): a full backup with nothing to copy removes no expired versions (noticed 2026-12-28)
+## FIXED: a full backup with nothing to copy removed no expired versions (noticed and fixed 2026-12-28)
 
-The retention pass is the last step of `DirectoryBackupService.ExecuteCoreAsync`,
-which returns before it when there is nothing to copy; the app and the Worker do
-not even call it then ("Nothing to back up"). So versions that expire by age, or
-that a stricter setting no longer keeps and the user declined to remove, stay
-until a full backup next copies something. A set in use hardly notices; one whose
-files have stopped changing keeps them for good, until Cleanup's Excess Versions.
-To see it: back a file up five times, keep 1 version, run a backup with nothing
-changed.
+The retention pass was the last step of a run that returned before it when there
+was nothing to copy, and the app and the Worker did not even call it then
+("Nothing to back up"). So versions that expired by age, or that a stricter
+setting no longer kept and the user declined to remove, stayed until a full
+backup next copied something: in a set whose files had stopped changing, for
+good, unless Cleanup's Excess Versions was run.
 
-Pruning there too would read every record of the set after each idle full scan
-(about 10 s on the largest set, 2.35M records) and wake a destination the run
-otherwise leaves alone. If wanted: at most once a day, by a time kept with the
-set, from both the app's and the Worker's nothing-to-back-up path.
+Every full backup runs the pass now (design.md, "Every full backup runs the
+retention pass"). `excess_versions_test` 30, `worker_idle_test` C22 and
+`editor_save_test` 32.
+
+**With it, a hazard the pass already had:** it took a version's file not being
+there for its deletion. With the drive unplugged after the copy, it retired the
+records of versions still on it, which then took up space nothing listed but a
+scan of the destination. It now asks that the backup folder is there too.
 
 ## FIXED: a backup pruned earlier versions by the retention settings it began with, not the saved ones (seen and fixed 2026-12-28)
 

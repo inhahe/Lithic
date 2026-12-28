@@ -133,7 +133,8 @@ public class DirectoryBackupService
 
     /// <summary>
     /// Execute a directory backup: copy files with versioned history,
-    /// update catalog, and apply retention.
+    /// update catalog, and apply retention. A full backup applies retention with
+    /// nothing to copy too: versions expire by age whether or not files change.
     /// When <paramref name="precomputedDiff"/> is supplied the scan/diff
     /// steps are skipped (they were already done during planning).
     /// </summary>
@@ -273,12 +274,15 @@ public class DirectoryBackupService
 
         if (filesToBackup.Count == 0)
         {
+            run.CopyFinished = true;
             return new BackupResult
             {
                 Success = true,
-                DiscsWritten = 0,
-                BytesWritten = 0,
-                FailedFiles = [],
+                ExpiredVersionsRemoved = job.BackupSetId is { } existingSet && !scopeRetentionToBackedUpFiles
+                    ? await RemoveExpiredVersionsAsync(
+                        existingSet, targetDirectory, retentionTiers, exclusions, pathsWithHistory: null,
+                        bytesCopied: default, progress, pauseEvent, onIndexing, ct)
+                    : 0,
             };
         }
 
@@ -665,15 +669,8 @@ public class DirectoryBackupService
         int batchCount = 0;
         var commitTimer = System.Diagnostics.Stopwatch.StartNew();
 
-        // Taking the set's write lock can mean waiting for the Worker's continuous
-        // backup of the same set to reach its next commit. Say so, or the panel
-        // keeps showing whatever came before for as long as the Worker holds the
-        // lock, which reads as hung.
-        void ReportWaitingForLock() => progress?.Report(new BackupProgress
-        {
-            StatusMessage = WaitingForOtherWriterMessage,
-        });
-        var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, ReportWaitingForLock);
+        var reportWaitingForLock = WaitingForLockReport(progress);
+        var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, reportWaitingForLock);
 
         try
         {
@@ -708,7 +705,7 @@ public class DirectoryBackupService
         // Take the lock back. What was learned under the last one may be stale.
         async Task ReacquireLockAsync()
         {
-            tx = await _catalog.BeginTransactionAsync(backupSetId, ct, ReportWaitingForLock);
+            tx = await _catalog.BeginTransactionAsync(backupSetId, ct, reportWaitingForLock);
             batchCount = 0;
             commitTimer.Restart();
             contentPathCache.Clear();
@@ -2117,7 +2114,64 @@ public class DirectoryBackupService
             }
         }
 
-        // 8. Apply retention: physically delete old version files.
+        // 8. Remove the earlier versions that have expired.
+        int expiredRemoved = await RemoveExpiredVersionsAsync(
+            backupSetId, targetDirectory, retentionTiers, exclusions, pathsWithHistory,
+            bytesCopied: (bytesProcessed, totalBytes), progress, pauseEvent, onIndexing, ct);
+
+        return new BackupResult
+        {
+            Success = failedFiles.Count == 0,
+            DiscsWritten = 1,
+            BytesWritten = bytesWritten,
+            FailedFiles = failedFiles,
+            FilesExcludedSincePlanned = excludedSincePlanned,
+            ExpiredVersionsRemoved = expiredRemoved,
+        };
+    }
+
+    /// <summary>
+    /// Says that a run waits for the set's write lock, which can mean waiting for
+    /// the Worker's continuous backup of the same set to reach its next commit.
+    /// Unsaid, the panel keeps showing whatever came before for as long as the
+    /// Worker holds the lock, which reads as hung.
+    /// </summary>
+    private static Action WaitingForLockReport(IProgress<BackupProgress>? progress)
+        => () => progress?.Report(new BackupProgress { StatusMessage = WaitingForOtherWriterMessage });
+
+    /// <summary>
+    /// Whether a stored file is gone from the backup folder. Not when the folder
+    /// is gone itself: a drive that was unplugged has the file still.
+    /// </summary>
+    private static bool IsGoneFrom(string targetDirectory, string storedPath)
+        => !File.Exists(storedPath) && Directory.Exists(targetDirectory);
+
+    /// <summary>
+    /// The retention pass: delete the earlier versions the set's settings no longer
+    /// keep, and retire their records. It reads only the catalog until it has found
+    /// one, so it wakes no destination for nothing. A failure ends it and is not
+    /// reported: whatever it left, the next full backup's pass finds again.
+    /// </summary>
+    /// <param name="retentionTiers">What a set without tier sets goes by (<see cref="LiveExclusions.Retention"/>).</param>
+    /// <param name="exclusions">The run's, for the retention settings as saved now.</param>
+    /// <param name="pathsWithHistory">The source paths to look at; null for the whole set.</param>
+    /// <param name="bytesCopied">What the run has copied and what it planned to, for the panel to go on showing.</param>
+    /// <returns>How many it removed.</returns>
+    private async Task<int> RemoveExpiredVersionsAsync(
+        int backupSetId,
+        string targetDirectory,
+        IReadOnlyList<VersionRetentionTier>? retentionTiers,
+        LiveExclusions exclusions,
+        List<string>? pathsWithHistory,
+        (long Done, long Total) bytesCopied,
+        IProgress<BackupProgress>? progress,
+        ManualResetEventSlim? pauseEvent,
+        Action? onIndexing,
+        CancellationToken ct)
+    {
+        var reportWaitingForLock = WaitingForLockReport(progress);
+        int removed = 0;
+
         // Use per-file tier resolution when the set has tier sets, otherwise fall
         // back to the single retentionTiers list. By the settings as saved now, not
         // as the run began: a version deleted by settings the user has since changed
@@ -2137,12 +2191,11 @@ public class DirectoryBackupService
                 // so only those paths can have newly exceeded their quota - and
                 // of those, only the ones it gave a second or later version
                 // (pathsWithHistory), since a first version leaves no previous
-                // one to prune. The whole-set alternative materialises every
-                // record in the set (2.35M rows / ~10.4 s of SQL on a real set
-                // database, plus the objects) after backing up, typically, one
-                // file — the largest single term in the Worker pegging a CPU
-                // core. Age-driven pruning of untouched paths still happens on
-                // the next full backup, which passes a null scope.
+                // one to prune. The whole-set alternative reads every earlier
+                // version in the set (65,000 on a real one: 0.5 s, or 3 s when
+                // they are not in memory) after backing up, typically, one file.
+                // Age-driven pruning of untouched paths still happens on the
+                // next full backup, which passes a null scope.
                 Func<string, IReadOnlyList<VersionRetentionTier>> tierSelector =
                     tierSetOf is not null
                         ? path => tierSetOf(path).Tiers
@@ -2155,8 +2208,8 @@ public class DirectoryBackupService
                     progress?.Report(new BackupProgress
                     {
                         StatusMessage = "Applying retention rules...",
-                        BytesWrittenTotal = bytesProcessed,
-                        BytesTotalAll = totalBytes,
+                        BytesWrittenTotal = bytesCopied.Done,
+                        BytesTotalAll = bytesCopied.Total,
                         OverallPercentage = 100,
                     });
                     toDelete = await _retention.ComputeRetentionAsync(backupSetId, tierSelector, null,
@@ -2165,8 +2218,8 @@ public class DirectoryBackupService
                             progress?.Report(new BackupProgress
                             {
                                 StatusMessage = IndexingEarlierVersionsMessage,
-                                BytesWrittenTotal = bytesProcessed,
-                                BytesTotalAll = totalBytes,
+                                BytesWrittenTotal = bytesCopied.Done,
+                                BytesTotalAll = bytesCopied.Total,
                                 OverallPercentage = 100,
                             });
                             onIndexing?.Invoke();
@@ -2243,7 +2296,7 @@ public class DirectoryBackupService
                     var batch = deletions.ToList();
                     deletions.Clear();
                     var gone = new List<long>(batch.Count);
-                    using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, ReportWaitingForLock);
+                    using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, reportWaitingForLock);
                     // Not cancellable from here, so a deletion made is recorded.
                     foreach (var (record, storedPath) in batch)
                     {
@@ -2266,7 +2319,7 @@ public class DirectoryBackupService
                         {
                             // leave file + record consistent; retry next run
                         }
-                        if (!File.Exists(storedPath))
+                        if (IsGoneFrom(targetDirectory, storedPath))
                         {
                             record.IsDeleted = true;
                             gone.Add(record.Id);
@@ -2279,6 +2332,7 @@ public class DirectoryBackupService
                     if (gone.Count > 0)
                         await _catalog.MarkFileRecordsDeletedByIdsAsync(backupSetId, gone, CancellationToken.None);
                     tx.Complete();
+                    removed += gone.Count;
                 }
 
                 async Task FinishPendingPromotionsAsync()
@@ -2290,7 +2344,7 @@ public class DirectoryBackupService
                     promotedBytes = 0;
                     var finished = (await FinishPromotionsAsync(
                         backupSetId, targetDirectory, [.. batch.Select(b => b.Promotion)], ownTransaction: true,
-                        ReportWaitingForLock, ct)).ToHashSet();
+                        reportWaitingForLock, ct)).ToHashSet();
                     foreach (var (promotion, waiting) in batch)
                     {
                         // Not finished: a reference needs these bytes, and they stay.
@@ -2402,15 +2456,7 @@ public class DirectoryBackupService
                 // stop, and the run must end as cancelled, not as completed.
             }
         }
-
-        return new BackupResult
-        {
-            Success = failedFiles.Count == 0,
-            DiscsWritten = 1,
-            BytesWritten = bytesWritten,
-            FailedFiles = failedFiles,
-            FilesExcludedSincePlanned = excludedSincePlanned,
-        };
+        return removed;
     }
 
     /// <summary>

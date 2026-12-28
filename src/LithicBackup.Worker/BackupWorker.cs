@@ -2189,9 +2189,7 @@ public sealed class BackupWorker : BackgroundService
 
             var job = BuildJob(set, opts, targetDir);
 
-            var retentionTiers = opts.RetentionTiers.Count > 0
-                ? opts.RetentionTiers
-                : VersionRetentionService.DefaultTiers;
+            var retentionTiers = VersionRetentionService.FlatTiersOf(opts.RetentionTiers);
 
             _logger.LogInformation(
                 "Continuous backup for \"{Name}\": {Count} changed file(s).", set.Name, paths.Count);
@@ -2741,25 +2739,18 @@ public sealed class BackupWorker : BackgroundService
             planned = diff;
 
             if (totalFiles == 0)
-            {
                 _logger.LogInformation("Nothing to back up for \"{Name}\".", set.Name);
-                state.LastRunUtc = DateTime.UtcNow;
-                state.ConsecutiveFailures = 0;
-                MarkFullScanCompleted(state);
-                return ReconcileOutcome.RanClean;
-            }
+            else
+                _logger.LogInformation(
+                    "Plan for \"{Name}\": {Files} files, {Bytes} bytes ({New} new, {Changed} changed, {Deleted} deleted).",
+                    set.Name, totalFiles, totalBytes,
+                    diff.NewFiles.Count, diff.ChangedFiles.Count, diff.DeletedFiles.Count);
 
-            _logger.LogInformation(
-                "Plan for \"{Name}\": {Files} files, {Bytes} bytes ({New} new, {Changed} changed, {Deleted} deleted).",
-                set.Name, totalFiles, totalBytes,
-                diff.NewFiles.Count, diff.ChangedFiles.Count, diff.DeletedFiles.Count);
-
-            var retentionTiers = opts.RetentionTiers.Count > 0
-                ? opts.RetentionTiers
-                : VersionRetentionService.DefaultTiers;
+            var retentionTiers = VersionRetentionService.FlatTiersOf(opts.RetentionTiers);
 
             // Hand over the plan's diff: without it ExecuteAsync scans the whole
-            // tree and diffs it against the catalog all over again.
+            // tree and diffs it against the catalog all over again. With nothing to
+            // back up as well: the run then only removes the versions that expired.
             var result = await _directoryBackup.ExecuteAsync(
                 job, targetDir, retentionTiers, run.Board, runCt,
                 precomputedDiff: diff,
@@ -2773,12 +2764,17 @@ public sealed class BackupWorker : BackgroundService
             state.LastRunUtc = DateTime.UtcNow;
             RecordFullRunHeldRetries(state, diff, result.FailedFiles, startedUtc);
             LogExcludedSincePlanned(set, result);
+            if (result.ExpiredVersionsRemoved > 0)
+                _logger.LogInformation(
+                    "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep were removed.",
+                    set.Name, result.ExpiredVersionsRemoved);
 
             if (result.Success)
             {
-                _logger.LogInformation(
-                    "Backup completed for \"{Name}\": {Bytes} bytes written.",
-                    set.Name, result.BytesWritten);
+                if (totalFiles > 0)
+                    _logger.LogInformation(
+                        "Backup completed for \"{Name}\": {Bytes} bytes written.",
+                        set.Name, result.BytesWritten);
             }
             else
             {

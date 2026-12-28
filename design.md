@@ -1379,9 +1379,8 @@ is when it counts: the editor and Largest Files write nothing before their Save.
   (`LiveExclusions.Retention`), since a version pruned by settings the user has
   changed to keep it cannot be brought back. The pass looks once more before it
   decides (`RefreshAsync`), and does nothing if that fails; and it stops, before
-  the next deletion, when the tier sets change. The next full backup that has
-  something to copy does the rest (one that has not ends before the pass).
-  Whatever else a run does that cannot be undone asks the same way.
+  the next deletion, when the tier sets change. The next full backup does the
+  rest. Whatever else a run does that cannot be undone asks the same way.
   **A pass that can stop anywhere removes references before plain copies**: its
   last-plain-copy guard takes an expired `.fileref` for gone, so a copy removed
   before a reference that then stays would leave it nothing to resolve to.
@@ -1899,6 +1898,17 @@ review (an empty Default's versions too; an excluded file's never). The backup's
 retention pass, Cleanup's Excess Versions and the editor's offer all go through
 them. There were two hand copies of the walk; Cleanup's said it "replicates"
 the engine's, which is how copies drift.
+
+**Every full backup runs the retention pass, one with nothing to copy too**
+(`DirectoryBackupService.RemoveExpiredVersionsAsync`): versions expire by age, and
+by a setting made stricter, whether or not files change. So the app and the Worker
+call the engine with an empty plan as well. (A targeted run looks only at the
+paths it wrote.) The pass reads the earlier versions through their index: 65,000 on
+a real set take 0.5 s, or 3 s when not in memory, after a source scan of minutes.
+It does not touch the destination unless one has expired. A run with nothing to
+copy has not touched it before then either, and the drive may have been unplugged
+since the scan began, so a file counts as deleted only while the backup folder
+itself is there (`IsGoneFrom`).
 
 **Earlier versions have an index of their own.** `IX_Files_ActivePrevious` is a
 partial index on live rows whose `DiscPath` contains `_prev` (a superset of

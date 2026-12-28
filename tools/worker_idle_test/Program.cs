@@ -38,6 +38,7 @@
 //          change already queued in it.
 //      C20 a set switched off while another set's backup holds the pass is not
 //          backed up when its turn comes.
+//      C22 a full backup that finds nothing to back up removes expired versions.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
 //      a change starting the tries over, a run ending them, a full
 //      destination ending none, a run that throws putting them off.
@@ -1264,6 +1265,43 @@ async Task PartC()
         await Task.Delay(TimeSpan.FromSeconds(8));
         Check(queued && keptCame && FindFile(dst, "queued-dropped.txt") is null,
             $"C21 and a change queued in it before it was unticked is not backed up (queued {queued}, the other's came {keptCame})");
+        await rig.DisposeAsync();
+    }
+
+    // C22 -------------------------------------------------------------------
+    // Versions expire whether or not files change, so a full backup with nothing
+    // to back up removes them too.
+    {
+        string dir = Path.Combine(root, "c22");
+        string src = Path.Combine(dir, "src"), dst = Path.Combine(dir, "dst");
+        Directory.CreateDirectory(src);
+        Directory.CreateDirectory(dst);
+        static VersionTierSet Keep(int? versions) => new() { Name = "Default", Tiers = [ new VersionRetentionTier { MaxVersions = versions } ] };
+        var rig = await Rig.CreateAsync(Path.Combine(dir, "catalog.db"), stampedSetIds, set =>
+        {
+            set.SourceSelections = [ new SourceSelection { Path = src, IsDirectory = true, IsSelected = true } ];
+            set.SourceRoots = [src];
+            set.JobOptions!.TargetDirectory = dst;
+            set.JobOptions.TierSets = [ Keep(1) ];
+        });
+        var service = new DirectoryBackupService(rig.Repo, new FileScanner(rig.Repo), new VersionRetentionService(rig.Repo));
+        for (int v = 0; v < 4; v++)
+        {
+            File.WriteAllText(Path.Combine(src, "f.txt"), new string('v', 100 + v));
+            await service.ExecuteAsync(new BackupJob
+            {
+                BackupSetId = rig.SetId, TargetDirectory = dst, TierSets = [ Keep(null) ],
+                Sources = [ new SourceSelection { Path = src, IsDirectory = true, IsSelected = true } ],
+            }, dst, null, null, CancellationToken.None);
+        }
+        int Earlier() => Directory.EnumerateFiles(dst, "f.txt.v*", SearchOption.AllDirectories).Count();
+        int before = Earlier();
+        rig.Destination.Connected = true;
+        await rig.Worker.StartAsync(CancellationToken.None);
+        bool idle = await WaitUntil(() => rig.Log.Count("Nothing to back up for") > 0, TimeSpan.FromSeconds(60));
+        bool removed = await WaitUntil(() => rig.Log.Count("2 earlier version(s) its retention settings no longer keep were removed") > 0, TimeSpan.FromSeconds(20));
+        Check(before == 3 && idle && removed && Earlier() == 1 && rig.Log.Count("Backup completed for") == 0,
+            $"C22 a full backup with nothing to back up removes the versions that expired ({before} earlier, then {Earlier()}; idle {idle}, said {removed})");
         await rig.DisposeAsync();
     }
 
