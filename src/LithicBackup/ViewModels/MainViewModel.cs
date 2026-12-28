@@ -1763,13 +1763,10 @@ public class MainViewModel : ViewModelBase
         // opened, there is nothing to reconcile — no folders were dropped or
         // added - a save that changed only settings. Skip all the catalog work
         // below in that case.
-        // The comparison uses the same JSON serialization the catalog persists
-        // with, so it is conservative: any real change produces different JSON
-        // and still runs the reconcile below.
-        if (SelectionsEquivalent(originalSelections, newSelections))
+        if (SourceSelection.SameChoices(originalSelections, newSelections))
             return;
 
-        // Second fast path: the serialized trees differ, but ONLY because of
+        // Second fast path: the trees differ, but ONLY because of
         // display-only state — the user expanded/collapsed folders while browsing,
         // which ToModel persists as IsExpanded so the tree reopens the same way.
         // Expansion can neither add nor remove a covered file, and every real
@@ -1879,29 +1876,6 @@ public class MainViewModel : ViewModelBase
             StatusText =
                 $"No coverage changes to reconcile for \"{backupSet.Name}\" — "
                 + "nothing was added or dropped.";
-    }
-
-    /// <summary>
-    /// Conservative structural equality for two source-selection trees, used to
-    /// decide whether a dialog edit actually changed the selection. Compares the
-    /// same JSON form the catalog persists with (<see cref="SqliteCatalogRepository"/>
-    /// serializes <c>SourceSelections</c> with a plain <c>JsonSerializer.Serialize</c>),
-    /// so identical trees compare equal and any real change compares unequal.
-    /// </summary>
-    private static bool SelectionsEquivalent(
-        IReadOnlyList<Core.Models.SourceSelection> a,
-        IReadOnlyList<Core.Models.SourceSelection> b)
-    {
-        try
-        {
-            return JsonSerializer.Serialize(a) == JsonSerializer.Serialize(b);
-        }
-        catch
-        {
-            // If serialization ever fails, fall back to running the reconcile
-            // (correctness over the optimisation).
-            return false;
-        }
     }
 
     /// <summary>
@@ -2313,8 +2287,10 @@ public class MainViewModel : ViewModelBase
             // set's write lock, and Remove would be refused after the review.
             if (RowFor(set.Id) is { IsWorking: true } busyRow)
             {
-                StatusText = $"Saved \"{set.Name}\". It is {busyRow.BusyActivity ?? "backing up"} right now, so the "
-                             + "earlier versions its new retention settings no longer keep are left for Cleanup.";
+                busyRow.FollowUp = new EditFollowUp(set.SourceSelections ?? [], [], retentionBefore)
+                    .Since(busyRow.FollowUp);
+                StatusText = $"\"{set.Name}\" is {busyRow.BusyActivity ?? "backing up"}. Its row then offers to "
+                             + "remove the earlier versions its new retention settings no longer keep.";
                 return;
             }
 
@@ -5115,7 +5091,7 @@ public class MainViewModel : ViewModelBase
             if (result.Success && result.FailedFiles.Count == 0
                 && await OfferConsolidationAsync(row.Model, plan.Job, progressVm, cts.Token) is { } consolidation)
             {
-                await ConsolidateAsync(row.Model, consolidation, progressVm, $"Backup: {detail}\n\nConsolidation: ");
+                await ConsolidateAsync(row, consolidation, progressVm, $"Backup: {detail}\n\nConsolidation: ");
                 return;
             }
 
@@ -5528,11 +5504,13 @@ public class MainViewModel : ViewModelBase
 
         var progressVm = new BurnProgressViewModel { IsDirectoryMode = false };
         row.Progress = progressVm;
+        row.BusyActivity = ConsolidatingActivity;
         row.IsRunning = true;
         void Abandon()
         {
             row.Progress = null;
             row.IsRunning = false;
+            row.BusyActivity = null;
         }
 
         var cts = progressVm.StartBurn();
@@ -5581,7 +5559,7 @@ public class MainViewModel : ViewModelBase
             Abandon();
             _ = LoadBackupSetsAsync();
         };
-        await ConsolidateAsync(set, plan, progressVm);
+        await ConsolidateAsync(row, plan, progressVm);
     }
 
     /// <summary>What a consolidation would do, for the question that asks for it.</summary>
@@ -5612,8 +5590,10 @@ public class MainViewModel : ViewModelBase
     /// said nowhere else.
     /// </summary>
     private async Task ConsolidateAsync(
-        BackupSet set, ConsolidationPlan plan, BurnProgressViewModel progressVm, string before = "")
+        BackupSetRowViewModel row, ConsolidationPlan plan, BurnProgressViewModel progressVm, string before = "")
     {
+        var set = row.Model;
+        row.BusyActivity = ConsolidatingActivity;
         var cts = progressVm.StartBurn();
         await Task.Yield();
         CrashLogger.Log(null,
@@ -5690,7 +5670,18 @@ public class MainViewModel : ViewModelBase
             StatusText = $"Consolidation failed: {ex.Message}";
             CrashLogger.Log(null, $"GUI: consolidating \"{set.Name}\" failed: {ex.Message}");
         }
+        finally
+        {
+            // Not until its panel is dismissed: the set is free now.
+            row.BusyActivity = null;
+        }
     }
+
+    /// <summary>
+    /// <see cref="BackupSetRowViewModel.BusyActivity"/> of a consolidation: it
+    /// re-burns what is recorded, whatever the set is edited to meanwhile.
+    /// </summary>
+    private const string ConsolidatingActivity = "consolidating its discs";
 
     // -------------------------------------------------------------------
     // Flow 6c: Test Disc (integrity-test one optical disc + re-burn repairs)

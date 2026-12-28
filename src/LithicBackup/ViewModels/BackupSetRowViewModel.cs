@@ -69,14 +69,7 @@ public class BackupSetRowViewModel : ViewModelBase
     public bool IsRunning
     {
         get => _isRunning;
-        set
-        {
-            if (SetProperty(ref _isRunning, value))
-            {
-                OnPropertyChanged(nameof(CanModify));
-                CommandManager.InvalidateRequerySuggested();
-            }
-        }
+        set { if (SetProperty(ref _isRunning, value)) CommandManager.InvalidateRequerySuggested(); }
     }
 
     /// <summary>
@@ -85,7 +78,7 @@ public class BackupSetRowViewModel : ViewModelBase
     /// Not while other work holds it (<see cref="BusyActivity"/>), which goes by the
     /// set as it began.
     /// </summary>
-    public bool CanModify => !IsRunning || BusyActivity is null;
+    public bool CanModify => BusyActivity is null;
 
     /// <summary>
     /// Work is under way on the set: <see cref="IsRunning"/>, unless all that is
@@ -99,7 +92,7 @@ public class BackupSetRowViewModel : ViewModelBase
     private string? _busyActivity;
     /// <summary>
     /// What is holding this row in <see cref="IsRunning"/> when it is not a backup:
-    /// "seeding", "clearing its history". Null during a backup and when idle.
+    /// "seeding", "consolidating its discs". Null during a backup and when idle.
     /// Work that writes the set's catalog takes the row as a backup does, so the
     /// set's Backup, Restore and Delete actions are unavailable until it finishes,
     /// and Modify too - a backup started mid-seed copied every file the seed

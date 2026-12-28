@@ -915,6 +915,14 @@ internal static class Program
             Check(await WaitFor(() => row.HasFollowUp && _vm.StatusText.Contains("Its row then offers", StringComparison.Ordinal), 10000),
                 $"a set that is working is not scanned; the offer waits on its row (\"{_vm.StatusText}\")");
             Check(!await WaitFor(() => OpenReview() is not null, 2000), "and nothing opens");
+
+            // The same when the work began after the editor closed: the backup of
+            // the folders the edit added, which its offers start.
+            row.FollowUp = null;
+            await (Task)typeof(MainViewModel).GetMethod("OfferToRemoveVersionsNoLongerKeptAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(_vm, [await DbSetAsync(), "other settings"])!;
+            Check(row.FollowUp is { ChangedPaths.Count: 0, RetentionBefore: "other settings" } && OpenReview() is null,
+                $"nor when the work began after the save: that offer waits too (\"{_vm.StatusText}\")");
         }
         finally
         {

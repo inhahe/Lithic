@@ -264,19 +264,35 @@ public class SourceSelection
 
     /// <summary>
     /// Whether two selections are the same choices: the same entries, ticked the
-    /// same way. How the editor last showed them (<see cref="IsExpanded"/>) is none.
+    /// same way. In whatever order (the editor lists them as its tree does, the
+    /// Worker adds a folder it pins at the end), and however the editor last showed
+    /// them (<see cref="IsExpanded"/>).
     /// </summary>
     public static bool SameChoices(IReadOnlyList<SourceSelection> a, IReadOnlyList<SourceSelection> b)
     {
         if (a.Count != b.Count)
             return false;
+        Dictionary<string, SourceSelection>? ofB = null;   // by path, once the order differs
         for (int i = 0; i < a.Count; i++)
         {
-            if (!string.Equals(a[i].Path, b[i].Path, StringComparison.OrdinalIgnoreCase)
-                || a[i].IsDirectory != b[i].IsDirectory
-                || a[i].IsSelected != b[i].IsSelected
-                || a[i].AutoIncludeNewSubdirectories != b[i].AutoIncludeNewSubdirectories
-                || !SameChoices(a[i].Children, b[i].Children))
+            var other = b[i];
+            if (!string.Equals(a[i].Path, other.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                if (ofB is null)
+                {
+                    ofB = new(StringComparer.OrdinalIgnoreCase);
+                    // A path listed twice: one of the two would go uncompared.
+                    if (!b.All(n => ofB.TryAdd(n.Path, n))
+                        || a.DistinctBy(n => n.Path, StringComparer.OrdinalIgnoreCase).Count() != a.Count)
+                        return false;
+                }
+                if (!ofB.TryGetValue(a[i].Path, out other))
+                    return false;
+            }
+            if (a[i].IsDirectory != other.IsDirectory
+                || a[i].IsSelected != other.IsSelected
+                || a[i].AutoIncludeNewSubdirectories != other.AutoIncludeNewSubdirectories
+                || !SameChoices(a[i].Children, other.Children))
                 return false;
         }
         return true;

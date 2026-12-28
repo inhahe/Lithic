@@ -2796,7 +2796,7 @@ public class SourceSelectionNodeViewModel : ViewModelBase
         // _isAutoIncludeDerived).  Don't serialise it — the parent's auto-include
         // re-derives it on reload, and skipping it keeps the saved selection
         // identical to what it was before the checkbox began showing checked
-        // (no pinning, and MainViewModel's SelectionsEquivalent sees no change).
+        // (no pinning, and SourceSelection.SameChoices sees no change).
         // Any real edit clears the flag, so a genuinely curated subtree still
         // serialises.
         if (_isAutoIncludeDerived)
