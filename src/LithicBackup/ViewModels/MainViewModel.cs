@@ -157,7 +157,10 @@ public class MainViewModel : ViewModelBase
             o => o is BackupSetRowViewModel r && !r.IsRunning);
         SetModifyCommand = new RelayCommand(
             o => { if (o is BackupSetRowViewModel r) { SelectedBackupSet = r.Model; StartEditFlow(); } },
-            o => o is BackupSetRowViewModel r && !r.IsRunning);
+            o => o is BackupSetRowViewModel { CanModify: true });
+        SetUpdateAfterEditCommand = new RelayCommand(
+            o => { if (o is BackupSetRowViewModel r) _ = UpdateAfterEditAsync(r); },
+            o => o is BackupSetRowViewModel { HasFollowUp: true, IsWorking: false });
         SetRestoreCommand = new RelayCommand(
             o => { if (o is BackupSetRowViewModel r) { SelectedBackupSet = r.Model; StartRestoreFlow(); } },
             o => o is BackupSetRowViewModel r && !r.IsRunning);
@@ -304,6 +307,9 @@ public class MainViewModel : ViewModelBase
     public ICommand SetBackupCommand { get; }
     public ICommand SetReviewCommand { get; }
     public ICommand SetModifyCommand { get; }
+
+    /// <summary>Make the offers a row's <see cref="BackupSetRowViewModel.FollowUp"/> holds.</summary>
+    public ICommand SetUpdateAfterEditCommand { get; }
     public ICommand SetRestoreCommand { get; }
     public ICommand SetOrphanedDirsCommand { get; }
     public ICommand SetCoverageCommand { get; }
@@ -739,7 +745,7 @@ public class MainViewModel : ViewModelBase
                 // a matter of luck.
                 if (backupSet.JobOptions is { } options && string.IsNullOrEmpty(options.DestinationVolumeId))
                     _destinationResolver?.Resolve(options);
-                await CarryStoredHoldAsync(backupSet);
+                await CarryStoredStateAsync(backupSet);
                 await _catalog.UpdateBackupSetAsync(backupSet);
             });
             AfterSave();
@@ -750,13 +756,29 @@ public class MainViewModel : ViewModelBase
         // straight to the catalog), so a save writes back whatever the catalog
         // holds now. Writing the editor's copy instead re-paused a set whose hold
         // was released while the editor was open, and could release one that was
-        // set meanwhile.
-        async Task CarryStoredHoldAsync(BackupSet editorCopy)
+        // set meanwhile. Nor is when the set was last backed up, which a backup that
+        // ended while the editor was open has moved.
+        async Task CarryStoredStateAsync(BackupSet editorCopy)
         {
-            if (editorCopy.JobOptions is null)
-                return;
             var stored = await _catalog.GetBackupSetAsync(editorCopy.Id);
-            editorCopy.JobOptions.HoldAutomatedBackups = stored?.JobOptions?.HoldAutomatedBackups ?? false;
+            if (stored is not null)
+                editorCopy.LastBackupUtc = stored.LastBackupUtc;
+            if (editorCopy.JobOptions is not null)
+                editorCopy.JobOptions.HoldAutomatedBackups = stored?.JobOptions?.HoldAutomatedBackups ?? false;
+        }
+
+        // Before a save that moves the backup folder of a set being worked on: the
+        // refusal's text, or null. A backup goes on writing to the folder it began
+        // with, and the set's records would end up in two.
+        string? BackupFolderHeld()
+        {
+            if (RowFor(backupSet.Id) is not { IsWorking: true } busy
+                || busy.Model.JobOptions?.BackupRoot() is not { } inUse
+                || JobOptions.SamePath(inUse, EditorJobOptions(backupSet, sourceSelection).BackupRoot()))
+                return null;
+            return $"\"{busy.Name}\" is {busy.BusyActivity ?? "backing up"} right now, in\n    {inUse}\n\n"
+                   + "so its backup folder can't be changed yet. Save that change when it has finished. "
+                   + "With the folder as it was, your other changes can be saved now.";
         }
 
         // Before a save that moves the set's backup folder (its destination,
@@ -995,28 +1017,11 @@ public class MainViewModel : ViewModelBase
             // hold later edits that were then discarded.  Whether the reconcile
             // runs at all — and whether it prompts first — is governed inside
             // ReconcileDestinationAfterEditAsync by the ReconcileMode setting.
-            // Not while a seed or history clear is still writing the catalog: the
-            // purge it can offer marks records deleted under them, and a backup
-            // of added folders cannot run until they finish. Folders added are
-            // then picked up by the next backup, and copies of removed ones are
-            // left for Cleanup.
-            // Then, if the retention settings changed, offer to remove the
-            // earlier versions they no longer keep - after the sources, whose
-            // removal can take some of those versions with it.
             if (savedThisSession && savedState is not null)
-            {
-                if (RowFor(backupSet.Id)?.BusyActivity is { } busy)
-                    StatusText = $"Saved \"{savedState.Name}\". It is still {busy}, so folders you added "
-                                 + "will be backed up by its next backup, and backed-up copies of folders you "
-                                 + "removed, and any earlier versions its retention settings no longer keep, "
-                                 + "are left for Cleanup.";
-                else
-                {
-                    await ReconcileDestinationAfterEditAsync(
-                        savedState, originalSelections, sourceSelection.ChangedSelectionPaths);
-                    await OfferToRemoveVersionsNoLongerKeptAsync(savedState, retentionBefore);
-                }
-            }
+                await FollowUpOnEditAsync(savedState,
+                    new EditFollowUp(originalSelections, [.. sourceSelection.ChangedSelectionPaths], retentionBefore)
+                        .Since(RowFor(backupSet.Id)?.FollowUp),
+                    asked: false);
         };
 
         // Save button: persist everything, then close the editor — matching the
@@ -1027,6 +1032,12 @@ public class MainViewModel : ViewModelBase
         {
             try
             {
+                if (BackupFolderHeld() is { } held)
+                {
+                    MessageBox.Show(held, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    sourceSelection.SaveStatusText = "Not saved";
+                    return;
+                }
                 if (await BackupFolderInUseAsync() is { } inUse)
                 {
                     MessageBox.Show(inUse, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1112,6 +1123,12 @@ public class MainViewModel : ViewModelBase
 
                 try
                 {
+                    if (BackupFolderHeld() is { } held)
+                    {
+                        MessageBox.Show(held, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        sourceSelection.SeedResult = "Not saved, so nothing was imported.";
+                        return;
+                    }
                     if (await BackupFolderInUseAsync() is { } inUse)
                     {
                         MessageBox.Show(inUse, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1663,6 +1680,58 @@ public class MainViewModel : ViewModelBase
     // -------------------------------------------------------------------
 
     /// <summary>
+    /// Offer what a saved edit leaves to do on the set's backup
+    /// (<see cref="EditFollowUp"/>), or leave it on the set's row while something is
+    /// working on the set: the purge it can offer marks records deleted under that
+    /// work, and a backup of added folders cannot start until it ends.
+    /// </summary>
+    /// <param name="saved">The set as saved.</param>
+    /// <param name="asked">The user has just asked for it, so there is no need to ask whether to scan.</param>
+    private async Task FollowUpOnEditAsync(BackupSet saved, EditFollowUp edit, bool asked)
+    {
+        var row = RowFor(saved.Id);
+        if (row is { IsWorking: true })
+        {
+            bool sources = _settings.ReconcileMode != Core.Models.ReconcileAfterEditMode.Never
+                           && edit.ChangedPaths.Count > 0
+                           && !SourceSelection.SameChoices(edit.Before, saved.SourceSelections ?? []);
+            bool retention = saved.JobOptions?.BackupRoot() is not null
+                             && RetentionSignature(saved.JobOptions) != edit.RetentionBefore;
+            row.FollowUp = sources || retention ? edit : null;
+            StatusText = $"Saved \"{saved.Name}\". "
+                         + (row.BusyActivity is { } activity
+                             ? $"It is still {activity}; its progress is on its row in the list."
+                             : "Its backup goes on without what you excluded or unticked.")
+                         + (row.HasFollowUp ? " Its row then offers to update what is backed up." : "");
+            return;
+        }
+
+        if (row is not null)
+            row.FollowUp = null;
+        await ReconcileDestinationAfterEditAsync(saved, edit.Before, edit.ChangedPaths, asked);
+        // After the sources, whose removal can take some of those versions with it.
+        await OfferToRemoveVersionsNoLongerKeptAsync(saved, edit.RetentionBefore);
+    }
+
+    /// <summary>The row's "Update its backup now" link.</summary>
+    private async Task UpdateAfterEditAsync(BackupSetRowViewModel row)
+    {
+        if (row.FollowUp is not { } edit)
+            return;
+        try
+        {
+            // The set as it is now: it can have been saved again since.
+            await RefreshFromCatalogAsync(row.Model, "updating its backup");
+            await FollowUpOnEditAsync(CloneBackupSet(row.Model), edit, asked: true);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, $"GUI: updating the backup of \"{row.Name}\" after an edit");
+            StatusText = $"Could not update the backup of \"{row.Name}\": {ex.Message}";
+        }
+    }
+
+    /// <summary>
     /// After a backup set's sources are edited AND saved, diff the saved source
     /// selection against the pre-edit snapshot and offer two independent,
     /// orthogonal follow-ups:
@@ -1680,10 +1749,12 @@ public class MainViewModel : ViewModelBase
     /// preview enumerates those roots and keeps only files the new selection
     /// covers but the old one didn't.
     /// </summary>
+    /// <param name="asked">Scan without asking first, though the setting says to ask.</param>
     private async Task ReconcileDestinationAfterEditAsync(
         BackupSet backupSet,
         IReadOnlyList<Core.Models.SourceSelection> originalSelections,
-        IReadOnlyCollection<string> changedPaths)
+        IReadOnlyCollection<string> changedPaths,
+        bool asked)
     {
         var newSelections = backupSet.SourceSelections
             ?? new List<Core.Models.SourceSelection>();
@@ -1723,7 +1794,7 @@ public class MainViewModel : ViewModelBase
         {
             case Core.Models.ReconcileAfterEditMode.Never:
                 return;
-            case Core.Models.ReconcileAfterEditMode.Ask:
+            case Core.Models.ReconcileAfterEditMode.Ask when !asked:
                 var answer = MessageBox.Show(
                     $"You changed which folders \"{backupSet.Name}\" backs up.\n\n" +
                     "Scan the affected folders now to back up ones you added and " +

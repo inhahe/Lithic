@@ -486,6 +486,23 @@ How it holds:
   compares against `savedState`, the copy frozen at the last save, not against
   the live copy, which may also hold edits made after that save and then
   discarded.
+- **A set can be edited while it is being backed up**
+  (`BackupSetRowViewModel.CanModify`), since the backup follows what is saved
+  ("A rule or an untick counts from when it is saved"). Not while a seed, a history
+  clear or a removal holds it: those go by the set as it was when they began. Three
+  things make it safe:
+  - *The offers wait on the row.* They need the set to themselves, so while it is
+    busy they become its `FollowUp` (`EditFollowUp`), shown as a link once it is
+    free. They do not open when the backup happens to end: no background event may
+    put a dialog in front of the user. Another edit saved before the link is
+    clicked is taken in: one offer, from before the first edit to what is saved
+    now. It lives in memory; after a restart, the next full backup and Cleanup do
+    its work.
+  - *The backup folder is not moved from under a backup* (`BackupFolderHeld`): the
+    run writes on to the folder it began with, and the records would be in two.
+  - *A save writes back what is not the editor's to change* as the catalog has it
+    then (`CarryStoredStateAsync`): the automation hold, and when the set was last
+    backed up.
 
 The cost: folder expand/collapse state, stored in the selection as `IsExpanded`,
 is remembered only when a save happens. A no-change close used to persist it as

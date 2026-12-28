@@ -69,8 +69,23 @@ public class BackupSetRowViewModel : ViewModelBase
     public bool IsRunning
     {
         get => _isRunning;
-        set { if (SetProperty(ref _isRunning, value)) CommandManager.InvalidateRequerySuggested(); }
+        set
+        {
+            if (SetProperty(ref _isRunning, value))
+            {
+                OnPropertyChanged(nameof(CanModify));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
     }
+
+    /// <summary>
+    /// Whether the set can be edited: a backup of it goes on meanwhile, and leaves
+    /// out what a save excludes or unticks (<see cref="BackupJob.FollowSavedExclusions"/>).
+    /// Not while other work holds it (<see cref="BusyActivity"/>), which goes by the
+    /// set as it began.
+    /// </summary>
+    public bool CanModify => !IsRunning || BusyActivity is null;
 
     /// <summary>
     /// Work is under way on the set: <see cref="IsRunning"/>, unless all that is
@@ -85,17 +100,46 @@ public class BackupSetRowViewModel : ViewModelBase
     /// <summary>
     /// What is holding this row in <see cref="IsRunning"/> when it is not a backup:
     /// "seeding", "clearing its history". Null during a backup and when idle.
-    /// Work that writes the set's catalog takes the row exactly as a backup does,
-    /// so the set's Backup, Modify, Restore and Delete actions are unavailable
-    /// until it finishes - a backup started mid-seed copied every file the seed
+    /// Work that writes the set's catalog takes the row as a backup does, so the
+    /// set's Backup, Restore and Delete actions are unavailable until it finishes,
+    /// and Modify too - a backup started mid-seed copied every file the seed
     /// had not reached yet - and it carries on, visible here, after the editor
     /// that started it is closed.
     /// </summary>
     public string? BusyActivity
     {
         get => _busyActivity;
-        set => SetProperty(ref _busyActivity, value);
+        set
+        {
+            if (SetProperty(ref _busyActivity, value))
+            {
+                OnPropertyChanged(nameof(CanModify));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
     }
+
+    private EditFollowUp? _followUp;
+    /// <summary>
+    /// What edits saved while the set was busy leave to be offered on its backup,
+    /// shown as a link on the row once it is not; null when there is nothing. It
+    /// waits there, rather than open prompts when a backup happens to end.
+    /// </summary>
+    internal EditFollowUp? FollowUp
+    {
+        get => _followUp;
+        set
+        {
+            if (SetProperty(ref _followUp, value))
+            {
+                OnPropertyChanged(nameof(HasFollowUp));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+    }
+
+    /// <summary>True while <see cref="FollowUp"/> has something to offer.</summary>
+    public bool HasFollowUp => _followUp is not null;
 
     private string _backgroundWorkText = "";
     /// <summary>

@@ -264,6 +264,22 @@
                                                             </Hyperlink>
                                                         </TextBlock>
 
+                                                        <!-- Edits saved while a backup or other work held the set: what they
+                                                             leave to do on its backup, offered here once it is free. -->
+                                                        <TextBlock FontSize="11"
+                                                                   Margin="0,2,0,0"
+                                                                   TextWrapping="Wrap"
+                                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                                   Visibility="{Binding HasFollowUp, Converter={StaticResource BoolToVis}}">
+                                                            <Run Text="You changed this set while it was busy." />
+                                                            <Hyperlink Command="{Binding DataContext.SetUpdateAfterEditCommand,
+                                                                                 RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                       CommandParameter="{Binding}"
+                                                                       ToolTip="Back up the folders you added, and remove the copies of folders you dropped and the earlier versions its settings no longer keep. You see what each would do first.">
+                                                                <Run Text="Update its backup now" />
+                                                            </Hyperlink>
+                                                        </TextBlock>
+
                                                         <!-- Automated backups held until the user runs one (an imported,
                                                              cleared or seeded set). Released by the next backup run from
                                                              here, or by Resume. -->
@@ -572,6 +588,17 @@
                                                                 Margin="0,0,12,0"
                                                                 Visibility="{Binding Progress.IsComplete, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}">
                                                             <TextBlock><Run Text="&#x2713;" FontSize="10" /> Dismiss</TextBlock>
+                                                        </Button>
+                                                        <!-- Modify (during a backup, not while other work holds the set) -->
+                                                        <Button Style="{StaticResource LinkButton}"
+                                                                Command="{Binding DataContext.SetModifyCommand,
+                                                                          RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                CommandParameter="{Binding}"
+                                                                Focusable="False"
+                                                                Margin="0,0,12,0"
+                                                                ToolTip="What you exclude or untick is left out of the backup that is running, from when you save."
+                                                                Visibility="{Binding CanModify, Converter={StaticResource BoolToVis}}">
+                                                            <TextBlock><Run Text="&#x270E;" FontSize="10" /> Modify</TextBlock>
                                                         </Button>
                                                     </WrapPanel>
                                                 </StackPanel>

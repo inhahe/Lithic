@@ -263,6 +263,7 @@ internal static class Program
         await SeedHoldsTheRowAsync(dbPath);
         NoTierWarning();
         await ReconcileAfterEditAsync();
+        await EditDuringABackupAsync();
         await VerifyStartsAsync();
         await RetentionChangeOffersRemovalAsync();
         await RecordsElsewhereRefusedAsync();
@@ -532,6 +533,159 @@ internal static class Program
     }
 
     /// <summary>
+    /// 32: the set can be edited while the app backs it up. The backup leaves out
+    /// what the save unticks; what the edit leaves to do on the backup waits on
+    /// the row and opens nothing by itself; the backup folder cannot be moved from
+    /// under the backup; and a save puts back no older last-backup time.
+    /// </summary>
+    static async Task EditDuringABackupAsync()
+    {
+        Console.WriteLine();
+        Console.WriteLine("=== 32. a set can be edited while the app backs it up ===");
+
+        // a and b ticked, b with plenty in it, so that the backup can be paused
+        // part-way through.
+        string dst = Path.Combine(_root, "dst-during");
+        Directory.CreateDirectory(dst);
+        string many = Path.Combine(_b, "many");
+        Directory.CreateDirectory(many);
+        const int count = 3000;
+        for (int i = 0; i < count; i++)
+            File.WriteAllText(Path.Combine(many, $"f{i:D5}.txt"), "file " + i);
+        var set = await DbSetAsync();
+        set.SourceSelections =
+        [
+            Dir(_src, null, auto: false, expanded: true,
+                Dir(_a, true, auto: false),
+                Dir(_b, true, auto: false)),
+        ];
+        set.JobOptions!.TargetDirectory = dst;
+        set.LastBackupUtc = null;
+        await _observer.UpdateBackupSetAsync(set);
+        await _observer.ClearBackupSetCatalogAsync(_setId);
+        _vm = new MainViewModel(
+            _catalog,
+            burner: null!,
+            scanner: new LithicBackup.Infrastructure.FileSystem.FileScanner(_catalog),
+            orchestrator: null!,
+            restoreService: null!,
+            catalogFreeRestoreService: null!,
+            directoryBackupService: new DirectoryBackupService(
+                _catalog,
+                new LithicBackup.Infrastructure.FileSystem.FileScanner(_catalog),
+                new VersionRetentionService(_catalog)),
+            settings: new UserSettings { ReconcileMode = ReconcileAfterEditMode.Ask });
+        if (!await WaitFor(() => _vm.BackupSets.Any(r => r.Id == _setId), 10000))
+        {
+            Check(false, "the main window loaded the test set");
+            return;
+        }
+        var row = _vm.BackupSets.First(r => r.Id == _setId);
+        int Copied() => Directory.EnumerateFiles(dst, "f0*.txt", SearchOption.AllDirectories).Count();
+
+        _vm.SetBackupCommand.Execute(row);
+        bool paused = await WaitFor(() => row.Progress is { IsBurning: true } && Copied() >= 5, 30000);
+        row.Progress?.PauseResumeCommand.Execute(null);
+        await Task.Delay(500);
+        int atPause = Copied();
+        Check(paused && row is { IsWorking: true, Progress.IsPaused: true } && atPause < count,
+            $"set-up: a backup is under way, paused with {atPause} of {count} files copied");
+        if (!row.IsWorking) return;
+
+        row.BusyActivity = "seeding";
+        bool heldBySeed = !row.CanModify && !_vm.SetModifyCommand.CanExecute(row);
+        row.BusyActivity = null;
+        Check(heldBySeed && row.CanModify && _vm.SetModifyCommand.CanExecute(row) && !_vm.SetBackupCommand.CanExecute(row),
+            "Modify is there during a backup, not while other work holds the set");
+
+        var ed = await OpenEditorAsync("during a backup");
+        if (ed is null) return;
+        ed.Vm.TargetDirectory = Path.Combine(_root, "dst-elsewhere");
+        _dialogs.Expect("Backup Folder In Use", DialogWatcher.IDOK);
+        ed.Vm.SaveCommand.Execute(null);
+        bool refused = await WaitFor(() => _dialogs.WasAnswered("Backup Folder In Use"), 10000);
+        await Task.Delay(300);
+        _dialogs.ClearExpectations();
+        Check(refused && IsOpen(ed.Window) && (await DbSetAsync()).JobOptions!.TargetDirectory == dst,
+            "its backup folder can't be moved meanwhile: said, and nothing saved");
+
+        ed.Vm.TargetDirectory = dst;
+        await ToggleAsync(ed, _b, false);
+        await ToggleAsync(ed, _c, true);
+        ed.Vm.SaveCommand.Execute(null);
+        Check(await WaitClosedAsync(ed.Window) && IsCovered((await DbSetAsync()).SourceSelections, _c)
+              && !IsCovered((await DbSetAsync()).SourceSelections, _b),
+            "other changes are saved");
+        Check(row is { HasFollowUp: true, IsWorking: true } && OpenReview() is null
+              && !_vm.SetUpdateAfterEditCommand.CanExecute(row) && _vm.StatusText.Contains("Its backup goes on without what you excluded or unticked"),
+            $"and what they leave to do waits on the row (\"{_vm.StatusText}\")");
+
+        // Longer than the backup takes to see a save.
+        await Task.Delay(2500);
+        row.Progress!.PauseResumeCommand.Execute(null);
+        bool ended = await WaitFor(() => !row.IsRunning, 60000);
+        await Task.Delay(500);
+        int copied = Copied();
+        Check(ended && copied <= atPause + 1 && row.LastResultText.StartsWith("Backup completed", StringComparison.Ordinal),
+            $"the backup goes on without what was unticked ({copied} of {count} copied, \"{row.LastResultText}\")");
+        Check(row.HasFollowUp && OpenReview() is null && _vm.SetUpdateAfterEditCommand.CanExecute(row),
+            "its end opens nothing: the row offers it");
+
+        // Another edit before the offer is taken: one offer for both.
+        ed = await OpenEditorAsync("before the offer is taken");
+        if (ed is null) return;
+        var lastBackup = (await DbSetAsync()).LastBackupUtc;
+        var later = DateTime.UtcNow.AddMinutes(1);
+        var behind = await DbSetAsync();
+        behind.LastBackupUtc = later;
+        await _observer.UpdateBackupSetMetadataAsync(behind);
+        await ToggleAsync(ed, _a, false);
+        _dialogs.Expect("Update backup", DialogWatcher.IDYES);
+        ed.Vm.SaveCommand.Execute(null);
+        Check(await WaitClosedAsync(ed.Window), "a second edit is saved");
+        var after = await DbSetAsync();
+        Check(lastBackup is not null && after.LastBackupUtc == later,
+            $"without putting back the last-backup time the editor opened with ({lastBackup:HH:mm:ss} -> {after.LastBackupUtc:HH:mm:ss})");
+
+        ReviewTreeDialog? removal = null;
+        bool offered = await WaitFor(() => (removal = OpenReview()) is not null, 20000);
+        _dialogs.ClearExpectations();
+        string header = removal is null ? "" : ((ReviewTreeViewModel)removal.DataContext).HeaderText.Split('\n')[0];
+        Check(offered && header.StartsWith($"{copied + 1:N0} files", StringComparison.Ordinal) && !row.HasFollowUp,
+            $"its offer takes in what the first left: the copies of both folders (\"{header}\")");
+        if (removal is null) return;
+        removal.DialogResult = false;
+        ReviewTreeDialog? addition = null;
+        bool added = await WaitFor(() => (addition = Application.Current.Windows.OfType<ReviewTreeDialog>()
+                                              .FirstOrDefault(w => w != removal)) is not null, 20000);
+        string additionHeader = addition is null ? "" : ((ReviewTreeViewModel)addition.DataContext).HeaderText.Split('\n')[0];
+        Check(added && additionHeader.StartsWith("1 file ", StringComparison.Ordinal), $"and the folder it added (\"{additionHeader}\")");
+        if (addition is not null) addition.DialogResult = false;
+        await Task.Delay(500);
+
+        // The link itself, which asks no question before it scans.
+        row.IsRunning = true;
+        ed = await OpenEditorAsync("for the link");
+        if (ed is null) return;
+        await ToggleAsync(ed, _a, true);
+        await ToggleAsync(ed, _c, false);
+        ed.Vm.SaveCommand.Execute(null);
+        await WaitClosedAsync(ed.Window);
+        bool waits = row.HasFollowUp && OpenReview() is null;
+        row.IsRunning = false;
+        // Posted, as a click is: run from here, its dialogs would hold this method.
+        _ = Application.Current.Dispatcher.BeginInvoke(() => _vm.SetUpdateAfterEditCommand.Execute(row));
+        bool linked = await WaitFor(() => _vm.StatusText.Contains("in the added folder")
+                                          || OpenReview() is not null, 20000);
+        string said = OpenReview() is { } review ? ((ReviewTreeViewModel)review.DataContext).HeaderText.Split('\n')[0] : _vm.StatusText;
+        Check(waits && linked && !row.HasFollowUp, $"the link makes the offer, and is gone ({said})");
+        if (OpenReview() is { } open) open.DialogResult = false;
+        await Task.Delay(300);
+
+        Directory.Delete(many, recursive: true);
+    }
+
+    /// <summary>
     /// 25: after a saved edit that tightens the retention settings, the earlier
     /// versions they no longer keep are offered for removal, and Remove deletes
     /// exactly those. Declining removes nothing, and a save that leaves the
@@ -758,9 +912,9 @@ internal static class Program
             "Save closes the editor");
         try
         {
-            Check(await WaitFor(() => _vm.StatusText.Contains("right now", StringComparison.Ordinal), 10000),
-                $"a set that is working is not scanned, and the status bar says why (\"{_vm.StatusText}\")");
-            Check(!await WaitFor(() => OpenReview() is not null, 2000), "and nothing is offered");
+            Check(await WaitFor(() => row.HasFollowUp && _vm.StatusText.Contains("Its row then offers", StringComparison.Ordinal), 10000),
+                $"a set that is working is not scanned; the offer waits on its row (\"{_vm.StatusText}\")");
+            Check(!await WaitFor(() => OpenReview() is not null, 2000), "and nothing opens");
         }
         finally
         {
