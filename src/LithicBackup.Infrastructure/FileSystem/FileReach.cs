@@ -18,12 +18,34 @@ public enum FilePresence
 /// Tells a file that is gone from one on a drive that is away, for whoever is
 /// about to record that it is gone. <see cref="File.Exists"/> says no to both, and
 /// asking about its folder next leaves a moment for the drive to come back in, so
-/// the answer is read from why the file could not be opened.
+/// the answer is read from why the file could not be opened. One serves for one
+/// pass over the files under a folder: what it finds out of reach it does not ask
+/// about again.
 /// </summary>
-public static class FileReach
+/// <remarks>
+/// A link inside the folder that leads to a drive by its letter, when another drive
+/// has that letter now, is followed to that one: which drive it was made for is
+/// recorded nowhere.
+/// </remarks>
+public sealed class FileReach
 {
     private const int ERROR_FILE_NOT_FOUND = 2;
     private const int ERROR_PATH_NOT_FOUND = 3;
+
+    private readonly string _root;
+    private readonly List<string> _away = [];
+
+    /// <param name="root">
+    /// The folder everything is kept under, which nobody deletes: when it is not
+    /// there, its drive is away.
+    /// </param>
+    public FileReach(string root) => _root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+
+    /// <summary>
+    /// The folders found out of reach, with all that is under them: the root, or a
+    /// link inside it that leads to a drive that is away.
+    /// </summary>
+    public IReadOnlyList<string> Away => _away;
 
     /// <summary>
     /// Whether <paramref name="folder"/> is there to read. Opened to tell: a mount
@@ -32,22 +54,18 @@ public static class FileReach
     public static bool IsInReach(string folder)
     {
         using var opened = DurableFlush.OpenForAttributes(folder);
-        return IsOpen(opened);
+        return DurableFlush.Answers(opened);
     }
 
-    /// <summary>Whether the file at <paramref name="path"/> is there.</summary>
-    /// <param name="root">
-    /// The folder everything is kept under, which nobody deletes: when it is not
-    /// there, its drive is away.
-    /// </param>
-    /// <param name="outOfReach">
-    /// For <see cref="FilePresence.Unknown"/>, the folder nothing under which is in
-    /// reach: <paramref name="root"/>, or a link inside it that leads to a drive
-    /// that is away. Null when it is only this file.
-    /// </param>
-    public static FilePresence Look(string path, string root, out string? outOfReach)
+    /// <summary>Whether <paramref name="path"/>, a full path, is under a folder found out of reach. Asks nothing.</summary>
+    public bool IsKnownAway(string path) => _away.Any(folder => path.StartsWith(
+        Path.EndsInDirectorySeparator(folder) ? folder : folder + '\\', StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether the file at <paramref name="path"/>, a full path under the root, is there.</summary>
+    public FilePresence Look(string path)
     {
-        outOfReach = null;
+        if (IsKnownAway(path))
+            return FilePresence.Unknown;
         int error;
         using (var file = DurableFlush.OpenForAttributes(path))
         {
@@ -58,42 +76,28 @@ public static class FileReach
         if (error == ERROR_FILE_NOT_FOUND)
             return FilePresence.Gone;   // its folder said so
 
-        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        if (error == ERROR_PATH_NOT_FOUND)
+        // Up to the first folder that answers. If that does not list the one below
+        // it, the file went with its folder. It is held open while it is asked, so
+        // that its drive cannot have gone or come back in between.
+        string? shut = null;
+        for (string? folder = Path.GetDirectoryName(path);
+             folder is not null && folder.Length >= _root.Length;
+             folder = Path.GetDirectoryName(folder))
         {
-            // Its folder is not there either. That is gone too if the one above it
-            // says so, or the next above that; held open meanwhile, so that its
-            // drive cannot have gone or come back between the two questions.
-            for (string? missing = Path.GetDirectoryName(Path.GetFullPath(path));
-                 missing is not null && missing.Length > root.Length;
-                 missing = Path.GetDirectoryName(missing))
+            using var opened = DurableFlush.OpenForAttributes(folder);
+            bool listed = shut is not null && Directory.Exists(shut);
+            if (!DurableFlush.Answers(opened))
             {
-                using var above = DurableFlush.OpenForAttributes(Path.GetDirectoryName(missing)!);
-                if (Directory.Exists(missing))
-                {
-                    outOfReach = missing;   // a link that leads nowhere now, or it has just come back
-                    return FilePresence.Unknown;
-                }
-                if (IsOpen(above))
-                    return FilePresence.Gone;
+                shut = folder;
+                continue;
             }
-            outOfReach = root;
+            if (shut is not null && !listed && error == ERROR_PATH_NOT_FOUND)
+                return FilePresence.Gone;
+            break;
         }
-        else if (!IsInReach(root))
-        {
-            outOfReach = root;
-        }
+        // None shut: it is only this file.
+        if (shut is not null)
+            _away.Add(shut);
         return FilePresence.Unknown;
     }
-
-    /// <summary>Whether <paramref name="path"/> is inside <paramref name="folder"/>, both full paths.</summary>
-    public static bool IsUnder(string path, string folder)
-    {
-        string prefix = Path.EndsInDirectorySeparator(folder) ? folder : folder + '\\';
-        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>Whether what was opened answers now, not only when it was opened.</summary>
-    private static bool IsOpen(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
-        => !handle.IsInvalid && DurableFlush.GetFileInformationByHandle(handle, out _);
 }

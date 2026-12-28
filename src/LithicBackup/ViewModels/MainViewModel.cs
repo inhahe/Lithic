@@ -4060,13 +4060,10 @@ public class MainViewModel : ViewModelBase
             resultText = failed > 0
                 ? $"Backed up {FormatBytes(result.BytesWritten)} of added files, {failed:N0} failed."
                 : $"Backed up {paths.Count:N0} added file(s) ({FormatBytes(result.BytesWritten)}).";
-            progressVm.CompleteBurn(result.Success, "", DetailOf(row, result, progressVm), result.FailedFiles);
+            progressVm.CompleteBurn(result.Success, "", DetailOf(result, progressVm), result.FailedFiles);
             StatusText = resultText;
 
-            // A clean run goes straight to the row's result line; with failures
-            // the panel stays up so the list of failed files can be reviewed.
-            if (result.Success && failed == 0)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: !result.Success || failed > 0);
         }
         catch (OperationCanceledException ex)
         {
@@ -4078,8 +4075,7 @@ public class MainViewModel : ViewModelBase
             progressVm.CompleteBurn(false, "Cancelled by user.",
                 failedFiles: cancelled?.FailedFiles, cancelled: true);
             StatusText = resultText;
-            if (!progressVm.HasFailedFiles)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: progressVm.HasFailedFiles);
         }
         catch (Exception ex)
         {
@@ -5090,27 +5086,36 @@ public class MainViewModel : ViewModelBase
             notes.Add($"Removed {result.ExpiredVersionsRemoved:N0} earlier version(s) the retention settings no longer keep.");
         if (result.ExpiredVersionsLeft > 0)
             notes.Add($"{result.ExpiredVersionsLeft:N0} earlier version(s) the retention settings no longer keep could not be "
-                      + "deleted (in use, or on a drive that is away); the next backup tries again.");
+                      + "deleted (in use, say, or on a drive that is away); the next full backup tries again.");
         return string.Join(" ", notes);
     }
 
     /// <summary>The same of a run that was cancelled.</summary>
     private static string NotesOf(OperationCanceledException cancelled)
-        => cancelled is BackupCanceledException { ExpiredVersionsRemoved: var removed }
-            ? NotesOf(new BackupResult { ExpiredVersionsRemoved = removed }) : "";
+        => cancelled is BackupCanceledException { SoFar: var soFar } ? NotesOf(soFar) : "";
 
     /// <summary>
     /// A finished run's detail, for <paramref name="panel"/>, which also gets its
-    /// notes for the row's result line. They are logged now: that line is when the
-    /// panel closes, which after failures is when the user dismisses it, if ever.
+    /// notes for the row's result line.
     /// </summary>
-    private static string DetailOf(BackupSetRowViewModel row, BackupResult result, BurnProgressViewModel panel)
+    private static string DetailOf(BackupResult result, BurnProgressViewModel panel)
     {
         panel.ResultNotes = NotesOf(result);
-        if (panel.ResultNotes.Length > 0)
-            CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {panel.ResultNotes}");
         string written = $"Data written: {FormatBytes(result.BytesWritten)}";
         return panel.ResultNotes.Length > 0 ? $"{written}\n{panel.ResultNotes}" : written;
+    }
+
+    /// <summary>
+    /// Leave a finished run to the row's result line, or its panel up while it has
+    /// something to review: the files that failed. Then what the run did is logged
+    /// now, since that line is logged when the panel closes, if it ever does.
+    /// </summary>
+    private static void CloseUnlessToReview(BackupSetRowViewModel row, BurnProgressViewModel panel, bool toReview)
+    {
+        if (!toReview)
+            panel.RequestDone();
+        else if (panel.ResultNotes.Length > 0)
+            CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {panel.ResultNotes}");
     }
 
     private async Task ExecuteBurnAsync(BackupSetRowViewModel row, BackupPlan plan, BurnProgressViewModel progressVm)
@@ -5136,7 +5141,7 @@ public class MainViewModel : ViewModelBase
                     BlankDiscPrompt.Create(_burner), cts.Token));
 
             string detail = $"Discs written: {result.DiscsWritten}\n" +
-                            DetailOf(row, result, progressVm);
+                            DetailOf(result, progressVm);
 
             // Past its disc limit, a set is offered a consolidation after a clean
             // backup, run in this panel, which then reports both. The panel runs
@@ -5151,22 +5156,13 @@ public class MainViewModel : ViewModelBase
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Backup completed." : "Backup completed with errors.";
 
-            // Clean run with nothing to review → finalize straight to the row's
-            // persistent result line (no "Dismiss" to click). When files failed,
-            // leave the panel up so its failed-file list / export stays available.
-            if (result.Success && result.FailedFiles.Count == 0)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: !result.Success || result.FailedFiles.Count > 0);
         }
         catch (OperationCanceledException)
         {
             progressVm.CompleteBurn(false, "Cancelled by user.", cancelled: true);
             StatusText = "Backup cancelled.";
-            // A user abort with no failed files leaves nothing to review, so
-            // finalize straight to the row's persistent result line instead of
-            // parking a Dismiss button over an empty panel. If files did fail
-            // before the abort, keep the panel up so that list stays available.
-            if (!progressVm.HasFailedFiles)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: progressVm.HasFailedFiles);
         }
         catch (Exception ex)
         {
@@ -5221,16 +5217,12 @@ public class MainViewModel : ViewModelBase
             // on automated backups before the row reloads.
             await AfterManualFullBackupAsync(row, nothingToBackUp: false);
 
-            string detail = DetailOf(row, result, progressVm);
+            string detail = DetailOf(result, progressVm);
 
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Directory backup completed." : "Directory backup completed with errors.";
 
-            // Clean run with nothing to review → finalize straight to the row's
-            // persistent result line (no "Dismiss" to click). When files failed,
-            // leave the panel up so its failed-file list / export stays available.
-            if (result.Success && result.FailedFiles.Count == 0)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: !result.Success || result.FailedFiles.Count > 0);
         }
         catch (OperationCanceledException ex)
         {
@@ -5239,12 +5231,7 @@ public class MainViewModel : ViewModelBase
             progressVm.CompleteBurn(false, "Cancelled by user.",
                 failedFiles: (ex as BackupCanceledException)?.FailedFiles, cancelled: true);
             StatusText = "Directory backup cancelled.";
-            // A user abort with no failed files leaves nothing to review, so
-            // finalize straight to the row's persistent result line instead of
-            // parking a Dismiss button over an empty panel. If files did fail
-            // before the abort, keep the panel up so that list stays available.
-            if (!progressVm.HasFailedFiles)
-                progressVm.RequestDone();
+            CloseUnlessToReview(row, progressVm, toReview: progressVm.HasFailedFiles);
         }
         catch (Exception ex)
         {

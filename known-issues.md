@@ -17,7 +17,10 @@ retention pass"). `excess_versions_test` 30, `worker_idle_test` C22 and
 there for its deletion. With the drive unplugged after the copy, it retired the
 records of versions still on it, which then took up space nothing listed but a
 scan of the destination. It now goes by why the file cannot be opened
-(`FileReach.Look`): only its folder saying that it has no such file counts.
+(`FileReach.Look`): only its folder saying that it has no such file counts. One
+case stays: a junction made by drive letter inside the backup folder, when another
+drive has that letter now, is followed to that drive, which lacks the file. To
+tell them apart, the volume of each such link would have to be recorded.
 
 **The first version of the fix freed nothing where a duplicate's reference needed
 the expired content** (Opus review, max, of 29d55b8..78946d2). Such content is

@@ -203,7 +203,11 @@ public class DirectoryBackupService
         {
             throw new BackupCanceledException(run.FailedFiles, run.CopyFinished, ex)
             {
-                ExpiredVersionsRemoved = run.ExpiredVersionsRemoved,
+                SoFar = new BackupResult
+                {
+                    ExpiredVersionsRemoved = run.ExpiredVersionsRemoved,
+                    ExpiredVersionsLeft = run.ExpiredVersionsLeft,
+                },
             };
         }
     }
@@ -2206,6 +2210,7 @@ public class DirectoryBackupService
             && (tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0));
         if (hasRetention)
         {
+            int found = 0;
             try
             {
                 // A targeted run only added versions to the files it just wrote,
@@ -2259,11 +2264,12 @@ public class DirectoryBackupService
                         done => reading.Advance(done, ""), pauseEvent, ct);
                     toDelete = expired;
                 }
-                if (toDelete.Count == 0)
+                found = toDelete.Count;
+                if (found == 0)
                     return;
                 if (!FileReach.IsInReach(targetDirectory))
                 {
-                    run.ExpiredVersionsLeft = toDelete.Count;
+                    run.ExpiredVersionsLeft = found;
                     return;
                 }
 
@@ -2279,11 +2285,7 @@ public class DirectoryBackupService
                     toDeleteIds.Remove(record.Id);
                     run.ExpiredVersionsLeft++;
                 }
-                // Folders found out of reach (FileReach.Look), whose files are not
-                // asked about one by one: the backup folder, its drive having gone,
-                // or a link inside it to a drive that has.
-                var outOfReach = new List<string>();
-                bool IsOutOfReach(string path) => outOfReach.Any(folder => FileReach.IsUnder(path, folder));
+                var reach = new FileReach(targetDirectory);
 
                 // The last-plain-copy guard below matches by hash: give one to any
                 // plain copy about to go that a .fileref might resolve to and that
@@ -2346,14 +2348,7 @@ public class DirectoryBackupService
                             if (SettingsSavedAgain())
                                 break;
                             removing.Advance(removingAt, storedPath);
-                            if (IsOutOfReach(storedPath))
-                            {
-                                Leave(record);
-                                continue;
-                            }
-                            var presence = FileReach.Look(storedPath, targetDirectory, out string? away);
-                            if (away is not null)
-                                outOfReach.Add(away);
+                            var presence = reach.Look(storedPath);
                             if (presence == FilePresence.There)
                             {
                                 if (!record.IsFileRef && !record.IsDeduped && !string.IsNullOrEmpty(record.Hash))
@@ -2437,7 +2432,7 @@ public class DirectoryBackupService
                     // "catalog-deleted (still on disk)" inconsistency.
                     string prevPath = Path.GetFullPath(Path.Combine(targetDirectory, fileRecord.DiscPath));
                     removing.Advance(i, prevPath);
-                    if (IsOutOfReach(prevPath))
+                    if (reach.IsKnownAway(prevPath))
                     {
                         Leave(fileRecord);
                         continue;
@@ -2508,6 +2503,7 @@ public class DirectoryBackupService
                 // Retention failure is non-fatal; the backup itself succeeded.
                 // A cancellation is not a failure to swallow: the user asked to
                 // stop, and the run must end as cancelled, not as completed.
+                run.ExpiredVersionsLeft = found - run.ExpiredVersionsRemoved;
             }
         }
     }

@@ -378,7 +378,7 @@ internal static class Program
         string away = target + "-away";
         await MoveAsync(target, away);
         var result = await Run(one);
-        Check(result.ExpiredVersionsRemoved == 0 && await LiveEarlier() == 4 && !Directory.Exists(target),
+        Check(result is { ExpiredVersionsRemoved: 0, ExpiredVersionsLeft: 3 } && await LiveEarlier() == 4 && !Directory.Exists(target),
             $"with the destination away, no version is taken for deleted ({await LiveEarlier()} of 4 still listed)");
         await MoveAsync(away, target);
 
@@ -395,7 +395,7 @@ internal static class Program
             int through = Earlier();
             await MoveAsync(drive, away);
             result = await Run(one);
-            Check(through == 4 && Directory.Exists(link) && result.ExpiredVersionsRemoved == 0 && await LiveEarlier() == 4,
+            Check(through == 4 && Directory.Exists(link) && result is { ExpiredVersionsRemoved: 0, ExpiredVersionsLeft: 3 } && await LiveEarlier() == 4,
                 $"nor with {what} whose drive is away ({await LiveEarlier()} of 4 still listed)");
             Directory.Delete(link);
             await MoveAsync(away, link);
@@ -470,8 +470,11 @@ internal static class Program
         await LinkAsync(link, drive);
         void Look(string path, string under, FilePresence expected, string? away, string what)
         {
-            var said = FileReach.Look(path, under, out string? outOfReach);
-            Check(said == expected && string.Equals(outOfReach, away, StringComparison.OrdinalIgnoreCase),
+            var reach = new FileReach(under);
+            var said = reach.Look(path);
+            string? outOfReach = reach.Away.SingleOrDefault();
+            Check(said == expected && string.Equals(outOfReach, away, StringComparison.OrdinalIgnoreCase)
+                  && reach.IsKnownAway(path) == (away is not null) && !reach.IsKnownAway(at + "x"),
                 $"{what}: {said}{(outOfReach is null ? "" : ", with " + Path.GetFileName(outOfReach))}");
         }
         Look(Path.Combine(folder, "there.txt"), at, FilePresence.There, null, "a file that is there");
@@ -487,6 +490,20 @@ internal static class Program
         string unused = Enumerable.Range('D', 23).Select(c => (char)c + @":\").First(d => !Directory.Exists(d));
         Look(unused + @"dst\f.txt", unused + "dst", FilePresence.Unknown, unused + "dst", "on a drive letter with nothing behind it");
         Directory.Delete(link);
+        // Another reason than a path that is not there, as a computer that is off
+        // gives: here a folder whose files may not be read.
+        string shut = Path.Combine(at, "shut");
+        Directory.CreateDirectory(shut);
+        File.WriteAllText(Path.Combine(shut, "f.txt"), "x");
+        await ShellAsync("icacls.exe", shut, "/deny", Environment.UserName + ":(OI)(CI)(RX,RA)");
+        try
+        {
+            Look(Path.Combine(shut, "f.txt"), at, FilePresence.Unknown, shut, "one that may not be opened, nor its folder");
+        }
+        finally
+        {
+            await ShellAsync("icacls.exe", shut, "/remove:d", Environment.UserName);
+        }
 
         // Three files with an expired version each: one in use, one read-only, and
         // one in a folder that is a link to a drive that is away.
@@ -532,18 +549,25 @@ internal static class Program
         try { await Service(stopping).ExecuteAsync(job(), target, one, null, cts.Token, precomputedDiff: new BackupDiff()); }
         catch (BackupCanceledException ex) { cancelled = ex; }
         int left = Directory.EnumerateFiles(target, "many*.v1", SearchOption.AllDirectories).Count();
-        Check(cancelled is { ExpiredVersionsRemoved: > 0 } && left > 0 && cancelled.ExpiredVersionsRemoved + left == 300,
-            $"stopped part-way, it says how many went ({cancelled?.ExpiredVersionsRemoved} of 300, {left} left)");
+        int went = cancelled?.SoFar.ExpiredVersionsRemoved ?? 0;
+        Check(went > 0 && left > 0 && went + left == 300, $"stopped part-way, it says how many went ({went} of 300, {left} left)");
+        var failing = CallsOn.Wrap(repo, nameof(ICatalogRepository.MarkFileRecordsDeletedByIdsAsync), () => throw new IOException("simulated failure"));
+        result = await Service(failing).ExecuteAsync(job(), target, one, null, CancellationToken.None, precomputedDiff: new BackupDiff());
+        Check(result is { Success: true, ExpiredVersionsRemoved: 0 } && result.ExpiredVersionsLeft == left,
+            $"and ended by a failure, how many are left ({result.ExpiredVersionsLeft} of {left})");
     }
 
     /// <summary>Make <paramref name="link"/> a junction to <paramref name="folder"/>.</summary>
-    private static async Task LinkAsync(string link, string folder)
+    private static Task LinkAsync(string link, string folder) => ShellAsync("cmd.exe", "/c", "mklink", "/J", link, folder);
+
+    private static async Task ShellAsync(string program, params string[] arguments)
     {
-        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(program, arguments)
         {
-            ArgumentList = { "/c", "mklink", "/J", link, folder }, CreateNoWindow = true, RedirectStandardOutput = true,
+            CreateNoWindow = true, RedirectStandardOutput = true,
         })!;
-        await mklink.WaitForExitAsync();
+        await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
     }
 
     /// <summary>Reports on the run's own thread.</summary>

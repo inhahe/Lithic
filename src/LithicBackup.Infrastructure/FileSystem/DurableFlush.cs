@@ -292,6 +292,9 @@ public static class DurableFlush
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out ByHandleFileInformation info);
+
+    /// <summary>Whether what was opened answers now: its volume has not gone since.</summary>
+    internal static bool Answers(SafeFileHandle handle) => !handle.IsInvalid && GetFileInformationByHandle(handle, out _);
 }
 
 /// <summary>
@@ -322,7 +325,7 @@ public sealed class VolumeWatch : IDisposable
     public static VolumeWatch? Open(string folder)
     {
         var handle = DurableFlush.OpenForAttributes(folder);
-        if (handle.IsInvalid || !DurableFlush.GetFileInformationByHandle(handle, out _))
+        if (!DurableFlush.Answers(handle))
         {
             handle.Dispose();
             return null;

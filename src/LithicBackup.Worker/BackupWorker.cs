@@ -2222,12 +2222,14 @@ public sealed class BackupWorker : BackgroundService
                         "  … and {More} more failed file(s).", result.FailedFiles.Count - 10);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
         {
             // Whatever stopped it - the app taking this set, the app taking the
             // set whose full scan this ran inside (whose token this one is linked
             // to), or the service stopping - nothing else would back these up.
             Requeue();
+            if (ex is BackupCanceledException { SoFar: var soFar })
+                LogNotesOf(state.BackupSet, soFar);
             if ((run ?? outer)?.StoppedForApp == true)
                 _logger.LogInformation(
                     "Continuous backup for \"{Name}\" paused: Lithic Backup is working on it. "
@@ -2802,7 +2804,7 @@ public sealed class BackupWorker : BackgroundService
             _logger.LogInformation(
                 "Backup for \"{Name}\" stopped after its copy finished; retention did not complete.",
                 state.BackupSet.Name);
-            LogNotesOf(state.BackupSet, new BackupResult { ExpiredVersionsRemoved = ex.ExpiredVersionsRemoved });
+            LogNotesOf(state.BackupSet, ex.SoFar);
             state.LastRunUtc = DateTime.UtcNow;
             state.ConsecutiveFailures = 0;
             MarkFullScanCompleted(state);
@@ -3034,8 +3036,8 @@ public sealed class BackupWorker : BackgroundService
                 set.Name, result.ExpiredVersionsRemoved);
         if (result.ExpiredVersionsLeft > 0)
             _logger.LogWarning(
-                "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep could not be deleted: "
-                + "in use, or on a drive that is away. The next backup tries again.",
+                "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep could not be deleted "
+                + "(in use, say, or on a drive that is away). The next full backup tries again.",
                 set.Name, result.ExpiredVersionsLeft);
         if (result.FilesExcludedSincePlanned > 0)
             _logger.LogInformation(

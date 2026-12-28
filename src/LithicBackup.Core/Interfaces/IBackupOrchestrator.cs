@@ -283,8 +283,8 @@ public sealed class BackupCanceledException(
     public IReadOnlyList<FailedFile> FailedFiles { get; } = failedFiles;
     public bool CopyFinished { get; } = copyFinished;
 
-    /// <summary><see cref="BackupResult.ExpiredVersionsRemoved"/>, by the time it was cancelled.</summary>
-    public int ExpiredVersionsRemoved { get; init; }
+    /// <summary>What it had done to the expired versions by then; nothing else of it is filled in.</summary>
+    public BackupResult SoFar { get; init; } = new();
 }
 
 /// <summary>A file that failed to back up.</summary>

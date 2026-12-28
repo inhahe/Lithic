@@ -122,7 +122,7 @@ public class VersionRetentionService
     /// together or not at all: the newest earlier version of a file with tiers is
     /// always kept, and which one that is depends on seeing them all.
     /// </param>
-    /// <param name="options">The set's options: its tier sets, or for an old set its flat tiers.</param>
+    /// <param name="options">The set's options: its tier sets, or for an old set its flat tiers (<see cref="FlatTiersOf"/>).</param>
     /// <param name="now">The time ages are measured from.</param>
     public static List<FileRecord> FindVersionsNotKept(
         IEnumerable<FileRecord> previousVersions, JobOptions options, DateTime now)
