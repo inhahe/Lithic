@@ -603,8 +603,9 @@ internal static class Program
         ed.Vm.TargetDirectory = Path.Combine(_root, "dst-elsewhere");
         _dialogs.Expect("Backup Folder In Use", DialogWatcher.IDOK);
         ed.Vm.SaveCommand.Execute(null);
-        bool refused = await WaitFor(() => _dialogs.WasAnswered("Backup Folder In Use"), 10000);
-        await Task.Delay(300);
+        // The save is over when it says so, not when the box is answered.
+        bool refused = await WaitFor(() => _dialogs.WasAnswered("Backup Folder In Use")
+                                           && ed.Vm.SaveStatusText == "Not saved", 10000);
         _dialogs.ClearExpectations();
         Check(refused && IsOpen(ed.Window) && (await DbSetAsync()).JobOptions!.TargetDirectory == dst,
             "its backup folder can't be moved meanwhile: said, and nothing saved");
@@ -663,7 +664,10 @@ internal static class Program
         if (addition is not null) addition.DialogResult = false;
         await Task.Delay(500);
 
-        // The link itself, which asks no question before it scans.
+        // The link itself, which asks no question before it scans. Saved while the
+        // last backup's results are still up, as they are after one with failures.
+        row.Progress = new BurnProgressViewModel();
+        row.Progress.CompleteBurn(false, "", failedFiles: [new FailedFile { Path = _smallFile, Error = "in use" }]);
         row.IsRunning = true;
         ed = await OpenEditorAsync("for the link");
         if (ed is null) return;
@@ -671,7 +675,10 @@ internal static class Program
         await ToggleAsync(ed, _c, false);
         ed.Vm.SaveCommand.Execute(null);
         await WaitClosedAsync(ed.Window);
-        bool waits = row.HasFollowUp && OpenReview() is null;
+        bool waits = row is { HasFollowUp: true, IsWorking: false, Progress.HasFailedFiles: true } && OpenReview() is null
+                     && !_vm.SetUpdateAfterEditCommand.CanExecute(row);
+        Check(waits && _vm.StatusText.Contains("Dismiss the results", StringComparison.Ordinal),
+            $"a finished backup's results stay up, and the offer waits for them to be dismissed (\"{_vm.StatusText}\")");
         row.IsRunning = false;
         // Posted, as a click is: run from here, its dialogs would hold this method.
         _ = Application.Current.Dispatcher.BeginInvoke(() => _vm.SetUpdateAfterEditCommand.Execute(row));
@@ -681,6 +688,38 @@ internal static class Program
         Check(waits && linked && !row.HasFollowUp, $"the link makes the offer, and is gone ({said})");
         if (OpenReview() is { } open) open.DialogResult = false;
         await Task.Delay(300);
+
+        // An added folder and other retention settings in one edit: the backup of
+        // the folder's files has the set, so the second offer waits for it.
+        ed = await OpenEditorAsync("a folder and retention");
+        if (ed is null) return;
+        ed.Vm.SelectedTierSet = DefaultOf(ed);
+        await Task.Delay(300);
+        foreach (var tier in DefaultOf(ed)!.Tiers.ToList())
+            tier.RemoveCommand.Execute(null);
+        ed.Vm.AddRetentionTierCommand.Execute(null);
+        DefaultOf(ed)!.Tiers[0].MaxVersions = "3";
+        await ToggleAsync(ed, _c, true);
+        _dialogs.Expect("Update backup", DialogWatcher.IDYES);
+        ed.Vm.SaveCommand.Execute(null);
+        await WaitClosedAsync(ed.Window);
+        addition = null;
+        added = await WaitFor(() => (addition = OpenReview()) is not null, 20000);
+        _dialogs.ClearExpectations();
+        additionHeader = addition is null ? "" : ((ReviewTreeViewModel)addition.DataContext).HeaderText.Split('\n')[0];
+        Check(added && additionHeader.Contains("added", StringComparison.Ordinal), $"an added folder and other retention settings: the folder first (\"{additionHeader}\")");
+        if (addition is null) return;
+        row.LastResultText = "";
+        addition.DialogResult = true;
+        bool left = await WaitFor(() => row.HasFollowUp, 10000);
+        bool backedUp = await WaitFor(() => !row.IsRunning && row.LastResultText.Length > 0, 60000);
+        Check(left && backedUp && row.FollowUp is { ChangedPaths.Count: 0 } && OpenReview() is null
+              && Directory.EnumerateFiles(dst, "*", SearchOption.AllDirectories).Any(f => f.Contains(Path.GetFileName(_c) + "\\")),
+            $"its backup runs, and the versions no longer kept wait on the row (\"{row.LastResultText}\")");
+        _ = Application.Current.Dispatcher.BeginInvoke(() => _vm.SetUpdateAfterEditCommand.Execute(row));
+        Check(await WaitFor(() => _vm.StatusText.Contains("No earlier versions need removing", StringComparison.Ordinal), 20000)
+              && !row.HasFollowUp,
+            $"the link then looks for them (\"{_vm.StatusText}\")");
 
         Directory.Delete(many, recursive: true);
     }

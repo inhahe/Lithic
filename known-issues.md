@@ -1,5 +1,21 @@
 # LithicBackup — Known Issues & Tech Debt
 
+## OPEN (needs a decision): a full backup with nothing to copy removes no expired versions (noticed 2026-12-28)
+
+The retention pass is the last step of `DirectoryBackupService.ExecuteCoreAsync`,
+which returns before it when there is nothing to copy; the app and the Worker do
+not even call it then ("Nothing to back up"). So versions that expire by age, or
+that a stricter setting no longer keeps and the user declined to remove, stay
+until a full backup next copies something. A set in use hardly notices; one whose
+files have stopped changing keeps them for good, until Cleanup's Excess Versions.
+To see it: back a file up five times, keep 1 version, run a backup with nothing
+changed.
+
+Pruning there too would read every record of the set after each idle full scan
+(about 10 s on the largest set, 2.35M records) and wake a destination the run
+otherwise leaves alone. If wanted: at most once a day, by a time kept with the
+set, from both the app's and the Worker's nothing-to-back-up path.
+
 ## FIXED: a backup pruned earlier versions by the retention settings it began with, not the saved ones (seen and fixed 2026-12-28)
 
 Found by the Opus review (max) of a5ce403..62db104. A run took the set's tier
@@ -74,7 +90,7 @@ suspecting it was not. It was not, in three ways:
 
 Now a run follows the saved rules, the file it is on included; the Worker reads the
 sets again before each run; and a removed pattern has it run a full backup
-(design.md, "A rule counts from when it is saved"). With the following switched
+(design.md, "A rule or an untick counts from when it is saved"). With the following switched
 off, 14 checks of `live_exclusions_test` fail.
 
 Since 2026-12-28 the same goes for a folder unticked in the source tree. A change

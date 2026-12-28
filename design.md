@@ -492,13 +492,14 @@ How it holds:
   clear, a removal or a consolidation holds it (`BusyActivity`): those go by the
   set as it was when they began. Three things make it safe:
   - *The offers wait on the row.* They need the set to themselves, so while it is
-    busy they become its `FollowUp` (`EditFollowUp`), shown as a link once it is
-    free. They do not open when the backup happens to end: no background event may
-    put a dialog in front of the user. Another edit saved before the link is
-    clicked is taken in: one offer, from before the first edit to what is saved
-    now. It lives in memory; after a restart, the next full backup and Cleanup do
-    its work.
-  - *The backup folder is not moved from under a backup* (`BackupFolderHeld`): the
+    busy, or shows a finished backup's results, they become its `FollowUp`
+    (`EditFollowUp`), shown as a link once it is free. So does the retention offer
+    of an edit that also added folders, once the backup of their files is started.
+    They do not open when the backup happens to end: no background event may put a
+    dialog in front of the user. Another edit saved before the link is clicked is
+    taken in: one offer, from before the first edit to what is saved now. It lives
+    in memory; after a restart, the next full backup and Cleanup do its work.
+  - *The backup folder is not moved from under a backup* (`BackupFolderHeldAsync`): the
     run writes on to the folder it began with, and the records would be in two.
   - *A save writes back what is not the editor's to change* as the catalog has it
     then (`CarryStoredStateAsync`): the automation hold, and when the set was last
@@ -1777,7 +1778,7 @@ import (see known-issues.md). Four defences, each sufficient for part of it:
   in batches, so a Worker full scan that started mid-seed would treat every path
   not yet reached as new. It is written straight to the catalog from a fresh read;
   the editor's Save writes back whatever the catalog holds at that moment
-  (`CarryStoredHoldAsync`) rather than its own copy's value, which re-paused a set
+  (`CarryStoredStateAsync`) rather than its own copy's value, which re-paused a set
   released while the editor was open, and `SnapshotEditorSettings` blanks it so it
   cannot pose as an unsaved edit. On
   release the Worker moves its in-memory clocks up to `LastBackupUtc` (only on

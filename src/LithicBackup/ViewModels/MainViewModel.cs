@@ -160,7 +160,7 @@ public class MainViewModel : ViewModelBase
             o => o is BackupSetRowViewModel { CanModify: true });
         SetUpdateAfterEditCommand = new RelayCommand(
             o => { if (o is BackupSetRowViewModel r) _ = UpdateAfterEditAsync(r); },
-            o => o is BackupSetRowViewModel { HasFollowUp: true, IsWorking: false });
+            o => o is BackupSetRowViewModel { HasFollowUp: true, IsRunning: false });
         SetRestoreCommand = new RelayCommand(
             o => { if (o is BackupSetRowViewModel r) { SelectedBackupSet = r.Model; StartRestoreFlow(); } },
             o => o is BackupSetRowViewModel r && !r.IsRunning);
@@ -769,16 +769,34 @@ public class MainViewModel : ViewModelBase
 
         // Before a save that moves the backup folder of a set being worked on: the
         // refusal's text, or null. A backup goes on writing to the folder it began
-        // with, and the set's records would end up in two.
-        string? BackupFolderHeld()
+        // with, and the set's records would end up in two. That is the saved folder,
+        // compared by volume and not by letter, since a backup follows its drive to
+        // another letter. As in BackupFolderInUseAsync, the editor's fields are read
+        // on the UI thread, the catalog and the volume off it.
+        async Task<string?> BackupFolderHeldAsync()
         {
-            if (RowFor(backupSet.Id) is not { IsWorking: true } busy
-                || busy.Model.JobOptions?.BackupRoot() is not { } inUse
-                || JobOptions.SamePath(inUse, EditorJobOptions(backupSet, sourceSelection).BackupRoot()))
+            if (RowFor(backupSet.Id) is not { IsWorking: true } busy)
                 return null;
-            return $"\"{busy.Name}\" is {busy.BusyActivity ?? "backing up"} right now, in\n    {inUse}\n\n"
-                   + "so its backup folder can't be changed yet. Save that change when it has finished. "
-                   + "With the folder as it was, your other changes can be saved now.";
+            var edited = EditorJobOptions(backupSet, sourceSelection);
+            string? inUse = await Task.Run(async () =>
+                (await _catalog.GetBackupSetAsync(backupSet.Id))?.JobOptions is { } saved
+                && !ResolvedCopy(edited).SharesBackupFolderWith(saved) ? saved.BackupRoot() : null);
+            return inUse is null ? null
+                : $"\"{busy.Name}\" is {busy.BusyActivity ?? "backing up"} right now, in\n    {inUse}\n\n"
+                  + "so its backup folder can't be changed yet. Save that change when it has finished. "
+                  + "With the folder as it was, your other changes can be saved now.";
+        }
+
+        // Before every save: whether the set may have the backup folder the editor
+        // gives it. When not, the user has been told why, or has said no.
+        async Task<bool> MaySaveBackupFolderAsync()
+        {
+            if ((await BackupFolderHeldAsync() ?? await BackupFolderInUseAsync()) is { } refusal)
+            {
+                MessageBox.Show(refusal, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            return ConfirmBackupFolderMove(await BackupFolderMoveQuestionAsync());
         }
 
         // Before a save that moves the set's backup folder (its destination,
@@ -853,12 +871,11 @@ public class MainViewModel : ViewModelBase
             savedState = CloneBackupSet(backupSet);
 
             // Let the rest of the app see what is now saved; the editor's own copy
-            // stays private. Both the instance the editor was opened from and, if
-            // the main window has since swapped in another copy of this set, that.
-            CopyPersistedFields(CloneBackupSet(backupSet), shared);
-            if (SelectedBackupSet is { } selected && selected.Id == backupSet.Id
-                && !ReferenceEquals(selected, shared))
-                CopyPersistedFields(CloneBackupSet(backupSet), selected);
+            // stays private. The instance the editor was opened from and, if the
+            // main window has since swapped in other copies of this set, those.
+            foreach (var held in new[] { shared, SelectedBackupSet, RowFor(backupSet.Id)?.Model }
+                         .OfType<BackupSet>().Where(s => s.Id == backupSet.Id).Distinct())
+                CopyPersistedFields(CloneBackupSet(backupSet), held);
 
             // The persisted state is now the new "clean" baseline, so a later
             // stray dirty event (or the still-populated ChangedSelectionPaths from
@@ -1032,19 +1049,7 @@ public class MainViewModel : ViewModelBase
         {
             try
             {
-                if (BackupFolderHeld() is { } held)
-                {
-                    MessageBox.Show(held, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    sourceSelection.SaveStatusText = "Not saved";
-                    return;
-                }
-                if (await BackupFolderInUseAsync() is { } inUse)
-                {
-                    MessageBox.Show(inUse, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    sourceSelection.SaveStatusText = "Not saved";
-                    return;
-                }
-                if (!ConfirmBackupFolderMove(await BackupFolderMoveQuestionAsync()))
+                if (!await MaySaveBackupFolderAsync())
                 {
                     sourceSelection.SaveStatusText = "Not saved";
                     return;
@@ -1123,19 +1128,7 @@ public class MainViewModel : ViewModelBase
 
                 try
                 {
-                    if (BackupFolderHeld() is { } held)
-                    {
-                        MessageBox.Show(held, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
-                        sourceSelection.SeedResult = "Not saved, so nothing was imported.";
-                        return;
-                    }
-                    if (await BackupFolderInUseAsync() is { } inUse)
-                    {
-                        MessageBox.Show(inUse, "Backup Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning);
-                        sourceSelection.SeedResult = "Not saved, so nothing was imported.";
-                        return;
-                    }
-                    if (!ConfirmBackupFolderMove(await BackupFolderMoveQuestionAsync()))
+                    if (!await MaySaveBackupFolderAsync())
                     {
                         sourceSelection.SeedResult = "Not saved, so nothing was imported.";
                         return;
@@ -1202,7 +1195,7 @@ public class MainViewModel : ViewModelBase
             // Hold automated backups until the user runs one. A full backup the
             // Worker started mid-seed would find every file the seed had not
             // reached yet missing from the catalog and copy it all again. The
-            // editor's Save keeps the stored hold (CarryStoredHoldAsync).
+            // editor's Save keeps the stored hold (CarryStoredStateAsync).
             try
             {
                 await SetAutomationHoldAsync(backupSet.Id, hold: true);
@@ -1690,28 +1683,59 @@ public class MainViewModel : ViewModelBase
     private async Task FollowUpOnEditAsync(BackupSet saved, EditFollowUp edit, bool asked)
     {
         var row = RowFor(saved.Id);
-        if (row is { IsWorking: true })
+        bool sources = SourcesToReconcile(saved, edit.Before, edit.ChangedPaths);
+        bool retention = RetentionChanged(saved, edit.RetentionBefore);
+        // A finished backup's panel too, until it is dismissed: what the offers
+        // start would take its place, and its list of failed files with it.
+        if (row is { IsRunning: true })
         {
-            bool sources = _settings.ReconcileMode != Core.Models.ReconcileAfterEditMode.Never
-                           && edit.ChangedPaths.Count > 0
-                           && !SourceSelection.SameChoices(edit.Before, saved.SourceSelections ?? []);
-            bool retention = saved.JobOptions?.BackupRoot() is not null
-                             && RetentionSignature(saved.JobOptions) != edit.RetentionBefore;
             row.FollowUp = sources || retention ? edit : null;
-            StatusText = $"Saved \"{saved.Name}\". "
-                         + (row.BusyActivity is { } activity
-                             ? $"It is still {activity}; its progress is on its row in the list."
-                             : "Its backup goes on without what you excluded or unticked.")
-                         + (row.HasFollowUp ? " Its row then offers to update what is backed up." : "");
+            string offer = !row.HasFollowUp ? ""
+                : row.IsWorking ? " Its row then offers to update what is backed up."
+                : " Dismiss the results on its row, and it offers to update what is backed up.";
+            StatusText = $"Saved \"{saved.Name}\"."
+                         + (row.BusyActivity is { } activity ? $" It is still {activity}; its progress is on its row in the list."
+                             : row.IsWorking ? " Its backup goes on without what you excluded or unticked." : "")
+                         + offer;
             return;
         }
 
         if (row is not null)
             row.FollowUp = null;
-        await ReconcileDestinationAfterEditAsync(saved, edit.Before, edit.ChangedPaths, asked);
-        // After the sources, whose removal can take some of those versions with it.
+        // The versions after the sources, whose removal can take some of them along.
+        if (sources && await ReconcileDestinationAfterEditAsync(saved, edit.Before, edit.ChangedPaths, asked)
+            && retention && row is not null)
+        {
+            // A backup of the added files has the set, or is about to.
+            row.FollowUp = new EditFollowUp(saved.SourceSelections ?? [], [], edit.RetentionBefore);
+            return;
+        }
         await OfferToRemoveVersionsNoLongerKeptAsync(saved, edit.RetentionBefore);
     }
+
+    /// <summary>
+    /// Whether a saved edit changed what the set backs up, and the user's setting
+    /// has the backup reconciled with it.
+    /// </summary>
+    /// <remarks>
+    /// Every real change of coverage is recorded in <paramref name="changedPaths"/>
+    /// as it is made (see <c>SourceSelectionViewModel.RequestSelectionSettle</c> and
+    /// <c>ApplyAutoIncludeNew</c>; a bulk select or deselect records the virtual
+    /// root as an empty path). With none, the trees differ only in how they are
+    /// written, and there is no call for a scan of hundreds of thousands of files.
+    /// </remarks>
+    private bool SourcesToReconcile(
+        BackupSet saved, IReadOnlyList<SourceSelection> before, IReadOnlyCollection<string> changedPaths)
+        => _settings.ReconcileMode != Core.Models.ReconcileAfterEditMode.Never
+           && changedPaths.Count > 0
+           && !SourceSelection.SameChoices(before, saved.SourceSelections ?? []);
+
+    /// <summary>
+    /// Whether a saved edit changed which versions the set keeps. Not for a disc
+    /// set, which keeps no history folder.
+    /// </summary>
+    private static bool RetentionChanged(BackupSet saved, string before)
+        => saved.JobOptions?.BackupRoot() is not null && RetentionSignature(saved.JobOptions) != before;
 
     /// <summary>The row's "Update its backup now" link.</summary>
     private async Task UpdateAfterEditAsync(BackupSetRowViewModel row)
@@ -1750,7 +1774,8 @@ public class MainViewModel : ViewModelBase
     /// covers but the old one didn't.
     /// </summary>
     /// <param name="asked">Scan without asking first, though the setting says to ask.</param>
-    private async Task ReconcileDestinationAfterEditAsync(
+    /// <returns>Whether it started a backup of the added files.</returns>
+    private async Task<bool> ReconcileDestinationAfterEditAsync(
         BackupSet backupSet,
         IReadOnlyList<Core.Models.SourceSelection> originalSelections,
         IReadOnlyCollection<string> changedPaths,
@@ -1759,55 +1784,20 @@ public class MainViewModel : ViewModelBase
         var newSelections = backupSet.SourceSelections
             ?? new List<Core.Models.SourceSelection>();
 
-        // Fast path: if the source selection is unchanged from when the dialog
-        // opened, there is nothing to reconcile — no folders were dropped or
-        // added - a save that changed only settings. Skip all the catalog work
-        // below in that case.
-        if (SourceSelection.SameChoices(originalSelections, newSelections))
-            return;
-
-        // Second fast path: the trees differ, but ONLY because of
-        // display-only state — the user expanded/collapsed folders while browsing,
-        // which ToModel persists as IsExpanded so the tree reopens the same way.
-        // Expansion can neither add nor remove a covered file, and every real
-        // coverage change (a checkbox toggle, or an auto-include-new toggle) is
-        // recorded into changedPaths at the moment it happens (see
-        // SourceSelectionViewModel.RequestSelectionSettle and the ApplyAutoIncludeNew
-        // -> _recordChangedPath wiring; a bulk select/deselect-all records the
-        // virtual root as an empty path).  So if nothing was recorded, the edit
-        // touched no selection at all — skip the (potentially huge, hundreds of
-        // thousands of files) catalog + filesystem scans that would otherwise fire
-        // just because the user opened a few folders to look around.
-        if (changedPaths.Count == 0)
-            return;
-
-        // A real coverage change was made and saved.  Whether we scan/reconcile
-        // now is up to the user's ReconcileMode setting:
-        //   Never  — skip; added/removed folders sync on the next full backup.
-        //   Always — reconcile silently.
-        //   Ask    — prompt first, so a large edit doesn't kick off a long scan
-        //            without consent (the default).
-        switch (_settings.ReconcileMode)
-        {
-            case Core.Models.ReconcileAfterEditMode.Never:
-                return;
-            case Core.Models.ReconcileAfterEditMode.Ask when !asked:
-                var answer = MessageBox.Show(
-                    $"You changed which folders \"{backupSet.Name}\" backs up.\n\n" +
-                    "Scan the affected folders now to back up ones you added and " +
-                    "remove copies of ones you dropped?\n\n" +
-                    "You can skip this and let the changes sync on the next full " +
-                    "backup instead.",
-                    "Update backup",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question);
-                if (answer != MessageBoxResult.Yes)
-                    return;
-                break;
-            case Core.Models.ReconcileAfterEditMode.Always:
-            default:
-                break;
-        }
+        // The user's ReconcileMode setting: Never has not come here
+        // (SourcesToReconcile), Always scans silently, and Ask, the default, asks
+        // first, so that a large edit doesn't kick off a long scan without consent.
+        if (_settings.ReconcileMode == Core.Models.ReconcileAfterEditMode.Ask && !asked
+            && MessageBox.Show(
+                $"You changed which folders \"{backupSet.Name}\" backs up.\n\n" +
+                "Scan the affected folders now to back up ones you added and " +
+                "remove copies of ones you dropped?\n\n" +
+                "You can skip this and let the changes sync on the next full " +
+                "backup instead.",
+                "Update backup",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return false;
 
         // Show a cancellable progress dialog (instead of a busy cursor) while we
         // scan the catalog for dropped files: it says exactly what it's doing and
@@ -1853,7 +1843,7 @@ public class MainViewModel : ViewModelBase
         if (!completed)
         {
             StatusText = "Cancelled — no destination files were changed.";
-            return;
+            return false;
         }
 
         var removed = scan.Removed;
@@ -1864,8 +1854,8 @@ public class MainViewModel : ViewModelBase
         if (removed.Count > 0)
             await PromptAndPurgeRemovedAsync(backupSet, removed);
 
-        if (addedRoots.Count > 0)
-            await PromptAndBackupAddedAsync(backupSet, addedRoots, originalSelections, newSelections);
+        bool backingUp = addedRoots.Count > 0
+            && await PromptAndBackupAddedAsync(backupSet, addedRoots, originalSelections, newSelections);
 
         // Say so when the scan found nothing. A toggle that nets out to no change
         // (untick a folder, tick it again before closing) legitimately produces
@@ -1876,6 +1866,7 @@ public class MainViewModel : ViewModelBase
             StatusText =
                 $"No coverage changes to reconcile for \"{backupSet.Name}\" — "
                 + "nothing was added or dropped.";
+        return backingUp;
     }
 
     /// <summary>
@@ -2269,11 +2260,8 @@ public class MainViewModel : ViewModelBase
     /// <param name="retentionBefore"><see cref="RetentionSignature"/> of the editor as it opened.</param>
     private async Task OfferToRemoveVersionsNoLongerKeptAsync(BackupSet set, string retentionBefore)
     {
-        var opts = set.JobOptions;
-        if (opts is null || RetentionSignature(opts) == retentionBefore)
+        if (!RetentionChanged(set, retentionBefore) || set.JobOptions is not { } opts)
             return;
-        if (opts.BackupRoot() is null)
-            return; // A disc set keeps no history folder.
 
         try
         {
@@ -2282,10 +2270,10 @@ public class MainViewModel : ViewModelBase
             if (!await _catalog.HasFileRecordsAsync(set.Id))
                 return;
 
-            // Not while something else works on the set - a backup the source
-            // reconcile just started, say: the scan can build the index under the
-            // set's write lock, and Remove would be refused after the review.
-            if (RowFor(set.Id) is { IsWorking: true } busyRow)
+            // Not while something else works on the set: the scan can build the index
+            // under the set's write lock, and Remove would be refused after the
+            // review.
+            if (RowFor(set.Id) is { IsRunning: true } busyRow)
             {
                 busyRow.FollowUp = new EditFollowUp(set.SourceSelections ?? [], [], retentionBefore)
                     .Since(busyRow.FollowUp);
@@ -2546,7 +2534,8 @@ public class MainViewModel : ViewModelBase
     /// kick off an immediate incremental backup; declining leaves them for the
     /// next scheduled or manual backup.
     /// </summary>
-    private async Task PromptAndBackupAddedAsync(
+    /// <returns>Whether it started one, which goes on after this returns.</returns>
+    private async Task<bool> PromptAndBackupAddedAsync(
         BackupSet backupSet,
         List<string> addedRoots,
         IReadOnlyList<Core.Models.SourceSelection> originalSelections,
@@ -2597,7 +2586,7 @@ public class MainViewModel : ViewModelBase
 
         // Cancelled the scan — leave the added folders for the next backup.
         if (!completed)
-            return;
+            return false;
 
         var addedFiles = scan.Added;
 
@@ -2634,9 +2623,11 @@ public class MainViewModel : ViewModelBase
                 {
                     var coveredRow = BackupSets.FirstOrDefault(s => s.Id == backupSet.Id);
                     if (coveredRow is not null)
+                    {
                         _ = RunIncrementalFlowAsync(coveredRow, forceReview: false);
-                    else
-                        StatusText = "Couldn't start backup — the set is no longer listed.";
+                        return true;
+                    }
+                    StatusText = "Couldn't start backup — the set is no longer listed.";
                 }
                 else
                 {
@@ -2644,14 +2635,14 @@ public class MainViewModel : ViewModelBase
                         $"{scan.AlreadyCovered:N0} file(s) in the added folder(s) were already "
                         + "covered — they'll be included in the next backup.";
                 }
-                return;
+                return false;
             }
 
             StatusText = scan.Scanned == 0
                 ? "The folder(s) you added contain no files yet — nothing to back up."
                 : $"Scanned {scan.Scanned:N0} file(s) in the added folder(s); none of them are "
                   + "covered by the set's selection, so there is nothing to back up.";
-            return;
+            return false;
         }
 
         var reviewVm = ReviewTreeViewModel.ForAdditions(addedFiles);
@@ -2662,13 +2653,13 @@ public class MainViewModel : ViewModelBase
         };
 
         if (dialog.ShowDialog() != true)
-            return;
+            return false;
 
         var row = BackupSets.FirstOrDefault(s => s.Id == backupSet.Id);
         if (row is null)
         {
             StatusText = "Couldn't start backup — the set is no longer listed.";
-            return;
+            return false;
         }
 
         // Back up exactly the files just enumerated, rather than re-scanning every
@@ -2676,6 +2667,7 @@ public class MainViewModel : ViewModelBase
         _ = RunIncrementalFlowAsync(
             row, forceReview: false,
             onlyThesePaths: addedFiles.Select(f => f.SourcePath).ToList());
+        return true;
     }
 
     /// <summary>
@@ -4089,6 +4081,11 @@ public class MainViewModel : ViewModelBase
                     $"\"{row.Name}\" is {activity} right now, so it can't be backed up "
                     + "yet. Back it up when that has finished.",
                     "Backup", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                StatusText = $"\"{row.Name}\" is backing up already, or shows the results of its last backup: "
+                             + "back it up when that is done.";
             }
             return;
         }
