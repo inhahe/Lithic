@@ -2200,7 +2200,7 @@ public sealed class BackupWorker : BackgroundService
 
             state.LastRunUtc = DateTime.UtcNow;
             RecordHeldRetries(state, paths, result.FailedFiles, startedUtc);
-            LogExcludedSincePlanned(set, result);
+            LogNotesOf(set, result);
 
             if (result.Success)
             {
@@ -2763,11 +2763,7 @@ public sealed class BackupWorker : BackgroundService
 
             state.LastRunUtc = DateTime.UtcNow;
             RecordFullRunHeldRetries(state, diff, result.FailedFiles, startedUtc);
-            LogExcludedSincePlanned(set, result);
-            if (result.ExpiredVersionsRemoved > 0)
-                _logger.LogInformation(
-                    "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep were removed.",
-                    set.Name, result.ExpiredVersionsRemoved);
+            LogNotesOf(set, result);
 
             if (result.Success)
             {
@@ -3024,9 +3020,16 @@ public sealed class BackupWorker : BackgroundService
         }
     }
 
-    /// <summary>Say how many files a run left alone because of a save made while it was going on.</summary>
-    private void LogExcludedSincePlanned(BackupSet set, BackupResult result)
+    /// <summary>
+    /// Say what a run did besides copying: how many expired versions it removed, and
+    /// how many files it left alone because of a save made while it was going on.
+    /// </summary>
+    private void LogNotesOf(BackupSet set, BackupResult result)
     {
+        if (result.ExpiredVersionsRemoved > 0)
+            _logger.LogInformation(
+                "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep were removed.",
+                set.Name, result.ExpiredVersionsRemoved);
         if (result.FilesExcludedSincePlanned > 0)
             _logger.LogInformation(
                 "\"{Name}\": {Count} file(s) were left out of this backup, excluded or unticked since it was planned.",

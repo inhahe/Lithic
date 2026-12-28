@@ -1906,9 +1906,14 @@ call the engine with an empty plan as well. (A targeted run looks only at the
 paths it wrote.) The pass reads the earlier versions through their index: 65,000 on
 a real set take 0.5 s, or 3 s when not in memory, after a source scan of minutes.
 It does not touch the destination unless one has expired. A run with nothing to
-copy has not touched it before then either, and the drive may have been unplugged
-since the scan began, so a file counts as deleted only while the backup folder
-itself is there (`IsGoneFrom`).
+copy has not touched it before then either, which asks two things of the pass:
+- The drive may have been unplugged since the scan began. A file that is not there
+  counts as deleted only when the folder it was in can be opened (`IsGone`,
+  `IsInReach`): a mount folder or a junction is still listed when the drive it
+  leads to is away. Else the pass ends.
+- It begins a `DestinationWrites` of its own, for the copies it makes of expired
+  content that a reference still needs. Without one their flush fails, and the
+  expired version stays, to be copied again by every run.
 
 **Earlier versions have an index of their own.** `IX_Files_ActivePrevious` is a
 partial index on live rows whose `DiscPath` contains `_prev` (a superset of

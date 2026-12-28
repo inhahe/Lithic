@@ -2140,17 +2140,39 @@ public class DirectoryBackupService
         => () => progress?.Report(new BackupProgress { StatusMessage = WaitingForOtherWriterMessage });
 
     /// <summary>
-    /// Whether a stored file is gone from the backup folder. Not when the folder
-    /// is gone itself: a drive that was unplugged has the file still.
+    /// Whether <paramref name="folder"/> is there to read. Opened to tell: a mount
+    /// folder or a junction is still listed when the drive it leads to is away.
     /// </summary>
-    private static bool IsGoneFrom(string targetDirectory, string storedPath)
-        => !File.Exists(storedPath) && Directory.Exists(targetDirectory);
+    private static bool IsInReach(string folder)
+    {
+        using var opened = VolumeWatch.Open(folder);
+        return opened is not null;
+    }
+
+    /// <summary>
+    /// Whether a stored file that is not there is gone, rather than on a drive that
+    /// is away: the folder it was in is in reach, or, where that is gone too, the
+    /// nearest one above it that is not, up to the backup folder.
+    /// </summary>
+    private static bool IsGone(string targetDirectory, string missingFile)
+    {
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
+        for (string? folder = Path.GetDirectoryName(Path.GetFullPath(missingFile));
+             folder is not null && folder.Length >= root.Length;
+             folder = Path.GetDirectoryName(folder))
+        {
+            if (Directory.Exists(folder))
+                return IsInReach(folder);
+        }
+        return false;
+    }
 
     /// <summary>
     /// The retention pass: delete the earlier versions the set's settings no longer
     /// keep, and retire their records. It reads only the catalog until it has found
     /// one, so it wakes no destination for nothing. A failure ends it and is not
-    /// reported: whatever it left, the next full backup's pass finds again.
+    /// reported, nor is a destination that is away: whatever it left, the next full
+    /// backup's pass finds again.
     /// </summary>
     /// <param name="retentionTiers">What a set without tier sets goes by (<see cref="LiveExclusions.Retention"/>).</param>
     /// <param name="exclusions">The run's, for the retention settings as saved now.</param>
@@ -2180,7 +2202,9 @@ public class DirectoryBackupService
         // backup's pass.
         bool settingsKnown = await exclusions.RefreshAsync(ct);
         var (tierSetOf, retentionKey) = exclusions.Retention;
-        bool SettingsSavedAgain() => exclusions.Retention.Key != retentionKey;
+        // Set once a stored file is found to be on a drive that is away.
+        bool destinationAway = false;
+        bool MustStop() => destinationAway || exclusions.Retention.Key != retentionKey;
         bool hasRetention = settingsKnown
             && (tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0));
         if (hasRetention)
@@ -2238,6 +2262,8 @@ public class DirectoryBackupService
                         done => reading.Advance(done, ""), pauseEvent, ct);
                     toDelete = expired;
                 }
+                if (toDelete.Count == 0 || !IsInReach(targetDirectory))
+                    return 0;
 
                 // References first. The guard below takes an expired reference for gone
                 // when it lets go of the plain copy it resolves to, and the pass can
@@ -2271,6 +2297,10 @@ public class DirectoryBackupService
                 var promotions = new Dictionary<string, (Promotion Promotion, List<(FileRecord Record, string Path)> Waiting)>(
                     StringComparer.OrdinalIgnoreCase);
                 long promotedBytes = 0;
+                // Those copies are writes like the copy loop's, which this pass may
+                // follow or not.
+                var suspect = SuspectWrites.Load(_catalog.DataDirectory, targetDirectory);
+                using var writes = DestinationWrites.Begin(targetDirectory, suspect);
                 // Expired copies to delete, a transaction's worth at a time.
                 var deletions = new List<(FileRecord Record, string Path)>();
                 // The record the pass has reached, for the progress line.
@@ -2300,7 +2330,7 @@ public class DirectoryBackupService
                     // Not cancellable from here, so a deletion made is recorded.
                     foreach (var (record, storedPath) in batch)
                     {
-                        if (SettingsSavedAgain())
+                        if (MustStop())
                             break;
                         removing.Advance(removingAt, storedPath);
                         if (!record.IsFileRef && !record.IsDeduped && !string.IsNullOrEmpty(record.Hash)
@@ -2319,7 +2349,8 @@ public class DirectoryBackupService
                         {
                             // leave file + record consistent; retry next run
                         }
-                        if (IsGoneFrom(targetDirectory, storedPath))
+                        bool there = File.Exists(storedPath);
+                        if (!there && IsGone(targetDirectory, storedPath))
                         {
                             record.IsDeleted = true;
                             gone.Add(record.Id);
@@ -2327,11 +2358,13 @@ public class DirectoryBackupService
                         else
                         {
                             toDeleteIds.Remove(record.Id);   // stays, and what it resolves to with it
+                            destinationAway = !there;
                         }
                     }
                     if (gone.Count > 0)
                         await _catalog.MarkFileRecordsDeletedByIdsAsync(backupSetId, gone, CancellationToken.None);
                     tx.Complete();
+                    tx.Dispose();   // which commits: only then are they removed
                     removed += gone.Count;
                 }
 
@@ -2369,7 +2402,7 @@ public class DirectoryBackupService
 
                 try
                 {
-                for (int i = 0; i < toDelete.Count && !SettingsSavedAgain(); i++)
+                for (int i = 0; i < toDelete.Count && !MustStop(); i++)
                 {
                     var fileRecord = toDelete[i];
                     removingAt = i;
@@ -2438,7 +2471,7 @@ public class DirectoryBackupService
                     if (deletions.Count >= DeletionsPerTransaction)
                         await DeleteQueuedAsync();
                 }
-                if (!SettingsSavedAgain())
+                if (!MustStop())
                     await SettleAsync();
                 } // try (promotions pending)
                 finally
@@ -2447,6 +2480,7 @@ public class DirectoryBackupService
                     // references unchanged, the bytes they came from kept.
                     foreach (var (promotion, _) in promotions.Values)
                         promotion.TakeBack();
+                    suspect.Save();
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

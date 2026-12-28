@@ -331,7 +331,8 @@ internal static class Program
     /// §30. A full backup with nothing to copy removes the versions that have
     /// expired, as any other does: a set whose files have stopped changing would
     /// keep them for good. It does not touch the destination for nothing, and one
-    /// that is away loses no record.
+    /// that is away - or a link in it to a drive that is - loses no record. Content
+    /// a reference still needs is given to it first.
     /// </summary>
     static async Task NothingToCopyAsync(string root)
     {
@@ -361,7 +362,8 @@ internal static class Program
         }
         Check(Earlier() == 4 && await LiveEarlier() == 4, $"set-up: a file with 4 earlier versions ({Earlier()})");
 
-        var targeted = await svc.ExecuteTargetedAsync(job(), target, [file], one, CancellationToken.None);
+        var targeted = await svc.ExecuteAsync(job(), target, one, null, CancellationToken.None,
+            precomputedDiff: new BackupDiff(), scopeRetentionToBackedUpFiles: true);
         Check(targeted.ExpiredVersionsRemoved == 0 && Earlier() == 4, "a targeted run with nothing to copy leaves them to the next full one");
 
         using (var cts = new CancellationTokenSource())
@@ -379,6 +381,29 @@ internal static class Program
             $"with the destination away, no version is taken for deleted ({await LiveEarlier()} of 4 still listed)");
         await MoveAsync(away, target);
 
+        // A junction whose target is gone is as a mount folder whose drive is.
+        foreach (var (link, what) in new[]
+                 {
+                     (target, "the destination a mount folder"),
+                     (Path.Combine(target, file[..1] + "_prev"), "its history folder a junction"),
+                 })
+        {
+            string drive = Path.Combine(root, "idle-drive");
+            await MoveAsync(link, drive);
+            using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+                   {
+                       ArgumentList = { "/c", "mklink", "/J", link, drive }, CreateNoWindow = true, RedirectStandardOutput = true,
+                   })!)
+                await mklink.WaitForExitAsync();
+            int through = Earlier();
+            await MoveAsync(drive, away);
+            result = await Run(one);
+            Check(through == 4 && Directory.Exists(link) && result.ExpiredVersionsRemoved == 0 && await LiveEarlier() == 4,
+                $"nor with {what} whose drive is away ({await LiveEarlier()} of 4 still listed)");
+            Directory.Delete(link);
+            await MoveAsync(away, link);
+        }
+
         result = await Run(one);
         Check(result is { Success: true, ExpiredVersionsRemoved: 3, DiscsWritten: 0, BytesWritten: 0 } && Earlier() == 1 && await LiveEarlier() == 1,
             $"with it back, the 3 no longer kept go ({result.ExpiredVersionsRemoved} removed, {Earlier()} left)");
@@ -391,6 +416,36 @@ internal static class Program
         Check(result is { Success: true, ExpiredVersionsRemoved: 0 } && !looked && !Directory.Exists(target),
             "with none expired, the destination is not touched");
         await MoveAsync(away, target);
+
+        // Two files with the same content: one is stored, the other a reference to
+        // it. The stored one changes, so that only its first version, expired
+        // before long, has what the reference resolves to.
+        string dupSource = Path.Combine(root, "idle-dup-src"), dupTarget = Path.Combine(root, "idle-dup-dst");
+        Directory.CreateDirectory(dupSource);
+        Directory.CreateDirectory(dupTarget);
+        var (dupRepo, dupSet, dupJob) = await DedupSetAsync(root, "idle-dup", dupSource, dupTarget);
+        using var __ = dupRepo;
+        var dupService = new DirectoryBackupService(dupRepo, new FileScanner(dupRepo), new VersionRetentionService(dupRepo));
+        string shared = new('s', 5000);
+        foreach (string name in new[] { "a.bin", "b.bin" })
+            File.WriteAllText(Path.Combine(dupSource, name), shared);
+        await dupService.ExecuteAsync(dupJob(), dupTarget, all, null, CancellationToken.None);
+        List<string> References() => Directory.EnumerateFiles(dupTarget, "*.fileref", SearchOption.AllDirectories).ToList();
+        string reference = References().Single();
+        string stored = Path.GetFileName(reference).StartsWith("a.bin", StringComparison.Ordinal) ? "b.bin" : "a.bin";
+        for (int v = 1; v < 4; v++)
+        {
+            File.WriteAllText(Path.Combine(dupSource, stored), new string((char)('0' + v), 100 + v));
+            await dupService.ExecuteAsync(dupJob(), dupTarget, all, null, CancellationToken.None);
+        }
+        result = await dupService.ExecuteAsync(dupJob(), dupTarget, one, null, CancellationToken.None, precomputedDiff: new BackupDiff());
+        string given = reference[..^".fileref".Length];
+        Check(result.ExpiredVersionsRemoved == 2 && References().Count == 0 && File.Exists(given) && File.ReadAllText(given) == shared
+              && !Directory.EnumerateFiles(dupTarget, stored + ".v1", SearchOption.AllDirectories).Any(),
+            $"an expired version a reference needs goes too, its content given to the reference ({result.ExpiredVersionsRemoved} of 2 removed, {References().Count} reference(s) left)");
+        var recorded = (await dupRepo.GetAllFilesForBackupSetAsync(dupSet.Id)).Where(r => !r.IsDeleted).ToList();
+        Check(recorded.All(r => !r.IsFileRef && File.Exists(Path.Combine(dupTarget, r.DiscPath))),
+            $"and every version listed is there ({recorded.Count})");
     }
 
     /// <summary>Rename a folder, trying again while something else (a scanner) has a file in it open.</summary>

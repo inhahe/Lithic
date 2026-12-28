@@ -38,7 +38,8 @@
 //          change already queued in it.
 //      C20 a set switched off while another set's backup holds the pass is not
 //          backed up when its turn comes.
-//      C22 a full backup that finds nothing to back up removes expired versions.
+//      C22 a full backup that finds nothing to back up removes expired versions;
+//          a continuous one says how many it removed, too.
 //   D. HeldFileRetries, the schedule of those tries: escalation, giving up,
 //      a change starting the tries over, a run ending them, a full
 //      destination ending none, a run that throws putting them off.
@@ -1302,6 +1303,10 @@ async Task PartC()
         bool removed = await WaitUntil(() => rig.Log.Count("2 earlier version(s) its retention settings no longer keep were removed") > 0, TimeSpan.FromSeconds(20));
         Check(before == 3 && idle && removed && Earlier() == 1 && rig.Log.Count("Backup completed for") == 0,
             $"C22 a full backup with nothing to back up removes the versions that expired ({before} earlier, then {Earlier()}; idle {idle}, said {removed})");
+        File.WriteAllText(Path.Combine(src, "f.txt"), new string('w', 200));
+        bool said = await WaitUntil(() => rig.Log.Count("1 earlier version(s) its retention settings no longer keep were removed") > 0, TimeSpan.FromSeconds(150));
+        Check(said && Earlier() == 1 && rig.Log.Count("Continuous backup for") > 0,
+            $"C22 and a continuous backup says what it removed ({Earlier()} earlier, said {said})");
         await rig.DisposeAsync();
     }
 

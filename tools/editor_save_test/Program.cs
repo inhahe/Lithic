@@ -747,6 +747,39 @@ internal static class Program
               && pruned == idle + " Removed 2 earlier version(s) the retention settings no longer keep.",
             $"a backup with nothing to copy removes expired versions, and says so (\"{pruned}\")");
 
+        // One that copies says so too, on the row: its panel closes at once.
+        File.WriteAllText(changing, new string('c', 60));
+        string copiedToo = await BackUpAsync();
+        Check(copiedToo == "Backup completed. Removed 1 earlier version(s) the retention settings no longer keep.",
+            $"and so does one that copies (\"{copiedToo}\")");
+
+        // Aborted while it removes them: held up by the set's write lock.
+        async Task KeepAsync(int versions)
+        {
+            var saved = await DbSetAsync();
+            saved.JobOptions!.TierSets.First(t => t.Name == "Default").Tiers = [new() { MaxAge = null, MaxVersions = versions }];
+            await _observer.UpdateBackupSetAsync(saved);
+        }
+        await KeepAsync(5);
+        File.WriteAllText(changing, new string('c', 61));
+        await BackUpAsync();
+        await KeepAsync(1);
+        int kept = Versions();
+        string aborted;
+        using (new FileStream(Path.Combine(_root, "sets", $"set-{_setId}.db.writelock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            row.LastResultText = "";
+            _vm.SetBackupCommand.Execute(row);
+            bool waiting = await WaitFor(() => row.IsRunning && row.RunningStatusText.Contains("Waiting", StringComparison.Ordinal), 30000);
+            string at = row.RunningStatusText;
+            row.ScanCts?.Cancel();
+            await WaitFor(() => !row.IsRunning, 10000);
+            aborted = row.LastResultText;
+            Check(waiting && kept == 2 && Versions() == 2
+                  && aborted == idle + " Removing expired earlier versions was stopped; the next backup goes on with it.",
+                $"stopped there (\"{at}\"), it still says what the backup found (\"{aborted}\")");
+        }
+
         Directory.Delete(many, recursive: true);
     }
 

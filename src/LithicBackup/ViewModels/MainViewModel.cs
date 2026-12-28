@@ -3856,40 +3856,33 @@ public class MainViewModel : ViewModelBase
     /// <summary>
     /// The rest of a directory backup that has nothing to copy: like any full
     /// backup it removes the earlier versions that have expired, and leaves the
-    /// outcome on the row. The row's Abort stops it.
+    /// outcome on the row.
     /// </summary>
     /// <param name="diff">The backup's plan, with no new or changed files in it.</param>
+    /// <param name="cancel">What the row's Abort cancels.</param>
     private async Task FinishWithNothingToCopyAsync(
-        BackupSetRowViewModel row, BackupJob job, BackupDiff diff, CancellationToken ct)
+        BackupSetRowViewModel row, BackupJob job, BackupDiff diff, CancellationTokenSource cancel)
     {
-        bool over = false;
-        var progress = new Progress<BackupProgress>(p =>
-        {
-            // Over: this one was still queued when it ended.
-            if (over || p.StatusMessage is not { } phase)
-                return;
-            row.RunningStatusText = StatusText = p.PhaseFilesTotal > 0
-                ? $"{phase} ({p.PhaseFilesDone:N0} of {p.PhaseFilesTotal:N0}): {p.CurrentFile}"
-                : phase;
-        });
-        BackupResult result;
+        string outcome = BuildNothingToBackUpMessage(diff.DeletedFiles.Count);
+        StatusText = "";
         try
         {
-            result = await Task.Run(() => _directoryBackupService.ExecuteAsync(
-                job, job.TargetDirectory!, VersionRetentionService.FlatTiersOf(job.RetentionTiers), progress, ct,
-                precomputedDiff: diff));
+            var result = await RunOnRowAsync(row, "Nothing to copy", progress => _directoryBackupService.ExecuteAsync(
+                job, job.TargetDirectory!, VersionRetentionService.FlatTiersOf(job.RetentionTiers),
+                new SyncProgress<BackupProgress>(p => progress.Report(new ProgressReport(p.PhaseFilesTotal > 0
+                    ? $"{p.StatusMessage} ({p.PhaseFilesDone:N0} of {p.PhaseFilesTotal:N0}): {p.CurrentFile}"
+                    : p.StatusMessage ?? ""))),
+                cancel.Token, precomputedDiff: diff), cancel);
+            if (NotesOf(result) is { Length: > 0 } notes)
+                outcome += " " + notes;
         }
-        finally
+        catch (OperationCanceledException)
         {
-            over = true;
+            // The backup had found all there was to find: only this was stopped.
+            outcome += " Removing expired earlier versions was stopped; the next backup goes on with it.";
         }
-        string message = BuildNothingToBackUpMessage(diff.DeletedFiles.Count);
-        ShowNoOpCompletion(row, ExpiredNote(result) is { Length: > 0 } note ? $"{message} {note}" : message);
+        ShowNoOpCompletion(row, outcome);
     }
-
-    /// <summary>What a finished run says of the expired versions it removed; empty when there were none.</summary>
-    private static string ExpiredNote(BackupResult result) => result.ExpiredVersionsRemoved == 0 ? ""
-        : $"Removed {result.ExpiredVersionsRemoved:N0} earlier version(s) the retention settings no longer keep.";
 
     /// <summary>
     /// Record the outcome of a run that did nothing (no new/changed files, or a
@@ -4006,7 +3999,7 @@ public class MainViewModel : ViewModelBase
         }
 
         var targetDir = job.TargetDirectory;
-        var tiers = job.RetentionTiers;
+        var tiers = VersionRetentionService.FlatTiersOf(job.RetentionTiers);
 
         CrashLogger.Log(null,
             $"GUI: targeted backup for \"{row.Name}\" → {targetDir}: "
@@ -4029,7 +4022,7 @@ public class MainViewModel : ViewModelBase
         {
             row.LastResultIsError = progressVm.HasFailedFiles
                 || progressVm.StatusText.Contains("failed", StringComparison.OrdinalIgnoreCase);
-            row.LastResultText = WithAdvisory(resultText ?? progressVm.StatusText, progressVm);
+            row.LastResultText = WithNotes(resultText ?? progressVm.StatusText, progressVm);
             CrashLogger.Log(null,
                 $"GUI: targeted backup for \"{row.Name}\" finished"
                 + (row.LastResultIsError ? " WITH ERRORS" : "") + $": {row.LastResultText}");
@@ -4065,8 +4058,7 @@ public class MainViewModel : ViewModelBase
             resultText = failed > 0
                 ? $"Backed up {FormatBytes(result.BytesWritten)} of added files, {failed:N0} failed."
                 : $"Backed up {paths.Count:N0} added file(s) ({FormatBytes(result.BytesWritten)}).";
-            progressVm.CompleteBurn(result.Success, "",
-                $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result), result.FailedFiles);
+            progressVm.CompleteBurn(result.Success, "", DetailOf(result, progressVm), result.FailedFiles);
             StatusText = resultText;
 
             // A clean run goes straight to the row's result line; with failures
@@ -4323,7 +4315,7 @@ public class MainViewModel : ViewModelBase
                     // A full check that found everything backed up: the user has
                     // run a backup, as far as a hold on automated ones goes.
                     await AfterManualFullBackupAsync(row, nothingToBackUp: true);
-                    await FinishWithNothingToCopyAsync(row, job, diff, scanToken);
+                    await FinishWithNothingToCopyAsync(row, job, diff, row.ScanCts);
                     return;
                 }
 
@@ -4375,7 +4367,7 @@ public class MainViewModel : ViewModelBase
                     int selectedFiles = diff.NewFiles.Count + diff.ChangedFiles.Count;
                     if (selectedFiles == 0)
                     {
-                        await FinishWithNothingToCopyAsync(row, job, diff, scanToken);
+                        await FinishWithNothingToCopyAsync(row, job, diff, row.ScanCts);
                         return;
                     }
 
@@ -5003,7 +4995,7 @@ public class MainViewModel : ViewModelBase
             // line so it stays visible after the panel is dismissed.
             row.LastResultIsError = progressVm.HasFailedFiles
                 || progressVm.StatusText.Contains("failed", StringComparison.OrdinalIgnoreCase);
-            row.LastResultText = WithAdvisory(progressVm.StatusText, progressVm);
+            row.LastResultText = WithNotes(progressVm.StatusText, progressVm);
 
             CrashLogger.Log(null,
                 $"GUI: backup for \"{row.Name}\" finished"
@@ -5080,17 +5072,29 @@ public class MainViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// A line for a finished run's detail when it left files out because they were
-    /// excluded or unticked after it was planned, which is logged as well; empty
-    /// otherwise.
+    /// What a finished run did besides copying, in sentences: files it left out,
+    /// excluded or unticked after it was planned, and expired versions it removed.
+    /// Empty when there is nothing to say.
     /// </summary>
-    private static string LeftOutNote(BackupSetRowViewModel row, BackupResult result)
+    private static string NotesOf(BackupResult result)
     {
-        if (result.FilesExcludedSincePlanned == 0)
-            return "";
-        string note = $"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded or unticked after the backup started";
-        CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {note}.");
-        return "\n" + note;
+        var notes = new List<string>();
+        if (result.FilesExcludedSincePlanned > 0)
+            notes.Add($"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded or unticked after the backup started.");
+        if (result.ExpiredVersionsRemoved > 0)
+            notes.Add($"Removed {result.ExpiredVersionsRemoved:N0} earlier version(s) the retention settings no longer keep.");
+        return string.Join(" ", notes);
+    }
+
+    /// <summary>
+    /// A finished run's detail, for <paramref name="panel"/>, which also gets its
+    /// notes for the row's result line.
+    /// </summary>
+    private static string DetailOf(BackupResult result, BurnProgressViewModel panel)
+    {
+        panel.ResultNotes = NotesOf(result);
+        string written = $"Data written: {FormatBytes(result.BytesWritten)}";
+        return panel.ResultNotes.Length > 0 ? $"{written}\n{panel.ResultNotes}" : written;
     }
 
     private async Task ExecuteBurnAsync(BackupSetRowViewModel row, BackupPlan plan, BurnProgressViewModel progressVm)
@@ -5116,7 +5120,7 @@ public class MainViewModel : ViewModelBase
                     BlankDiscPrompt.Create(_burner), cts.Token));
 
             string detail = $"Discs written: {result.DiscsWritten}\n" +
-                            $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result);
+                            DetailOf(result, progressVm);
 
             // Past its disc limit, a set is offered a consolidation after a clean
             // backup, run in this panel, which then reports both. The panel runs
@@ -5201,9 +5205,7 @@ public class MainViewModel : ViewModelBase
             // on automated backups before the row reloads.
             await AfterManualFullBackupAsync(row, nothingToBackUp: false);
 
-            string detail = $"Data written: {FormatBytes(result.BytesWritten)}" + LeftOutNote(row, result);
-            if (ExpiredNote(result) is { Length: > 0 } note)
-                detail += "\n" + note;
+            string detail = DetailOf(result, progressVm);
 
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Directory backup completed." : "Directory backup completed with errors.";
@@ -6330,7 +6332,7 @@ public class MainViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// Run the work of a row held by <see cref="BeginRowWork"/>, off the UI thread,
+    /// Run the work of a held row (<see cref="BeginRowWork"/>, or a backup), off the UI thread,
     /// its progress on the row's status line, not in a dialog over the whole app:
     /// the hold is what keeps other work off the set, and every other set stays
     /// usable meanwhile. It counts as running until it ends, so an exit waits for
@@ -6338,9 +6340,11 @@ public class MainViewModel : ViewModelBase
     /// </summary>
     /// <param name="row">The held row; with none, the progress goes to the status bar.</param>
     /// <param name="label">What the work is, shown before each of its reports ("Removing earlier versions").</param>
-    /// <param name="work">The work, given where to report its progress. It cannot be cancelled.</param>
+    /// <param name="work">The work, given where to report its progress.</param>
+    /// <param name="cancel">What cancels it, for an exit to; null when it cannot be cancelled and is waited for.</param>
     private async Task<T> RunOnRowAsync<T>(
-        BackupSetRowViewModel? row, string label, Func<IProgress<ProgressReport>, Task<T>> work)
+        BackupSetRowViewModel? row, string label, Func<IProgress<ProgressReport>, Task<T>> work,
+        CancellationTokenSource? cancel = null)
     {
         // Made here, on the UI thread, so its reports post back to it. Posted, they
         // can still be queued when this returns - always so when the work ended
@@ -6360,7 +6364,7 @@ public class MainViewModel : ViewModelBase
         var task = Task.Run(() => work(progress));
         try
         {
-            using (Services.RunningWork.Track(task, cancel: null))
+            using (Services.RunningWork.Track(task, cancel))
                 return await task;
         }
         finally
@@ -6511,12 +6515,12 @@ public class MainViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// A finished run's result line, with what its panel advised (that creating
-    /// files on the destination was pathologically slow, say) - which would
+    /// A finished run's result line, with its notes and what its panel advised (that
+    /// creating files on the destination was pathologically slow, say) - which would
     /// otherwise go with the panel.
     /// </summary>
-    private static string WithAdvisory(string result, BurnProgressViewModel progressVm)
-        => string.IsNullOrEmpty(progressVm.AdvisoryText) ? result : $"{result} {progressVm.AdvisoryText}";
+    private static string WithNotes(string result, BurnProgressViewModel progressVm)
+        => string.Join(" ", new[] { result, progressVm.ResultNotes, progressVm.AdvisoryText }.Where(s => !string.IsNullOrEmpty(s)));
 
     /// <summary>Release a row held by <see cref="BeginRowWork"/>, leaving <paramref name="result"/> on it.</summary>
     private static void EndRowWork(BackupSetRowViewModel? row, string result, bool isError)

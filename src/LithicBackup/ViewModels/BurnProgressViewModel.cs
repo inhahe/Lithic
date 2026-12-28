@@ -177,6 +177,12 @@ public class BurnProgressViewModel : ViewModelBase
     }
 
     /// <summary>
+    /// What the row's result line says of the finished run besides its outcome. In
+    /// <see cref="ResultDetail"/> too, but a clean run's panel closes at once.
+    /// </summary>
+    public string ResultNotes { get; set; } = "";
+
+    /// <summary>
     /// Something about the run the user can act on (<see cref="BackupProgress.Advisory"/>),
     /// kept up until the next run starts; empty when there is none.
     /// </summary>

@@ -16,7 +16,14 @@ retention pass"). `excess_versions_test` 30, `worker_idle_test` C22 and
 **With it, a hazard the pass already had:** it took a version's file not being
 there for its deletion. With the drive unplugged after the copy, it retired the
 records of versions still on it, which then took up space nothing listed but a
-scan of the destination. It now asks that the backup folder is there too.
+scan of the destination. It now asks that the folder the file was in can be
+opened, which a mount folder whose drive is away cannot.
+
+**The first version of the fix freed nothing where a duplicate's reference needed
+the expired content** (Opus review, max, of 29d55b8..78946d2). Such content is
+first copied to the reference, and only a run that had copied files had set up
+the flush that must come before the original goes. The flush failed, the copy was
+taken back, and every run copied it again.
 
 ## FIXED: a backup pruned earlier versions by the retention settings it began with, not the saved ones (seen and fixed 2026-12-28)
 
