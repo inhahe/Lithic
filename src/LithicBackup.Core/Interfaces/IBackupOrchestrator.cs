@@ -258,6 +258,12 @@ public class BackupResult
 
     /// <summary>Earlier versions deleted from the destination because the set's retention settings no longer keep them.</summary>
     public int ExpiredVersionsRemoved { get; init; }
+
+    /// <summary>
+    /// Such versions it could not delete - in use, or on a drive that is away - and
+    /// left for the next backup.
+    /// </summary>
+    public int ExpiredVersionsLeft { get; init; }
 }
 
 /// <summary>
@@ -276,6 +282,9 @@ public sealed class BackupCanceledException(
 {
     public IReadOnlyList<FailedFile> FailedFiles { get; } = failedFiles;
     public bool CopyFinished { get; } = copyFinished;
+
+    /// <summary><see cref="BackupResult.ExpiredVersionsRemoved"/>, by the time it was cancelled.</summary>
+    public int ExpiredVersionsRemoved { get; init; }
 }
 
 /// <summary>A file that failed to back up.</summary>

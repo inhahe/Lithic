@@ -1907,10 +1907,13 @@ paths it wrote.) The pass reads the earlier versions through their index: 65,000
 a real set take 0.5 s, or 3 s when not in memory, after a source scan of minutes.
 It does not touch the destination unless one has expired. A run with nothing to
 copy has not touched it before then either, which asks two things of the pass:
-- The drive may have been unplugged since the scan began. A file that is not there
-  counts as deleted only when the folder it was in can be opened (`IsGone`,
-  `IsInReach`): a mount folder or a junction is still listed when the drive it
-  leads to is away. Else the pass ends.
+- The drive may have been unplugged since the scan began. `FileReach.Look` tells a
+  file that is gone from one out of reach by the reason it could not be opened: its
+  folder says that it has no such file, or it cannot be asked. Two questions
+  (`File.Exists`, then its folder) would leave a moment for the drive to come back
+  in, and a mount folder or a junction is still listed when the drive it leads to
+  is away. A folder found out of reach is not asked about again in that pass, the
+  versions elsewhere still go, and the run says how many it could not delete.
 - It begins a `DestinationWrites` of its own, for the copies it makes of expired
   content that a reference still needs. Without one their flush fails, and the
   expired version stays, to be copied again by every run.

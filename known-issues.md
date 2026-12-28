@@ -16,8 +16,8 @@ retention pass"). `excess_versions_test` 30, `worker_idle_test` C22 and
 **With it, a hazard the pass already had:** it took a version's file not being
 there for its deletion. With the drive unplugged after the copy, it retired the
 records of versions still on it, which then took up space nothing listed but a
-scan of the destination. It now asks that the folder the file was in can be
-opened, which a mount folder whose drive is away cannot.
+scan of the destination. It now goes by why the file cannot be opened
+(`FileReach.Look`): only its folder saying that it has no such file counts.
 
 **The first version of the fix freed nothing where a duplicate's reference needed
 the expired content** (Opus review, max, of 29d55b8..78946d2). Such content is

@@ -141,14 +141,10 @@ public class VersionRetentionService
             if (options.TierSets.Any(t => t.KeepsNoHistory))
                 keepsNoHistory = path => resolver(path).KeepsNoHistory;
         }
-        else if (options.RetentionTiers.Count > 0)
-        {
-            var flat = options.RetentionTiers;
-            tierSelector = _ => flat;
-        }
         else
         {
-            return []; // No retention rules configured.
+            var flat = FlatTiersOf(options.RetentionTiers);
+            tierSelector = _ => flat;
         }
 
         var notKept = new List<FileRecord>();

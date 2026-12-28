@@ -302,6 +302,7 @@ internal static class Program
         await EmptyContentNeedsNoCopyAsync(root);
         await WrongAnchorIsReportedAsync(root);
         await NothingToCopyAsync(root);
+        await OutOfReachAsync(root);
     }
 
     /// <summary>A set backing <paramref name="source"/> up to <paramref name="target"/> with file-level dedup, in a catalog of its own.</summary>
@@ -390,11 +391,7 @@ internal static class Program
         {
             string drive = Path.Combine(root, "idle-drive");
             await MoveAsync(link, drive);
-            using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
-                   {
-                       ArgumentList = { "/c", "mklink", "/J", link, drive }, CreateNoWindow = true, RedirectStandardOutput = true,
-                   })!)
-                await mklink.WaitForExitAsync();
+            await LinkAsync(link, drive);
             int through = Earlier();
             await MoveAsync(drive, away);
             result = await Run(one);
@@ -456,6 +453,97 @@ internal static class Program
             try { Directory.Move(from, to); return; }
             catch (IOException) when (tries < 50) { await Task.Delay(200); }
         }
+    }
+
+    /// <summary>
+    /// §31. A stored file that is gone is told from one out of reach, and one that
+    /// cannot be deleted stays listed, is counted, and keeps no other from going.
+    /// </summary>
+    static async Task OutOfReachAsync(string root)
+    {
+        Console.WriteLine();
+        Console.WriteLine("=== 31. Gone, or out of reach ===");
+        string at = Path.Combine(root, "reach"), folder = Path.Combine(at, "folder"), drive = Path.Combine(at, "drive"), link = Path.Combine(at, "link");
+        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(Path.Combine(drive, "in"));
+        File.WriteAllText(Path.Combine(folder, "there.txt"), "x");
+        await LinkAsync(link, drive);
+        void Look(string path, string under, FilePresence expected, string? away, string what)
+        {
+            var said = FileReach.Look(path, under, out string? outOfReach);
+            Check(said == expected && string.Equals(outOfReach, away, StringComparison.OrdinalIgnoreCase),
+                $"{what}: {said}{(outOfReach is null ? "" : ", with " + Path.GetFileName(outOfReach))}");
+        }
+        Look(Path.Combine(folder, "there.txt"), at, FilePresence.There, null, "a file that is there");
+        Look(Path.Combine(folder, "no.txt"), at, FilePresence.Gone, null, "one that is not, in a folder that is");
+        Look(Path.Combine(folder, @"no\nor\no.txt"), at, FilePresence.Gone, null, "one whose folders are gone too");
+        Look(Path.Combine(link, @"in\no.txt"), at, FilePresence.Gone, null, "one that is not, through a link");
+        Look(Path.Combine(link, "no.txt"), link, FilePresence.Gone, null, "one in a backup folder that is a link");
+        await MoveAsync(drive, drive + "-away");
+        Look(Path.Combine(link, @"in\no.txt"), at, FilePresence.Unknown, link, "through a link whose drive is away");
+        Look(Path.Combine(link, "no.txt"), at, FilePresence.Unknown, link, "directly in it");
+        Look(Path.Combine(link, "no.txt"), link, FilePresence.Unknown, link, "with the link the backup folder");
+        Look(Path.Combine(at, @"nowhere\a\b.txt"), Path.Combine(at, "nowhere"), FilePresence.Unknown, Path.Combine(at, "nowhere"), "with the backup folder not there");
+        string unused = Enumerable.Range('D', 23).Select(c => (char)c + @":\").First(d => !Directory.Exists(d));
+        Look(unused + @"dst\f.txt", unused + "dst", FilePresence.Unknown, unused + "dst", "on a drive letter with nothing behind it");
+        Directory.Delete(link);
+
+        // Three files with an expired version each: one in use, one read-only, and
+        // one in a folder that is a link to a drive that is away.
+        string source = Path.Combine(root, "reach-src"), target = Path.Combine(root, "reach-dst");
+        Directory.CreateDirectory(Path.Combine(source, "linked"));
+        Directory.CreateDirectory(target);
+        var (repo, set, job) = await DedupSetAsync(root, "reach-set", source, target);
+        using var _ = repo;
+        List<VersionRetentionTier> all = [new() { MaxAge = null, MaxVersions = null }], one = [new() { MaxAge = null, MaxVersions = 1 }];
+        DirectoryBackupService Service(ICatalogRepository catalog) => new(catalog, new FileScanner(catalog), new VersionRetentionService(catalog));
+        async Task VersionsAsync(int versions, params string[] files)
+        {
+            for (int v = 0; v < versions; v++)
+            {
+                foreach (string f in files) File.WriteAllText(Path.Combine(source, f), f + new string('.', v));
+                await Service(repo).ExecuteAsync(job(), target, all, null, CancellationToken.None);
+            }
+        }
+        await VersionsAsync(3, "a-held.txt", "b-readonly.txt", @"linked\c.txt", "z.txt");
+        string Prev(string file) => Path.Combine(target, source[..1] + "_prev", source[3..], file + ".v1");
+        File.SetAttributes(Prev("b-readonly.txt"), FileAttributes.ReadOnly);
+        string linked = Path.GetDirectoryName(Prev(@"linked\c.txt"))!;
+        await MoveAsync(linked, drive);
+        await LinkAsync(linked, drive);
+        await MoveAsync(drive, drive + "-c");
+        BackupResult result;
+        using (new FileStream(Prev("a-held.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            result = await Service(repo).ExecuteAsync(job(), target, one, null, CancellationToken.None, precomputedDiff: new BackupDiff());
+        var live = (await repo.GetActivePreviousVersionsAsync(set.Id)).Where(r => r.Version == 1).Select(r => Path.GetFileName(r.SourcePath)).Order().ToList();
+        Check(result is { ExpiredVersionsRemoved: 2, ExpiredVersionsLeft: 2 } && live.SequenceEqual(["a-held.txt", "c.txt"])
+              && !File.Exists(Prev("b-readonly.txt")) && !File.Exists(Prev("z.txt")),
+            $"what can be deleted is, and the rest stays listed ({result.ExpiredVersionsRemoved} removed, {result.ExpiredVersionsLeft} left: {string.Join(", ", live)})");
+        Directory.Delete(linked);
+        await MoveAsync(drive + "-c", linked);
+        result = await Service(repo).ExecuteAsync(job(), target, one, null, CancellationToken.None, precomputedDiff: new BackupDiff());
+        Check(result is { ExpiredVersionsRemoved: 2, ExpiredVersionsLeft: 0 }, $"until it can be ({result.ExpiredVersionsRemoved} removed)");
+
+        // Stopped after the first batch of deletions is recorded.
+        await VersionsAsync(3, [.. Enumerable.Range(0, 300).Select(i => $"many{i:D3}.txt")]);
+        using var cts = new CancellationTokenSource();
+        var stopping = CallsOn.Wrap(repo, nameof(ICatalogRepository.MarkFileRecordsDeletedByIdsAsync), cts.Cancel);
+        BackupCanceledException? cancelled = null;
+        try { await Service(stopping).ExecuteAsync(job(), target, one, null, cts.Token, precomputedDiff: new BackupDiff()); }
+        catch (BackupCanceledException ex) { cancelled = ex; }
+        int left = Directory.EnumerateFiles(target, "many*.v1", SearchOption.AllDirectories).Count();
+        Check(cancelled is { ExpiredVersionsRemoved: > 0 } && left > 0 && cancelled.ExpiredVersionsRemoved + left == 300,
+            $"stopped part-way, it says how many went ({cancelled?.ExpiredVersionsRemoved} of 300, {left} left)");
+    }
+
+    /// <summary>Make <paramref name="link"/> a junction to <paramref name="folder"/>.</summary>
+    private static async Task LinkAsync(string link, string folder)
+    {
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        {
+            ArgumentList = { "/c", "mklink", "/J", link, folder }, CreateNoWindow = true, RedirectStandardOutput = true,
+        })!;
+        await mklink.WaitForExitAsync();
     }
 
     /// <summary>Reports on the run's own thread.</summary>
@@ -1183,7 +1271,8 @@ internal static class Program
 
         // A check that fails says so, rather than blaming anything else.
         var failing = new OrphanedDirectoriesViewModel(
-            FailsOn.Wrap(repo, nameof(ICatalogRepository.GetAllBackupSetOptionsAsync)), first);
+            CallsOn.Wrap(repo, nameof(ICatalogRepository.GetAllBackupSetOptionsAsync),
+                () => throw new IOException("simulated failure")), first);
         failing.ScanCatalogCommand.Execute(null);
         await WaitFor(() => !failing.IsLoading, 60000);
         Check(failing.IsDestinationUnavailable
@@ -1651,6 +1740,9 @@ internal static class Program
         opts.TierSets.RemoveAt(0);
         Check(VersionRetentionService.FindVersionsNotKept(all, opts, now).All(v => !v.SourcePath.EndsWith(".bin")),
             "with no Default in the list, unmatched files' versions are not offered");
+        Check(VersionRetentionService.FindVersionsNotKept(a, new JobOptions(), now).Select(v => v.Id)
+                .ToHashSet().SetEquals(VersionRetentionService.SelectExpired(a, tiers, now).Select(v => v.Id)),
+            "a set with no tiers at all goes by the stock ones here too, as its backups do");
     }
 
     /// <summary>
@@ -2701,24 +2793,25 @@ public class SecondDiscUpdateFails : DispatchProxy
     }
 }
 
-/// <summary>A catalog whose one named method throws; everything else passes through.</summary>
-public class FailsOn : DispatchProxy
+/// <summary>A catalog that calls <c>before</c> each time its one named method is called; everything passes through.</summary>
+public class CallsOn : DispatchProxy
 {
     private ICatalogRepository _inner = null!;
     private string _method = "";
+    private Action _before = null!;
 
-    public static ICatalogRepository Wrap(ICatalogRepository inner, string method)
+    public static ICatalogRepository Wrap(ICatalogRepository inner, string method, Action before)
     {
-        var proxy = Create<ICatalogRepository, FailsOn>();
-        ((FailsOn)(object)proxy)._inner = inner;
-        ((FailsOn)(object)proxy)._method = method;
+        var proxy = Create<ICatalogRepository, CallsOn>();
+        var calls = (CallsOn)(object)proxy;
+        (calls._inner, calls._method, calls._before) = (inner, method, before);
         return proxy;
     }
 
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
         if (targetMethod!.Name == _method)
-            throw new IOException($"simulated failure in {_method}");
+            _before();
         try
         {
             return targetMethod.Invoke(_inner, args);

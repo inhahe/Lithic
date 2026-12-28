@@ -780,6 +780,19 @@ internal static class Program
                 $"stopped there (\"{at}\"), it still says what the backup found (\"{aborted}\")");
         }
 
+        // Everything unticked in the review: no backup, and nothing deleted.
+        File.WriteAllText(changing, new string('c', 62));
+        row.LastResultText = "";
+        _ = Application.Current.Dispatcher.BeginInvoke(() => _vm.SetReviewCommand.Execute(row));
+        BackupReviewViewModel? files = null;
+        await WaitFor(() => (files = Application.Current.Windows.OfType<BackupSetEditorWindow>()
+                                 .Select(w => w.ContentArea?.Content as BackupReviewViewModel).FirstOrDefault(v => v is not null)) is not null, 30000);
+        files?.DeselectAllCommand.Execute(null);
+        files?.ProceedCommand.Execute(null);
+        await WaitFor(() => !row.IsRunning && row.LastResultText.Length > 0, 20000);
+        Check(files is not null && Versions() == 2 && row.LastResultText == "Nothing was backed up: no files were left ticked.",
+            $"with every file unticked in the review, nothing is removed either ({Versions()} of 2 left, \"{row.LastResultText}\")");
+
         Directory.Delete(many, recursive: true);
     }
 

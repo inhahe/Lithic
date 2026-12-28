@@ -3876,9 +3876,11 @@ public class MainViewModel : ViewModelBase
             if (NotesOf(result) is { Length: > 0 } notes)
                 outcome += " " + notes;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
             // The backup had found all there was to find: only this was stopped.
+            if (NotesOf(ex) is { Length: > 0 } notes)
+                outcome += " " + notes;
             outcome += " Removing expired earlier versions was stopped; the next backup goes on with it.";
         }
         ShowNoOpCompletion(row, outcome);
@@ -4058,7 +4060,7 @@ public class MainViewModel : ViewModelBase
             resultText = failed > 0
                 ? $"Backed up {FormatBytes(result.BytesWritten)} of added files, {failed:N0} failed."
                 : $"Backed up {paths.Count:N0} added file(s) ({FormatBytes(result.BytesWritten)}).";
-            progressVm.CompleteBurn(result.Success, "", DetailOf(result, progressVm), result.FailedFiles);
+            progressVm.CompleteBurn(result.Success, "", DetailOf(row, result, progressVm), result.FailedFiles);
             StatusText = resultText;
 
             // A clean run goes straight to the row's result line; with failures
@@ -4072,6 +4074,7 @@ public class MainViewModel : ViewModelBase
             resultText = cancelled is { CopyFinished: true }
                 ? "Cancelled after the copy — the added files are backed up; what follows it (verifying, pruning old versions) was cut short."
                 : "Cancelled — some added files may not be backed up yet.";
+            progressVm.ResultNotes = NotesOf(ex);
             progressVm.CompleteBurn(false, "Cancelled by user.",
                 failedFiles: cancelled?.FailedFiles, cancelled: true);
             StatusText = resultText;
@@ -4367,7 +4370,9 @@ public class MainViewModel : ViewModelBase
                     int selectedFiles = diff.NewFiles.Count + diff.ChangedFiles.Count;
                     if (selectedFiles == 0)
                     {
-                        await FinishWithNothingToCopyAsync(row, job, diff, row.ScanCts);
+                        // The user kept everything out of it: no backup, so
+                        // nothing else that one does either.
+                        ShowNoOpCompletion(row, "Nothing was backed up: no files were left ticked.");
                         return;
                     }
 
@@ -5073,8 +5078,8 @@ public class MainViewModel : ViewModelBase
 
     /// <summary>
     /// What a finished run did besides copying, in sentences: files it left out,
-    /// excluded or unticked after it was planned, and expired versions it removed.
-    /// Empty when there is nothing to say.
+    /// excluded or unticked after it was planned, and expired versions it removed
+    /// or could not. Empty when there is nothing to say.
     /// </summary>
     private static string NotesOf(BackupResult result)
     {
@@ -5083,16 +5088,27 @@ public class MainViewModel : ViewModelBase
             notes.Add($"{result.FilesExcludedSincePlanned:N0} file(s) left out, excluded or unticked after the backup started.");
         if (result.ExpiredVersionsRemoved > 0)
             notes.Add($"Removed {result.ExpiredVersionsRemoved:N0} earlier version(s) the retention settings no longer keep.");
+        if (result.ExpiredVersionsLeft > 0)
+            notes.Add($"{result.ExpiredVersionsLeft:N0} earlier version(s) the retention settings no longer keep could not be "
+                      + "deleted (in use, or on a drive that is away); the next backup tries again.");
         return string.Join(" ", notes);
     }
 
+    /// <summary>The same of a run that was cancelled.</summary>
+    private static string NotesOf(OperationCanceledException cancelled)
+        => cancelled is BackupCanceledException { ExpiredVersionsRemoved: var removed }
+            ? NotesOf(new BackupResult { ExpiredVersionsRemoved = removed }) : "";
+
     /// <summary>
     /// A finished run's detail, for <paramref name="panel"/>, which also gets its
-    /// notes for the row's result line.
+    /// notes for the row's result line. They are logged now: that line is when the
+    /// panel closes, which after failures is when the user dismisses it, if ever.
     /// </summary>
-    private static string DetailOf(BackupResult result, BurnProgressViewModel panel)
+    private static string DetailOf(BackupSetRowViewModel row, BackupResult result, BurnProgressViewModel panel)
     {
         panel.ResultNotes = NotesOf(result);
+        if (panel.ResultNotes.Length > 0)
+            CrashLogger.Log(null, $"GUI: backup for \"{row.Name}\": {panel.ResultNotes}");
         string written = $"Data written: {FormatBytes(result.BytesWritten)}";
         return panel.ResultNotes.Length > 0 ? $"{written}\n{panel.ResultNotes}" : written;
     }
@@ -5120,7 +5136,7 @@ public class MainViewModel : ViewModelBase
                     BlankDiscPrompt.Create(_burner), cts.Token));
 
             string detail = $"Discs written: {result.DiscsWritten}\n" +
-                            DetailOf(result, progressVm);
+                            DetailOf(row, result, progressVm);
 
             // Past its disc limit, a set is offered a consolidation after a clean
             // backup, run in this panel, which then reports both. The panel runs
@@ -5205,7 +5221,7 @@ public class MainViewModel : ViewModelBase
             // on automated backups before the row reloads.
             await AfterManualFullBackupAsync(row, nothingToBackUp: false);
 
-            string detail = DetailOf(result, progressVm);
+            string detail = DetailOf(row, result, progressVm);
 
             progressVm.CompleteBurn(result.Success, "", detail, result.FailedFiles);
             StatusText = result.Success ? "Directory backup completed." : "Directory backup completed with errors.";
@@ -5219,6 +5235,7 @@ public class MainViewModel : ViewModelBase
         catch (OperationCanceledException ex)
         {
             // Files that failed before the cancel are listed as after any run.
+            progressVm.ResultNotes = NotesOf(ex);
             progressVm.CompleteBurn(false, "Cancelled by user.",
                 failedFiles: (ex as BackupCanceledException)?.FailedFiles, cancelled: true);
             StatusText = "Directory backup cancelled.";

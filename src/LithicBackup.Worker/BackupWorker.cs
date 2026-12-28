@@ -2802,6 +2802,7 @@ public sealed class BackupWorker : BackgroundService
             _logger.LogInformation(
                 "Backup for \"{Name}\" stopped after its copy finished; retention did not complete.",
                 state.BackupSet.Name);
+            LogNotesOf(state.BackupSet, new BackupResult { ExpiredVersionsRemoved = ex.ExpiredVersionsRemoved });
             state.LastRunUtc = DateTime.UtcNow;
             state.ConsecutiveFailures = 0;
             MarkFullScanCompleted(state);
@@ -3021,8 +3022,9 @@ public sealed class BackupWorker : BackgroundService
     }
 
     /// <summary>
-    /// Say what a run did besides copying: how many expired versions it removed, and
-    /// how many files it left alone because of a save made while it was going on.
+    /// Say what a run did besides copying: how many expired versions it removed and
+    /// could not, and how many files it left alone because of a save made while it
+    /// was going on.
     /// </summary>
     private void LogNotesOf(BackupSet set, BackupResult result)
     {
@@ -3030,6 +3032,11 @@ public sealed class BackupWorker : BackgroundService
             _logger.LogInformation(
                 "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep were removed.",
                 set.Name, result.ExpiredVersionsRemoved);
+        if (result.ExpiredVersionsLeft > 0)
+            _logger.LogWarning(
+                "\"{Name}\": {Count} earlier version(s) its retention settings no longer keep could not be deleted: "
+                + "in use, or on a drive that is away. The next backup tries again.",
+                set.Name, result.ExpiredVersionsLeft);
         if (result.FilesExcludedSincePlanned > 0)
             _logger.LogInformation(
                 "\"{Name}\": {Count} file(s) were left out of this backup, excluded or unticked since it was planned.",

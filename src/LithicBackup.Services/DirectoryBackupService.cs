@@ -201,7 +201,10 @@ public class DirectoryBackupService
         }
         catch (OperationCanceledException ex) when (ex is not BackupCanceledException)
         {
-            throw new BackupCanceledException(run.FailedFiles, run.CopyFinished, ex);
+            throw new BackupCanceledException(run.FailedFiles, run.CopyFinished, ex)
+            {
+                ExpiredVersionsRemoved = run.ExpiredVersionsRemoved,
+            };
         }
     }
 
@@ -216,6 +219,8 @@ public class DirectoryBackupService
     {
         public List<FailedFile> FailedFiles { get; } = [];
         public bool CopyFinished { get; set; }
+        public int ExpiredVersionsRemoved { get; set; }
+        public int ExpiredVersionsLeft { get; set; }
     }
 
     /// <inheritdoc cref="ExecuteAsync"/>
@@ -275,14 +280,15 @@ public class DirectoryBackupService
         if (filesToBackup.Count == 0)
         {
             run.CopyFinished = true;
+            if (job.BackupSetId is { } existingSet && !scopeRetentionToBackedUpFiles)
+                await RemoveExpiredVersionsAsync(
+                    existingSet, targetDirectory, retentionTiers, exclusions, pathsWithHistory: null,
+                    bytesCopied: default, run, progress, pauseEvent, onIndexing, ct);
             return new BackupResult
             {
                 Success = true,
-                ExpiredVersionsRemoved = job.BackupSetId is { } existingSet && !scopeRetentionToBackedUpFiles
-                    ? await RemoveExpiredVersionsAsync(
-                        existingSet, targetDirectory, retentionTiers, exclusions, pathsWithHistory: null,
-                        bytesCopied: default, progress, pauseEvent, onIndexing, ct)
-                    : 0,
+                ExpiredVersionsRemoved = run.ExpiredVersionsRemoved,
+                ExpiredVersionsLeft = run.ExpiredVersionsLeft,
             };
         }
 
@@ -1957,6 +1963,8 @@ public class DirectoryBackupService
         {
             tx.Dispose();
             suspect.Save();
+            // The copies end here; the retention pass begins its own.
+            writes.Dispose();
         }
 
         // Every planned file copied and committed - unless the disk filled first.
@@ -2115,9 +2123,9 @@ public class DirectoryBackupService
         }
 
         // 8. Remove the earlier versions that have expired.
-        int expiredRemoved = await RemoveExpiredVersionsAsync(
+        await RemoveExpiredVersionsAsync(
             backupSetId, targetDirectory, retentionTiers, exclusions, pathsWithHistory,
-            bytesCopied: (bytesProcessed, totalBytes), progress, pauseEvent, onIndexing, ct);
+            bytesCopied: (bytesProcessed, totalBytes), run, progress, pauseEvent, onIndexing, ct);
 
         return new BackupResult
         {
@@ -2126,7 +2134,8 @@ public class DirectoryBackupService
             BytesWritten = bytesWritten,
             FailedFiles = failedFiles,
             FilesExcludedSincePlanned = excludedSincePlanned,
-            ExpiredVersionsRemoved = expiredRemoved,
+            ExpiredVersionsRemoved = run.ExpiredVersionsRemoved,
+            ExpiredVersionsLeft = run.ExpiredVersionsLeft,
         };
     }
 
@@ -2140,59 +2149,49 @@ public class DirectoryBackupService
         => () => progress?.Report(new BackupProgress { StatusMessage = WaitingForOtherWriterMessage });
 
     /// <summary>
-    /// Whether <paramref name="folder"/> is there to read. Opened to tell: a mount
-    /// folder or a junction is still listed when the drive it leads to is away.
+    /// Delete a file, read-only or not. True when it is gone: deleted, or not there
+    /// in a folder that is, which <see cref="File.Delete"/> passes over; with the
+    /// folder out of reach it throws. False when it stays.
     /// </summary>
-    private static bool IsInReach(string folder)
+    private static bool TryDeleteStored(string path)
     {
-        using var opened = VolumeWatch.Open(folder);
-        return opened is not null;
-    }
-
-    /// <summary>
-    /// Whether a stored file that is not there is gone, rather than on a drive that
-    /// is away: the folder it was in is in reach, or, where that is gone too, the
-    /// nearest one above it that is not, up to the backup folder.
-    /// </summary>
-    private static bool IsGone(string targetDirectory, string missingFile)
-    {
-        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetDirectory));
-        for (string? folder = Path.GetDirectoryName(Path.GetFullPath(missingFile));
-             folder is not null && folder.Length >= root.Length;
-             folder = Path.GetDirectoryName(folder))
+        try
         {
-            if (Directory.Exists(folder))
-                return IsInReach(folder);
+            ClearReadOnly(path);
+            File.Delete(path);
+            return true;
         }
-        return false;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
     /// The retention pass: delete the earlier versions the set's settings no longer
     /// keep, and retire their records. It reads only the catalog until it has found
     /// one, so it wakes no destination for nothing. A failure ends it and is not
-    /// reported, nor is a destination that is away: whatever it left, the next full
-    /// backup's pass finds again.
+    /// reported: whatever it left, the next full backup's pass finds again.
     /// </summary>
     /// <param name="retentionTiers">What a set without tier sets goes by (<see cref="LiveExclusions.Retention"/>).</param>
     /// <param name="exclusions">The run's, for the retention settings as saved now.</param>
     /// <param name="pathsWithHistory">The source paths to look at; null for the whole set.</param>
     /// <param name="bytesCopied">What the run has copied and what it planned to, for the panel to go on showing.</param>
-    /// <returns>How many it removed.</returns>
-    private async Task<int> RemoveExpiredVersionsAsync(
+    /// <param name="run">Told how many it removed, and could not delete, as it goes.</param>
+    private async Task RemoveExpiredVersionsAsync(
         int backupSetId,
         string targetDirectory,
         IReadOnlyList<VersionRetentionTier>? retentionTiers,
         LiveExclusions exclusions,
         List<string>? pathsWithHistory,
         (long Done, long Total) bytesCopied,
+        RunState run,
         IProgress<BackupProgress>? progress,
         ManualResetEventSlim? pauseEvent,
         Action? onIndexing,
         CancellationToken ct)
     {
         var reportWaitingForLock = WaitingForLockReport(progress);
-        int removed = 0;
 
         // Use per-file tier resolution when the set has tier sets, otherwise fall
         // back to the single retentionTiers list. By the settings as saved now, not
@@ -2202,9 +2201,7 @@ public class DirectoryBackupService
         // backup's pass.
         bool settingsKnown = await exclusions.RefreshAsync(ct);
         var (tierSetOf, retentionKey) = exclusions.Retention;
-        // Set once a stored file is found to be on a drive that is away.
-        bool destinationAway = false;
-        bool MustStop() => destinationAway || exclusions.Retention.Key != retentionKey;
+        bool SettingsSavedAgain() => exclusions.Retention.Key != retentionKey;
         bool hasRetention = settingsKnown
             && (tierSetOf is not null || (retentionTiers is not null && retentionTiers.Count > 0));
         if (hasRetention)
@@ -2262,8 +2259,13 @@ public class DirectoryBackupService
                         done => reading.Advance(done, ""), pauseEvent, ct);
                     toDelete = expired;
                 }
-                if (toDelete.Count == 0 || !IsInReach(targetDirectory))
-                    return 0;
+                if (toDelete.Count == 0)
+                    return;
+                if (!FileReach.IsInReach(targetDirectory))
+                {
+                    run.ExpiredVersionsLeft = toDelete.Count;
+                    return;
+                }
 
                 // References first. The guard below takes an expired reference for gone
                 // when it lets go of the plain copy it resolves to, and the pass can
@@ -2271,6 +2273,17 @@ public class DirectoryBackupService
                 // behind would have nothing to resolve to.
                 toDelete = [.. toDelete.Where(f => f.IsFileRef), .. toDelete.Where(f => !f.IsFileRef)];
                 var toDeleteIds = toDelete.Select(f => f.Id).ToHashSet();
+                // One that stays, and what it resolves to with it.
+                void Leave(FileRecord record)
+                {
+                    toDeleteIds.Remove(record.Id);
+                    run.ExpiredVersionsLeft++;
+                }
+                // Folders found out of reach (FileReach.Look), whose files are not
+                // asked about one by one: the backup folder, its drive having gone,
+                // or a link inside it to a drive that has.
+                var outOfReach = new List<string>();
+                bool IsOutOfReach(string path) => outOfReach.Any(folder => FileReach.IsUnder(path, folder));
 
                 // The last-plain-copy guard below matches by hash: give one to any
                 // plain copy about to go that a .fileref might resolve to and that
@@ -2297,8 +2310,7 @@ public class DirectoryBackupService
                 var promotions = new Dictionary<string, (Promotion Promotion, List<(FileRecord Record, string Path)> Waiting)>(
                     StringComparer.OrdinalIgnoreCase);
                 long promotedBytes = 0;
-                // Those copies are writes like the copy loop's, which this pass may
-                // follow or not.
+                // Those copies are noted and made durable as the copy loop's are.
                 var suspect = SuspectWrites.Load(_catalog.DataDirectory, targetDirectory);
                 using var writes = DestinationWrites.Begin(targetDirectory, suspect);
                 // Expired copies to delete, a transaction's worth at a time.
@@ -2326,46 +2338,49 @@ public class DirectoryBackupService
                     var batch = deletions.ToList();
                     deletions.Clear();
                     var gone = new List<long>(batch.Count);
-                    using var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, reportWaitingForLock);
-                    // Not cancellable from here, so a deletion made is recorded.
-                    foreach (var (record, storedPath) in batch)
+                    using (var tx = await _catalog.BeginTransactionAsync(backupSetId, ct, reportWaitingForLock))
                     {
-                        if (MustStop())
-                            break;
-                        removing.Advance(removingAt, storedPath);
-                        if (!record.IsFileRef && !record.IsDeduped && !string.IsNullOrEmpty(record.Hash)
-                            && File.Exists(storedPath))
+                        // Not cancellable from here, so a deletion made is recorded.
+                        foreach (var (record, storedPath) in batch)
                         {
-                            var (reachable, needed) = await PlanContentReachabilityAsync(
-                                backupSetId, record, targetDirectory, toDeleteIds, CancellationToken.None);
-                            if (!reachable || needed is not null)
+                            if (SettingsSavedAgain())
+                                break;
+                            removing.Advance(removingAt, storedPath);
+                            if (IsOutOfReach(storedPath))
+                            {
+                                Leave(record);
                                 continue;
+                            }
+                            var presence = FileReach.Look(storedPath, targetDirectory, out string? away);
+                            if (away is not null)
+                                outOfReach.Add(away);
+                            if (presence == FilePresence.There)
+                            {
+                                if (!record.IsFileRef && !record.IsDeduped && !string.IsNullOrEmpty(record.Hash))
+                                {
+                                    var (reachable, needed) = await PlanContentReachabilityAsync(
+                                        backupSetId, record, targetDirectory, toDeleteIds, CancellationToken.None);
+                                    if (!reachable || needed is not null)
+                                        continue;
+                                }
+                                if (TryDeleteStored(storedPath))
+                                    presence = FilePresence.Gone;
+                            }
+                            if (presence == FilePresence.Gone)
+                            {
+                                record.IsDeleted = true;
+                                gone.Add(record.Id);
+                            }
+                            else
+                            {
+                                Leave(record);
+                            }
                         }
-                        try
-                        {
-                            ForceDeleteFile(storedPath);
-                        }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                        {
-                            // leave file + record consistent; retry next run
-                        }
-                        bool there = File.Exists(storedPath);
-                        if (!there && IsGone(targetDirectory, storedPath))
-                        {
-                            record.IsDeleted = true;
-                            gone.Add(record.Id);
-                        }
-                        else
-                        {
-                            toDeleteIds.Remove(record.Id);   // stays, and what it resolves to with it
-                            destinationAway = !there;
-                        }
+                        if (gone.Count > 0)
+                            await _catalog.MarkFileRecordsDeletedByIdsAsync(backupSetId, gone, CancellationToken.None);
+                        tx.Complete();
                     }
-                    if (gone.Count > 0)
-                        await _catalog.MarkFileRecordsDeletedByIdsAsync(backupSetId, gone, CancellationToken.None);
-                    tx.Complete();
-                    tx.Dispose();   // which commits: only then are they removed
-                    removed += gone.Count;
+                    run.ExpiredVersionsRemoved += gone.Count;
                 }
 
                 async Task FinishPendingPromotionsAsync()
@@ -2402,7 +2417,7 @@ public class DirectoryBackupService
 
                 try
                 {
-                for (int i = 0; i < toDelete.Count && !MustStop(); i++)
+                for (int i = 0; i < toDelete.Count && !SettingsSavedAgain(); i++)
                 {
                     var fileRecord = toDelete[i];
                     removingAt = i;
@@ -2420,8 +2435,13 @@ public class DirectoryBackupService
                     // point File.Delete at the wrong path: the bytes survive while
                     // we still flip IsDeleted below, producing the
                     // "catalog-deleted (still on disk)" inconsistency.
-                    string prevPath = Path.Combine(targetDirectory, fileRecord.DiscPath);
+                    string prevPath = Path.GetFullPath(Path.Combine(targetDirectory, fileRecord.DiscPath));
                     removing.Advance(i, prevPath);
+                    if (IsOutOfReach(prevPath))
+                    {
+                        Leave(fileRecord);
+                        continue;
+                    }
 
                     // Last-plain-copy guard. A plain _prev file holds the real
                     // bytes for its content hash, and file-level dedup .fileref
@@ -2471,7 +2491,7 @@ public class DirectoryBackupService
                     if (deletions.Count >= DeletionsPerTransaction)
                         await DeleteQueuedAsync();
                 }
-                if (!MustStop())
+                if (!SettingsSavedAgain())
                     await SettleAsync();
                 } // try (promotions pending)
                 finally
@@ -2490,7 +2510,6 @@ public class DirectoryBackupService
                 // stop, and the run must end as cancelled, not as completed.
             }
         }
-        return removed;
     }
 
     /// <summary>
